@@ -3082,6 +3082,7 @@ async function startServer() {
       const quality = (String(req.query.quality ?? '1080p') as ExportQuality) || '1080p';
       const platform = (String(req.query.platform ?? 'tiktok') as ExportPlatform) || 'tiktok';
       const fps = Number(req.query.fps) === 60 ? 60 : 30;
+      const uploadId = typeof req.query.uploadId === 'string' ? path.basename(req.query.uploadId) : '';
       const dims = computeExportDimensions(platform, quality);
       const audioPlan = parseExportAudioPlanHeader(
         typeof req.headers['x-export-audio-plan'] === 'string'
@@ -3089,19 +3090,25 @@ async function startServer() {
           : undefined
       );
 
-      const inputBuf = req.body as Buffer;
-      if (!inputBuf || !Buffer.isBuffer(inputBuf) || inputBuf.length < 100) {
-        res.status(400).json({ error: 'Missing rendered video stream for export.' });
-        return;
-      }
-
       const stamp = Date.now();
       const inPath = path.join(EXPORT_DIR, `in-${stamp}.webm`);
       const safeExt = format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
       const outPath = path.join(EXPORT_DIR, `klipstudio-${stamp}.${safeExt}`);
 
-      try {
+      const uploadedRawPath = uploadId ? mediaFileRegistry.get(`raw-${uploadId}`) : undefined;
+      const inputBuf = req.body as Buffer;
+
+      if (uploadedRawPath && fs.existsSync(uploadedRawPath) && fs.statSync(uploadedRawPath).size >= 100) {
+        fs.renameSync(uploadedRawPath, inPath);
+        mediaFileRegistry.delete(`raw-${uploadId}`);
+      } else if (inputBuf && Buffer.isBuffer(inputBuf) && inputBuf.length >= 100) {
         fs.writeFileSync(inPath, inputBuf);
+      } else {
+        res.status(400).json({ error: 'Missing rendered video stream for export.' });
+        return;
+      }
+
+      try {
 
         const scaleFilter = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`;
 

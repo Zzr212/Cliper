@@ -62,6 +62,11 @@ pm2 save
 pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
 
 echo "==> [6/6] Configuring Nginx reverse proxy for ${DOMAIN} and www.${DOMAIN}..."
+mkdir -p /etc/nginx/conf.d
+cat > "/etc/nginx/conf.d/clipstudio-limits.conf" <<EOF
+client_max_body_size 350M;
+EOF
+
 cat > "/etc/nginx/sites-available/${DOMAIN}" <<EOF
 server {
     listen 80;

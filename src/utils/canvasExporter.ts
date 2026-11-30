@@ -960,21 +960,57 @@ export async function exportClipWithSubtitles(params: {
       }
       onProgress({
         phase: 'encoding',
-        progressPct: 75,
+        progressPct: 72,
+        message: `Uploading rendered stream (${settings.format.toUpperCase()} · ${settings.quality})...`,
+      });
+
+      // Upload rendered WebM in 512 KB chunks so default 1 MB Nginx / proxy limits never return HTTP 413
+      const initRes = await fetch('/api/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: 'export.webm' }),
+      });
+      const initData = (await initRes.json().catch(() => ({}))) as { uploadId?: string };
+      if (!initRes.ok || !initData.uploadId) {
+        throw new Error('Could not initialize export upload.');
+      }
+
+      const chunkSize = 512 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(webmBlob.size / chunkSize));
+      for (let i = 0; i < totalChunks; i++) {
+        const slice = webmBlob.slice(i * chunkSize, Math.min(webmBlob.size, (i + 1) * chunkSize));
+        const chunkRes = await fetch(
+          `/api/upload/chunk?uploadId=${encodeURIComponent(initData.uploadId)}&index=${i}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: slice,
+          }
+        );
+        if (!chunkRes.ok) {
+          throw new Error(`Export chunk upload failed (${chunkRes.status}).`);
+        }
+      }
+
+      onProgress({
+        phase: 'encoding',
+        progressPct: 82,
         message: `Encoding ${settings.format.toUpperCase()} (${settings.quality}) with audio...`,
       });
 
       const res = await fetch(
         `/api/export?format=${encodeURIComponent(settings.format)}&quality=${encodeURIComponent(
           settings.quality
-        )}&platform=${encodeURIComponent(settings.platform)}&fps=${settings.fps}`,
+        )}&platform=${encodeURIComponent(settings.platform)}&fps=${
+          settings.fps
+        }&uploadId=${encodeURIComponent(initData.uploadId)}`,
         {
           method: 'POST',
           headers: {
             'Content-Type': 'application/octet-stream',
             'X-Export-Audio-Plan': audioPlanHeader,
           },
-          body: webmBlob,
+          body: new Uint8Array(0),
         }
       );
 

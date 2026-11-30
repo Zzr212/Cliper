@@ -390,7 +390,8 @@ export default function App() {
         throw new Error(initData.error || 'Could not initialize upload.');
       }
 
-      const chunkSize = 3 * 1024 * 1024;
+      // 512 KB chunks stay well below default 1 MB Nginx / reverse-proxy body limits (prevents HTTP 413)
+      const chunkSize = 512 * 1024;
       const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
 
       for (let i = 0; i < totalChunks; i++) {
