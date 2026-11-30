@@ -3,10 +3,12 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
-import { execFile } from 'child_process';
+import { execFile, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { finished } from 'stream/promises';
 import { promisify } from 'util';
+import ffmpegStatic from 'ffmpeg-static';
+import ffprobeStatic from 'ffprobe-static';
 import { Innertube, Platform, UniversalCache } from 'youtubei.js';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -53,7 +55,53 @@ import type {
 import { extractYouTubeId } from './src/utils/youtube';
 import { computeExportDimensions, distributeWordTimings } from './src/utils/captionTiming';
 
-const execFileAsync = promisify(execFile);
+const rawExecFileAsync = promisify(execFile);
+
+function resolveMediaBinary(
+  binaryName: 'ffmpeg' | 'ffprobe',
+  staticCandidate?: string | null
+): string {
+  const systemCandidates = [
+    binaryName,
+    `/usr/bin/${binaryName}`,
+    `/usr/local/bin/${binaryName}`,
+  ];
+  for (const candidate of systemCandidates) {
+    try {
+      const check = spawnSync(candidate, ['-version'], { stdio: 'ignore', timeout: 3000 });
+      if (check.status === 0 && !check.error) {
+        return candidate;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  if (staticCandidate && fs.existsSync(staticCandidate)) {
+    try {
+      fs.chmodSync(staticCandidate, 0o755);
+    } catch {
+      // Ignore chmod error on read-only fs
+    }
+    return staticCandidate;
+  }
+  return binaryName;
+}
+
+const FFMPEG_BIN = resolveMediaBinary('ffmpeg', ffmpegStatic);
+const FFPROBE_BIN = resolveMediaBinary('ffprobe', ffprobeStatic?.path);
+
+function execFileAsync(
+  file: string,
+  args: readonly string[],
+  options?: { timeout?: number; maxBuffer?: number }
+): Promise<{ stdout: string; stderr: string }> {
+  const resolvedBin =
+    file === 'ffmpeg' ? FFMPEG_BIN : file === 'ffprobe' ? FFPROBE_BIN : file;
+  return rawExecFileAsync(resolvedBin, args, {
+    maxBuffer: 15 * 1024 * 1024,
+    ...options,
+  });
+}
 
 // Provide Node VM evaluator so youtubei.js can decipher signatureCipher and ?n= anti-throttle parameters
 Platform.shim.eval = async (
@@ -683,6 +731,18 @@ function extractCleanErrorMessage(err: unknown): string {
   return raw;
 }
 
+async function inspectStreamsWithFfmpeg(filePath: string): Promise<string> {
+  try {
+    const { stderr } = await execFileAsync('ffmpeg', ['-hide_banner', '-i', filePath], {
+      timeout: 15000,
+    });
+    return stderr || '';
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    return String(e?.stderr || e?.message || '');
+  }
+}
+
 async function probeDuration(filePath: string, fallbackSec = 15): Promise<number> {
   try {
     const { stdout } = await execFileAsync('ffprobe', [
@@ -695,10 +755,21 @@ async function probeDuration(filePath: string, fallbackSec = 15): Promise<number
       filePath,
     ]);
     const parsed = Number.parseFloat(stdout.trim());
-    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 10) / 10 : fallbackSec;
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed * 10) / 10;
+    }
   } catch {
-    return fallbackSec;
+    // Fallback to ffmpeg -i header inspection below
   }
+  const info = await inspectStreamsWithFfmpeg(filePath);
+  const m = info.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
+  if (m) {
+    const sec = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.round(sec * 10) / 10;
+    }
+  }
+  return fallbackSec;
 }
 
 async function probeHasAudio(filePath: string): Promise<boolean> {
@@ -714,10 +785,12 @@ async function probeHasAudio(filePath: string): Promise<boolean> {
       'csv=p=0',
       filePath,
     ]);
-    return stdout.trim().length > 0;
+    if (stdout.trim().length > 0) return true;
   } catch {
-    return false;
+    // Fallback to ffmpeg -i header inspection below
   }
+  const info = await inspectStreamsWithFfmpeg(filePath);
+  return /Stream\s+#\d+:\d+[^\n]*Audio:/i.test(info);
 }
 
 async function probeHasAudibleAudio(filePath: string): Promise<boolean> {
@@ -1712,12 +1785,37 @@ async function startServer() {
     return null;
   }
 
+  function resolveUploadRawPath(uploadId: string): string | null {
+    const cleanId = path.basename(uploadId);
+    if (!cleanId) return null;
+    const fromMem = mediaFileRegistry.get(`raw-${cleanId}`);
+    if (fromMem && fs.existsSync(fromMem)) return fromMem;
+    try {
+      const prefix = `${cleanId}.raw`;
+      const found = fs.readdirSync(MEDIA_DIR).find((f) => f.startsWith(prefix));
+      if (found) {
+        const full = path.join(MEDIA_DIR, found);
+        mediaFileRegistry.set(`raw-${cleanId}`, full);
+        return full;
+      }
+    } catch {
+      // Ignore directory scan error
+    }
+    return null;
+  }
+
   async function finalizeUploadedMedia(
     rawPath: string,
     origName: string,
     id: string,
     youtubeAudio?: { videoId?: string; startSec?: number; endSec?: number }
   ): Promise<VideoSource> {
+    if (!fs.existsSync(rawPath) || fs.statSync(rawPath).size < 64) {
+      throw new Error(
+        'Prijenos video fajla nije uspio (primljen prazan fajl). Provjerite konekciju i pokušajte ponovo.'
+      );
+    }
+
     let cleanName = origName;
     try {
       cleanName = decodeURIComponent(origName);
@@ -1759,11 +1857,22 @@ async function startServer() {
       colorTransfer = (vStream?.color_transfer ?? '').toLowerCase();
       aCodec = (aStream?.codec_name ?? '').toLowerCase();
     } catch {
-      // Handled below if ffmpeg cannot decode
+      // Fallback to ffmpeg stream inspection below
     }
 
     if (!vCodec) {
-      throw new Error('Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.');
+      const ffmpegInfo = await inspectStreamsWithFfmpeg(rawPath);
+      const vMatch = ffmpegInfo.match(/Stream\s+#\d+:\d+[^\n]*Video:\s*([a-zA-Z0-9_]+)/i);
+      const aMatch = ffmpegInfo.match(/Stream\s+#\d+:\d+[^\n]*Audio:\s*([a-zA-Z0-9_]+)/i);
+      if (vMatch?.[1]) {
+        vCodec = vMatch[1].toLowerCase();
+      }
+      if (!aCodec && aMatch?.[1]) {
+        aCodec = aMatch[1].toLowerCase();
+      }
+      if (ffmpegInfo.includes('yuv420p') && !pixFmt) {
+        pixFmt = 'yuv420p';
+      }
     }
 
     const ytVideoId =
@@ -1787,8 +1896,14 @@ async function startServer() {
     }
 
     // Browsers frequently render black frames if H.264 uses 10-bit, yuv422p/yuv444p, HDR transfers, or missing faststart moov atom.
-    const isStandard8Bit420 = pixFmt === 'yuv420p' && !vProfile.includes('10') && !colorTransfer.includes('arib') && !colorTransfer.includes('smpte2084');
-    const canStreamCopyVideo = ext === '.mp4' && vCodec === 'h264' && isStandard8Bit420 && !muxedYtAudioPath;
+    const isStandard8Bit420 =
+      Boolean(vCodec) &&
+      pixFmt === 'yuv420p' &&
+      !vProfile.includes('10') &&
+      !colorTransfer.includes('arib') &&
+      !colorTransfer.includes('smpte2084');
+    const canStreamCopyVideo =
+      ext === '.mp4' && vCodec === 'h264' && isStandard8Bit420 && !muxedYtAudioPath;
     const canStreamCopyAudio = !aCodec || aCodec === 'aac' || aCodec === 'mp3';
 
     const finalFileName = `${id}.mp4`;
@@ -1885,11 +2000,14 @@ async function startServer() {
         }
         finalHasAudio = aCodec ? await probeHasAudibleAudio(finalPath) : false;
       } else {
-        // Transcode any format/pixel-format (.mov, HEVC, 10-bit H.264, yuv444p, .mkv, .avi, .webm, etc.) to universal 8-bit H.264 yuv420p + stereo 44.1kHz AAC MP4
-        const args = [
+        // Transcode any format/pixel-format (.mov, HEVC, 10-bit H.264, yuv444p, .mkv, .avi, .webm, fragmented MP4, etc.)
+        // to universal 8-bit H.264 yuv420p + stereo 44.1kHz AAC MP4
+        const baseVideoArgs = [
           '-y',
           '-i',
           rawPath,
+          '-map',
+          '0:v:0',
           '-vf',
           'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
           '-c:v',
@@ -1904,17 +2022,45 @@ async function startServer() {
           '21',
           '-pix_fmt',
           'yuv420p',
-          ...(aCodec ? ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k'] : ['-an']),
-          '-movflags',
-          '+faststart',
-          finalPath,
         ];
-        await execFileAsync('ffmpeg', args, { timeout: 180000 });
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            [
+              ...baseVideoArgs,
+              '-map',
+              '0:a:0?',
+              '-c:a',
+              'aac',
+              '-ar',
+              '44100',
+              '-ac',
+              '2',
+              '-b:a',
+              '128k',
+              '-movflags',
+              '+faststart',
+              finalPath,
+            ],
+            { timeout: 180000 }
+          );
+        } catch {
+          // Retry video-only if an unusual or empty mobile audio track caused audio encoder failure
+          await execFileAsync(
+            'ffmpeg',
+            [...baseVideoArgs, '-an', '-movflags', '+faststart', finalPath],
+            { timeout: 180000 }
+          );
+        }
         if (rawPath !== finalPath && fs.existsSync(rawPath)) {
           fs.unlinkSync(rawPath);
         }
-        finalHasAudio = aCodec ? await probeHasAudibleAudio(finalPath) : false;
+        finalHasAudio = await probeHasAudibleAudio(finalPath);
       }
+    } catch {
+      throw new Error(
+        'Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.'
+      );
     } finally {
       // Cached YouTube audio slices in ytAudioCache are preserved briefly for export reuse;
       // only clean up non-cached temp files here.
@@ -1930,6 +2076,12 @@ async function startServer() {
           }
         }
       }
+    }
+
+    if (!fs.existsSync(finalPath) || fs.statSync(finalPath).size < 256) {
+      throw new Error(
+        'Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.'
+      );
     }
 
     mediaFileRegistry.set(id, finalPath);
@@ -1972,17 +2124,26 @@ async function startServer() {
 
   app.post(
     '/api/upload/chunk',
-    express.raw({ type: '*/*', limit: '10mb' }),
+    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
     (req, res) => {
       try {
         const uploadId = path.basename(String(req.query.uploadId ?? ''));
-        const rawPath = mediaFileRegistry.get(`raw-${uploadId}`);
+        const rawPath = resolveUploadRawPath(uploadId);
         if (!rawPath || !fs.existsSync(rawPath)) {
           res.status(404).json({ error: 'Upload session not found.' });
           return;
         }
-        const buf = req.body as Buffer;
-        if (!buf || !Buffer.isBuffer(buf)) {
+        let buf: Buffer | null = null;
+        if (Buffer.isBuffer(req.body)) {
+          buf = req.body;
+        } else if (
+          req.body &&
+          typeof req.body === 'object' &&
+          typeof (req.body as { chunkBase64?: unknown }).chunkBase64 === 'string'
+        ) {
+          buf = Buffer.from((req.body as { chunkBase64: string }).chunkBase64, 'base64');
+        }
+        if (!buf || buf.length === 0) {
           res.status(400).json({ error: 'Empty file chunk.' });
           return;
         }
@@ -2008,7 +2169,7 @@ async function startServer() {
             endSec: Number(req.body.youtubeAudio.endSec ?? 0),
           }
         : undefined;
-    const rawPath = mediaFileRegistry.get(`raw-${uploadId}`);
+    const rawPath = resolveUploadRawPath(uploadId);
     if (!rawPath || !fs.existsSync(rawPath)) {
       res.status(404).json({ error: 'Uploaded file was not found on the server.' });
       return;
@@ -3095,7 +3256,7 @@ async function startServer() {
       const safeExt = format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
       const outPath = path.join(EXPORT_DIR, `klipstudio-${stamp}.${safeExt}`);
 
-      const uploadedRawPath = uploadId ? mediaFileRegistry.get(`raw-${uploadId}`) : undefined;
+      const uploadedRawPath = uploadId ? resolveUploadRawPath(uploadId) : null;
       const inputBuf = req.body as Buffer;
 
       if (uploadedRawPath && fs.existsSync(uploadedRawPath) && fs.statSync(uploadedRawPath).size >= 100) {

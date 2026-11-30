@@ -979,12 +979,13 @@ export async function exportClipWithSubtitles(params: {
       const totalChunks = Math.max(1, Math.ceil(webmBlob.size / chunkSize));
       for (let i = 0; i < totalChunks; i++) {
         const slice = webmBlob.slice(i * chunkSize, Math.min(webmBlob.size, (i + 1) * chunkSize));
+        const chunkBuf = await slice.arrayBuffer();
         const chunkRes = await fetch(
           `/api/upload/chunk?uploadId=${encodeURIComponent(initData.uploadId)}&index=${i}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },
-            body: slice,
+            body: chunkBuf,
           }
         );
         if (!chunkRes.ok) {

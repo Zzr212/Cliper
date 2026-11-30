@@ -398,16 +398,19 @@ export default function App() {
         const start = i * chunkSize;
         const end = Math.min(file.size, start + chunkSize);
         const slice = file.slice(start, end);
+        const chunkBuf = await slice.arrayBuffer();
 
         const chunkRes = await fetch(
           `/api/upload/chunk?uploadId=${encodeURIComponent(initData.uploadId)}&index=${i}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },
-            body: slice,
+            body: chunkBuf,
           }
         );
-        const chunkData = await safeJson<{ ok?: boolean; error?: string }>(chunkRes);
+        const chunkData = await safeJson<{ ok?: boolean; bytes?: number; error?: string }>(
+          chunkRes
+        );
         if (!chunkRes.ok || !chunkData.ok) {
           throw new Error(chunkData.error || 'Error uploading video chunk.');
         }
