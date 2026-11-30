@@ -1,0 +1,230 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildDisplayMediaOptions,
+  buildStandaloneCaptureUrl,
+  clampTimeRange,
+  classifyDisplayCaptureError,
+  computeCaptureCropRect,
+  evaluateYouTubeAudioSyncAction,
+  extractYouTubeId,
+  formatTimecode,
+  isIosPlatform,
+  parseTimecode,
+  resolveYouTubeAudioSyncTime,
+  validateYouTubeClipRange,
+} from './youtube';
+
+test('extractYouTubeId handles standard, short, shorts, embed, and raw IDs', () => {
+  assert.equal(extractYouTubeId('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(extractYouTubeId('https://youtu.be/dQw4w9WgXcQ?t=12'), 'dQw4w9WgXcQ');
+  assert.equal(extractYouTubeId('https://youtube.com/shorts/abcDEF12345'), 'abcDEF12345');
+  assert.equal(extractYouTubeId('m.youtube.com/watch?v=xyz12345678&list=PL1'), 'xyz12345678');
+  assert.equal(extractYouTubeId('dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(extractYouTubeId('https://vimeo.com/123456'), null);
+  assert.equal(extractYouTubeId(''), null);
+});
+
+test('formatTimecode and parseTimecode roundtrip accurately', () => {
+  assert.equal(formatTimecode(0), '00:00.0');
+  assert.equal(formatTimecode(65.4), '01:05.4');
+  assert.equal(formatTimecode(3661, false), '01:01:01');
+
+  assert.equal(parseTimecode('01:05.4'), 65.4);
+  assert.equal(parseTimecode('12.5'), 12.5);
+  assert.equal(parseTimecode('01:01:01'), 3661);
+  assert.equal(parseTimecode('01:75'), null);
+  assert.equal(parseTimecode('abc'), null);
+});
+
+test('clampTimeRange enforces bounds and minimum clip gap', () => {
+  assert.deepEqual(clampTimeRange(-5, 200, 60, 1), { start: 0, end: 60 });
+  assert.deepEqual(clampTimeRange(25, 25.2, 60, 1), { start: 25, end: 26 });
+  assert.deepEqual(clampTimeRange(59.5, 60, 60, 1), { start: 59, end: 60 });
+});
+
+test('validateYouTubeClipRange enforces URL validity, bounds, and 3-minute max', () => {
+  const valid = validateYouTubeClipRange(
+    'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+    '00:10',
+    '03:10'
+  );
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.videoId, 'jNQXAC9IVRw');
+    assert.equal(valid.startSec, 10);
+    assert.equal(valid.endSec, 190);
+    assert.equal(valid.durationSec, 180);
+  }
+
+  const tooLong = validateYouTubeClipRange('https://youtu.be/jNQXAC9IVRw', '00:00', '03:01');
+  assert.equal(tooLong.ok, false);
+  if (!tooLong.ok) {
+    assert.match(tooLong.error, /3 minute/);
+  }
+
+  const inverted = validateYouTubeClipRange('https://youtu.be/jNQXAC9IVRw', '01:00', '00:30');
+  assert.equal(inverted.ok, false);
+
+  const badUrl = validateYouTubeClipRange('https://example.com/video', '00:00', '00:20');
+  assert.equal(badUrl.ok, false);
+});
+
+test('classifyDisplayCaptureError detects iframe blocks vs genuine user cancellation', () => {
+  const iframeInstant = classifyDisplayCaptureError('NotAllowedError', 'Permission denied', 45, true);
+  assert.equal(iframeInstant.kind, 'iframe-blocked');
+
+  const policyExplicit = classifyDisplayCaptureError(
+    'NotAllowedError',
+    'Access to the feature "display-capture" is disallowed by permissions policy.',
+    12,
+    false
+  );
+  assert.equal(policyExplicit.kind, 'iframe-blocked');
+
+  const standaloneCancel = classifyDisplayCaptureError('NotAllowedError', 'Permission denied', 1800, false);
+  assert.equal(standaloneCancel.kind, 'cancelled');
+
+  const url = buildStandaloneCaptureUrl('https://clip.example', '/', 'jNQXAC9IVRw', 15, 45, {
+    auto: true,
+    frame: '9:16',
+  });
+  assert.equal(url, 'https://clip.example/?yt=jNQXAC9IVRw&start=15&end=45&auto=1&frame=9%3A16');
+});
+
+test('computeCaptureCropRect crops strictly to player frame on desktop tab and mobile monitor', () => {
+  // Desktop 1:1 browser tab capture (1440x900)
+  const tabCrop = computeCaptureCropRect({
+    videoWidth: 1440,
+    videoHeight: 900,
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    targetRect: { left: 360, top: 180, width: 720, height: 405 },
+    displaySurface: 'browser',
+  });
+  assert.equal(tabCrop.sx, 360);
+  assert.equal(tabCrop.sy, 180);
+  assert.equal(tabCrop.outWidth, 720);
+  assert.equal(tabCrop.outHeight, 404); // Even dimension for H.264 yuv420p
+
+  // Mobile full-screen capture (1080x2400) with 360x680 viewport (3x DPR + top & bottom bars)
+  const mobileCrop = computeCaptureCropRect({
+    videoWidth: 1080,
+    videoHeight: 2400,
+    viewportWidth: 360,
+    viewportHeight: 680,
+    targetRect: { left: 100, top: 150, width: 160, height: 284 },
+    displaySurface: 'monitor',
+  });
+  // extraHeight = 2400 - 680*3 = 360 -> chromeTopOffset = round(360 * 0.55) = 198
+  // rawSh = 852 -> trimY = round(852 * 0.015) = 13 -> sy = 198 + 450 + 13 = 661, sh = 826
+  assert.equal(mobileCrop.sx, 300);
+  assert.equal(mobileCrop.sy, 661);
+  assert.equal(mobileCrop.outWidth, 480);
+  assert.equal(mobileCrop.outHeight, 826);
+});
+
+test('buildDisplayMediaOptions keeps local audio audible and resolveYouTubeAudioSyncTime aligns offsets', () => {
+  const opts = buildDisplayMediaOptions();
+  assert.equal(opts.audio.suppressLocalAudioPlayback, false);
+  assert.equal(opts.audio.echoCancellation, false);
+  assert.equal(opts.systemAudio, 'include');
+  assert.equal(opts.preferCurrentTab, true);
+
+  assert.equal(resolveYouTubeAudioSyncTime(4.25, 30, 45), 34.25);
+  assert.equal(resolveYouTubeAudioSyncTime(20, 30, 45), 45);
+  assert.equal(resolveYouTubeAudioSyncTime(-2, 12), 12);
+});
+
+test('evaluateYouTubeAudioSyncAction never spams seekTo while buffering or within cooldown', () => {
+  // Buffering (state 3) with huge drift must NOT seek or re-trigger playVideo
+  assert.deepEqual(
+    evaluateYouTubeAudioSyncAction({
+      playerState: 3,
+      currentYtTime: 0,
+      targetYtTime: 35,
+      nowMs: 5000,
+      lastSeekWallMs: 0,
+      lastPlayWallMs: 0,
+      clipChangedOrLooped: false,
+    }),
+    { shouldSeek: false, shouldPlay: false }
+  );
+
+  // Within 2000ms settle cooldown after a seek must NOT seek again
+  assert.deepEqual(
+    evaluateYouTubeAudioSyncAction({
+      playerState: 1,
+      currentYtTime: 30,
+      targetYtTime: 32,
+      nowMs: 2500,
+      lastSeekWallMs: 1000,
+      lastPlayWallMs: 1000,
+      clipChangedOrLooped: false,
+    }),
+    { shouldSeek: false, shouldPlay: false }
+  );
+
+  // Playing smoothly with minor drift (<1.25s) must NOT seek
+  assert.deepEqual(
+    evaluateYouTubeAudioSyncAction({
+      playerState: 1,
+      currentYtTime: 30.8,
+      targetYtTime: 31.6,
+      nowMs: 6000,
+      lastSeekWallMs: 1000,
+      lastPlayWallMs: 1000,
+      clipChangedOrLooped: false,
+    }),
+    { shouldSeek: false, shouldPlay: false }
+  );
+
+  // Large drift (>1.25s) after cooldown while playing DOES seek once
+  assert.deepEqual(
+    evaluateYouTubeAudioSyncAction({
+      playerState: 1,
+      currentYtTime: 30,
+      targetYtTime: 32,
+      nowMs: 6000,
+      lastSeekWallMs: 1000,
+      lastPlayWallMs: 1000,
+      clipChangedOrLooped: false,
+    }),
+    { shouldSeek: true, shouldPlay: false }
+  );
+
+  // Clip seam change / loop wrap seeks immediately (after 350ms guard)
+  assert.deepEqual(
+    evaluateYouTubeAudioSyncAction({
+      playerState: 1,
+      currentYtTime: 45,
+      targetYtTime: 30,
+      nowMs: 2000,
+      lastSeekWallMs: 1000,
+      lastPlayWallMs: 1000,
+      clipChangedOrLooped: true,
+    }),
+    { shouldSeek: true, shouldPlay: false }
+  );
+});
+
+test('isIosPlatform detects iPhone/iPadOS vs Desktop browsers', () => {
+  assert.equal(
+    isIosPlatform('Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15', 5),
+    true
+  );
+  assert.equal(
+    isIosPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 5),
+    true
+  );
+  assert.equal(
+    isIosPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36', 0),
+    false
+  );
+  assert.equal(
+    isIosPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0', 0),
+    false
+  );
+});
+
+

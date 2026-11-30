@@ -1,0 +1,364 @@
+export type SourceKind = 'youtube' | 'upload' | 'sample';
+
+export interface CaptionWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
+export interface CaptionSegment {
+  id: string;
+  start: number;
+  end: number;
+  text: string;
+  words: CaptionWord[];
+}
+
+export interface VideoSource {
+  id: string;
+  kind: SourceKind;
+  originalUrl?: string;
+  youtubeId?: string;
+  title: string;
+  author: string;
+  duration: number;
+  thumbnailUrl?: string;
+  streamUrl?: string;
+  embedOnly: boolean;
+  transcriptHint?: CaptionSegment[];
+  notice?: string;
+  clipStartOffset?: number;
+  clipEndOffset?: number;
+  hasAudio?: boolean;
+}
+
+export interface TimeRange {
+  start: number;
+  end: number;
+}
+
+export type PlayerHeightMode = 'default' | 'expanded70' | 'full100';
+
+export interface VideoEditSettings {
+  zoom: number; // 1.0 to 3.0 (non-destructive frame zoom)
+  panX: number; // -50 to 50 (% offset when zoomed)
+  panY: number; // -50 to 50 (% offset when zoomed)
+  cropTop: number; // 0 to 40 (%)
+  cropRight: number; // 0 to 40 (%)
+  cropBottom: number; // 0 to 40 (%)
+  cropLeft: number; // 0 to 40 (%)
+  rotation: 0 | 90 | 180 | 270;
+  straighten: number; // -45 to 45 deg
+  flipH: boolean;
+  flipV: boolean;
+  speed: number; // 0.5 to 2.0
+  brightness: number; // 50 to 150 (%)
+  contrast: number; // 50 to 150 (%)
+  saturation: number; // 0 to 200 (%)
+  warmth: number; // -50 to 50
+  vignette: number; // 0 to 100 (%)
+  volume: number; // 0 to 100 (%)
+}
+
+export type TextOverlayAnimation =
+  | 'none'
+  | 'fade'
+  | 'pop'
+  | 'slide-up'
+  | 'slide-down'
+  | 'zoom-in'
+  | 'bounce'
+  | 'typewriter'
+  | 'blur-reveal'
+  | 'glitch'
+  | 'glow';
+
+export interface TextOverlayItem {
+  id: string;
+  text: string;
+  start: number; // timeline seconds
+  end: number; // timeline seconds
+  x: number; // 5 to 95 (% from left)
+  y: number; // 5 to 95 (% from top)
+  scale: number; // 0.4 to 3.5
+  rotation: number; // -180 to 180 deg
+  fontFamily: string;
+  fontWeight: number;
+  fontSize: number; // base px on 1080px reference width (e.g. 54)
+  color: string;
+  bgColor: string;
+  bgOpacity: number; // 0 to 1
+  strokeColor: string;
+  strokeWidth: number; // 0 to 8
+  opacity: number; // 0.1 to 1
+  align: 'left' | 'center' | 'right';
+  uppercase: boolean;
+  animation: TextOverlayAnimation;
+}
+
+export type TimelineClipEffect =
+  | 'none'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'shake'
+  | 'flash'
+  | 'glitch'
+  | 'blur-in'
+  | 'warm-glow'
+  | 'vignette-pulse';
+
+export type TimelineClipTransition = 'none' | 'fade' | 'zoom' | 'flash';
+
+export interface VideoTimelineClip {
+  id: string;
+  sourceStart: number; // seconds in source video
+  sourceEnd: number; // seconds in source video
+  speed: number; // 0.25 to 4.0
+  volume: number; // 0 to 150 (%)
+  muted: boolean;
+  filterId: string | null; // null = inherit global filter, 'none' = force original, or specific filter id
+  filterIntensity: number; // 0 to 100
+  effect: TimelineClipEffect;
+  transition: TimelineClipTransition;
+  label?: string;
+}
+
+export type FilterCategory =
+  | 'Cinema'
+  | 'Film'
+  | 'Vintage'
+  | 'Moody'
+  | 'Vivid'
+  | 'Warm'
+  | 'Cool'
+  | 'B&W'
+  | 'Portrait'
+  | 'Cyber';
+
+export interface VideoFilterPreset {
+  id: string;
+  name: string;
+  category: FilterCategory | 'Original';
+  /** Numeric filter deltas applied proportionally by intensity (0..100). */
+  brightness?: number; // default 100
+  contrast?: number; // default 100
+  saturate?: number; // default 100
+  sepia?: number; // 0..100
+  grayscale?: number; // 0..100
+  hueRotate?: number; // deg
+  invert?: number; // 0..100
+  overlayColor?: string;
+  overlayOpacity?: number; // 0..0.45
+  overlayBlend?: 'overlay' | 'soft-light' | 'multiply' | 'screen' | 'color';
+  vignette?: number; // 0..60
+  swatchGradient: [string, string, string];
+}
+
+export type AnimationCategory =
+  | 'Kinetic & Pop'
+  | 'Rhythm & Karaoke'
+  | 'Slide & Motion'
+  | 'Focus & Cinema'
+  | '3D & Perspective'
+  | 'Elastic & Wave'
+  | 'Glow & Neon'
+  | 'Type & Classic';
+
+export type CaptionAnimation =
+  // Kinetic & Pop (8)
+  | 'word-pop'
+  | 'pop-elastic'
+  | 'stamp-drop'
+  | 'punch-zoom'
+  | 'snap-in'
+  | 'scale-snap'
+  | 'impact-slam'
+  | 'micro-pulse'
+  // Rhythm & Karaoke (7)
+  | 'karaoke'
+  | 'karaoke-glow'
+  | 'karaoke-box'
+  | 'word-underline'
+  | 'beat-bounce'
+  | 'rhythm-step'
+  | 'spotlight-word'
+  // Slide & Motion (9)
+  | 'slide-up'
+  | 'slide-down'
+  | 'slide-left'
+  | 'slide-right'
+  | 'diagonal-rise'
+  | 'glide-up'
+  | 'curtain-up'
+  | 'whip-left'
+  | 'whip-right'
+  // Focus & Cinema (6)
+  | 'blur-reveal'
+  | 'cinema-focus'
+  | 'soft-bloom'
+  | 'ghost-fade'
+  | 'mist-in'
+  | 'iris-open'
+  // 3D & Perspective (6)
+  | 'flip-x'
+  | 'flip-y'
+  | 'tilt-rise'
+  | 'swing-in'
+  | 'orbit-drop'
+  | 'card-flip'
+  // Elastic & Wave (6)
+  | 'bounce'
+  | 'spring-up'
+  | 'rubber-band'
+  | 'wave'
+  | 'float-hover'
+  | 'jello-pop'
+  // Glow & Neon (6)
+  | 'glow-beat'
+  | 'neon-flicker'
+  | 'cyber-pulse'
+  | 'laser-sweep'
+  | 'halo-flash'
+  | 'prism-shift'
+  // Type & Classic (6)
+  | 'typewriter'
+  | 'typewriter-cursor'
+  | 'word-reveal'
+  | 'wipe-right'
+  | 'fade'
+  | 'none';
+
+export type CaptionFrameStyle =
+  | 'none'
+  | 'solid-card'
+  | 'frosted-glass'
+  | 'pill-capsule'
+  | 'word-pills'
+  | 'active-word-box'
+  | 'active-word-underline'
+  | 'broadcast-bar'
+  | 'editorial-rules'
+  | 'double-frame'
+  | 'brutalist-offset'
+  | 'neon-border'
+  | 'gradient-ribbon'
+  | 'spotlight-halo'
+  | 'cinema-strip'
+  | 'highlighter-tape'
+  | 'corner-brackets'
+  | 'split-badge'
+  | 'bevel-dark'
+  | 'glass-specular'
+  | 'floating-shadow'
+  | 'retro-arcade'
+  | 'minimal-line'
+  | 'accent-glow-card';
+
+export type CaptionPositionPreset = 'top' | 'middle' | 'bottom';
+export type CaptionAlign = 'left' | 'center' | 'right';
+
+export interface CaptionPosition {
+  preset: CaptionPositionPreset;
+  offsetY: number; // 8 to 92 percentage from top
+  align: CaptionAlign;
+  maxWidthPct: number; // 55 to 94 percentage
+}
+
+export type StyleCategory =
+  | 'Apple Classic'
+  | 'TikTok Viral'
+  | 'Reels'
+  | 'Podcast'
+  | 'Cinema'
+  | 'Neon'
+  | 'Minimal'
+  | 'Bold'
+  | 'Retro'
+  | 'Contrast';
+
+export interface CaptionStylePreset {
+  id: string;
+  name: string;
+  category: StyleCategory;
+  frameStyle: CaptionFrameStyle;
+  fontFamily: string;
+  fontWeight: number;
+  fontSize: number; // base px on 1080px reference width (preview scales proportionally)
+  italic?: boolean;
+  textTransform: 'none' | 'uppercase' | 'lowercase';
+  letterSpacing: number; // em
+  lineHeight: number;
+  textColor: string;
+  highlightColor: string;
+  highlightBgColor?: string;
+  bgColor: string;
+  bgOpacity: number; // 0 to 1
+  borderRadius: number;
+  paddingX: number;
+  paddingY: number;
+  strokeColor?: string;
+  strokeWidth?: number;
+  shadowCss: string;
+  shadowCanvasColor?: string;
+  shadowCanvasBlur?: number;
+  backdropBlur?: number;
+  borderColor?: string;
+  borderWidth?: number;
+  defaultAnimation: CaptionAnimation;
+}
+
+export interface CaptionOverrides {
+  fontSizeScale: number; // 0.65 to 1.6
+  letterSpacingOffset: number; // -0.05 to 0.2 em
+  bgOpacityOverride: number | null; // null = use preset
+  borderRadiusOverride: number | null;
+  paddingScale: number; // 0.6 to 1.6
+  strokeWidthOverride: number | null;
+  shadowIntensity: number; // 0 to 2
+  textColorOverride: string | null;
+  highlightColorOverride: string | null;
+  bgColorOverride: string | null;
+  forceUppercase: boolean | null;
+  frameStyleOverride: CaptionFrameStyle | null;
+  animation: CaptionAnimation;
+}
+
+export type ExportPlatform =
+  | 'tiktok'
+  | 'instagram-reels'
+  | 'instagram-post'
+  | 'instagram-square'
+  | 'youtube-shorts'
+  | 'youtube-landscape';
+
+export type ExportQuality = '2160p' | '1080p' | '720p' | '480p';
+export type ExportFormat = 'mp4' | 'webm' | 'mov';
+export type VideoFitMode = 'cover' | 'contain-blur';
+
+export interface ExportSettings {
+  platform: ExportPlatform;
+  quality: ExportQuality;
+  format: ExportFormat;
+  fps: 30 | 60;
+  burnSubtitles: boolean;
+  fitMode: VideoFitMode;
+}
+
+export interface PlatformSpec {
+  id: ExportPlatform;
+  label: string;
+  shortLabel: string;
+  aspectRatio: string;
+  ratioNum: number;
+  ratioDen: number;
+  description: string;
+}
+
+export interface SampleClip {
+  id: string;
+  title: string;
+  author: string;
+  duration: number;
+  description: string;
+  language: string;
+}

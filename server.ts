@@ -1,0 +1,3607 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import vm from 'vm';
+import { execFile } from 'child_process';
+import { Readable } from 'stream';
+import { finished } from 'stream/promises';
+import { promisify } from 'util';
+import { Innertube, Platform, UniversalCache } from 'youtubei.js';
+import { createServer as createViteServer } from 'vite';
+import {
+  aggregateWhisperLanguageLogits,
+  alignScriptToIntervals,
+  buildSegmentsFromTimedWords,
+  computeSpeechRmsFrames,
+  encodePcm16MonoWav,
+  isWhisperHallucinationText,
+  normalizeAudioPeakLinear,
+  normalizeCaptionLanguageParam,
+  normalizeChunkSegmentsToWindow,
+  normalizeGroqLanguageNameToIso,
+  parseSilenceDetectOutput,
+  parseSrtOrVtt,
+  pickBestLanguageWindowIndex,
+  sanitizeTimedWords,
+  selectLanguageDetectionWindows,
+  snapSegmentToAcousticBounds,
+  splitAudioIntoSpeechWindows,
+  splitCaptionSegmentByPace,
+} from './src/utils/localCaptions';
+import {
+  buildTimelineAudioFilterGraph,
+  parseExportAudioPlanHeader,
+  parseMaxVolumeDb,
+  type ExportAudioClipSpec,
+} from './src/utils/exportAudio';
+import {
+  classifyYouTubeAuthState,
+  isValidOAuthTokens,
+  normalizeCookieInput,
+  type StoredYouTubeOAuthTokens,
+  type YouTubeAuthStatusSummary,
+} from './src/utils/youtubeAuth';
+import type {
+  CaptionSegment,
+  ExportFormat,
+  ExportPlatform,
+  ExportQuality,
+  SampleClip,
+  VideoSource,
+} from './src/types/studio';
+import { extractYouTubeId } from './src/utils/youtube';
+import { computeExportDimensions, distributeWordTimings } from './src/utils/captionTiming';
+
+const execFileAsync = promisify(execFile);
+
+// Provide Node VM evaluator so youtubei.js can decipher signatureCipher and ?n= anti-throttle parameters
+Platform.shim.eval = async (
+  data: { output: string },
+  env: Record<string, unknown>
+) => {
+  const properties: string[] = [];
+  if (typeof env.n === 'string') {
+    properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
+  }
+  if (typeof env.sig === 'string') {
+    properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
+  }
+  const code = `${data.output}\nreturn { ${properties.join(', ')} };`;
+  return new vm.Script(`(function() { ${code} })()`).runInNewContext({});
+};
+
+const PORT = Number(process.env.PORT) || 3000;
+const WORK_DIR = process.env.KLIPSTUDIO_WORK_DIR?.trim() || '/tmp/klipstudio';
+const MEDIA_DIR = path.join(WORK_DIR, 'media');
+const SAMPLE_DIR = path.join(WORK_DIR, 'samples');
+const EXPORT_DIR = path.join(WORK_DIR, 'exports');
+const MODEL_DIR = path.join(WORK_DIR, 'models');
+const YT_CACHE_DIR = path.join(WORK_DIR, 'yt-cache');
+const YT_OAUTH_FILE = path.join(WORK_DIR, 'yt-oauth.json');
+const YT_COOKIE_FILE = path.join(WORK_DIR, 'yt-cookie.txt');
+
+for (const dir of [WORK_DIR, MEDIA_DIR, SAMPLE_DIR, EXPORT_DIR, MODEL_DIR, YT_CACHE_DIR]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+interface LocalAsrPipeline {
+  (
+    audio: Float32Array,
+    options: Record<string, unknown>
+  ): Promise<{
+    text?: string;
+    chunks?: Array<{ text?: string; timestamp?: [number | null, number | null] }>;
+  }>;
+  processor: (audio: Float32Array) => Promise<{ input_features: unknown }>;
+  model: ((inputs: Record<string, unknown>) => Promise<{ logits: { data: Float32Array } }>) & {
+    generation_config?: {
+      decoder_start_token_id?: number;
+      lang_to_id?: Record<string, number>;
+    };
+  };
+}
+
+let localWhisperPromise: Promise<{
+  asr: LocalAsrPipeline;
+  Tensor: new (type: string, data: BigInt64Array | bigint[], dims: number[]) => unknown;
+}> | null = null;
+
+async function getLocalWhisperPipeline(): Promise<{
+  asr: LocalAsrPipeline;
+  Tensor: new (type: string, data: BigInt64Array | bigint[], dims: number[]) => unknown;
+}> {
+  if (!localWhisperPromise) {
+    localWhisperPromise = import('@huggingface/transformers')
+      .then(async ({ pipeline, env, Tensor }) => {
+        env.cacheDir = MODEL_DIR;
+        const asr = await pipeline('automatic-speech-recognition', 'Xenova/whisper-small', {
+          dtype: 'q8',
+        });
+        return {
+          asr: asr as unknown as LocalAsrPipeline,
+          Tensor: Tensor as unknown as new (
+            type: string,
+            data: BigInt64Array | bigint[],
+            dims: number[]
+          ) => unknown,
+        };
+      })
+      .catch((err) => {
+        localWhisperPromise = null;
+        throw err;
+      });
+  }
+  return localWhisperPromise;
+}
+
+// Clean wide-band speech filter WITHOUT dynaudnorm (preserves crisp silence valleys & consonant sibilants)
+const SPEECH_AUDIO_FILTER = 'highpass=f=80,lowpass=f=7600';
+
+async function extractPcm16kMono(
+  mediaPath: string,
+  start: number,
+  end: number,
+  useSpeechFilter = true
+): Promise<{ samples: Float32Array; rmsFrames: number[]; overallRms: number }> {
+  const pcmPath = path.join(WORK_DIR, `pcm-${Date.now()}-${Math.floor(Math.random() * 10000)}.f32`);
+  const safeStart = Math.max(0, start);
+  const safeSpan = Math.max(0.5, end - safeStart);
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        mediaPath,
+        ...(safeStart > 0 ? ['-ss', safeStart.toFixed(3)] : []),
+        '-t',
+        safeSpan.toFixed(3),
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        ...(useSpeechFilter ? ['-af', SPEECH_AUDIO_FILTER] : []),
+        '-f',
+        'f32le',
+        pcmPath,
+      ],
+      { timeout: 45000 }
+    );
+
+    if (!fs.existsSync(pcmPath)) {
+      return { samples: new Float32Array(0), rmsFrames: [], overallRms: 0 };
+    }
+    const buf = fs.readFileSync(pcmPath);
+    if (buf.byteLength < 1600) {
+      return { samples: new Float32Array(0), rmsFrames: [], overallRms: 0 };
+    }
+
+    const sampleCount = Math.floor(buf.byteLength / 4);
+    const rawSamples = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      rawSamples[i] = buf.readFloatLE(i * 4);
+    }
+
+    // Apply uniform linear gain on faint recordings while keeping silence floor unboosted
+    const samples = normalizeAudioPeakLinear(rawSamples, 0.72, 8);
+    const rmsFrames = computeSpeechRmsFrames(samples, 16000, 0.05);
+    let sumSq = 0;
+    const stride = Math.max(1, Math.floor(sampleCount / 40000));
+    let checked = 0;
+    for (let i = 0; i < sampleCount; i += stride) {
+      const v = samples[i];
+      sumSq += v * v;
+      checked++;
+    }
+    const overallRms = Math.sqrt(sumSq / Math.max(1, checked));
+
+    return { samples, rmsFrames, overallRms };
+  } catch {
+    return { samples: new Float32Array(0), rmsFrames: [], overallRms: 0 };
+  } finally {
+    if (fs.existsSync(pcmPath)) {
+      try {
+        fs.unlinkSync(pcmPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
+/**
+ * Runs Whisper encoder-decoder language classification across up to 3 high-modulation speech windows
+ * and aggregates log-probabilities so noisy/silent intros never trigger wrong language detection.
+ */
+async function detectLocalWhisperLanguage(
+  asr: LocalAsrPipeline,
+  TensorCtor: new (type: string, data: BigInt64Array | bigint[], dims: number[]) => unknown,
+  audio: Float32Array
+): Promise<{ isoCode: string; whisperLanguage: string; displayLabel: string }> {
+  const langToId = asr.model.generation_config?.lang_to_id;
+  const startId = asr.model.generation_config?.decoder_start_token_id ?? 50258;
+
+  if (!langToId || Object.keys(langToId).length === 0) {
+    return { isoCode: 'en', whisperLanguage: 'english', displayLabel: 'English' };
+  }
+
+  const windows = selectLanguageDetectionWindows(audio, 16000, 16, 3);
+  const sampleSlices =
+    windows.length > 0
+      ? windows.map((w) => audio.subarray(w.startSample, w.endSample))
+      : [audio.subarray(0, Math.min(audio.length, 16000 * 20))];
+
+  const windowLogits: ArrayLike<number>[] = [];
+  for (const slice of sampleSlices) {
+    if (slice.length < 1600) continue;
+    const inputs = await asr.processor(slice);
+    const decoderInputIds = new TensorCtor('int64', [BigInt(startId)], [1, 1]);
+    const out = await asr.model({
+      input_features: inputs.input_features,
+      decoder_input_ids: decoderInputIds,
+    });
+    windowLogits.push(out.logits.data);
+  }
+
+  const result = aggregateWhisperLanguageLogits(windowLogits, langToId);
+  return {
+    isoCode: result.isoCode,
+    whisperLanguage: result.whisperLanguage,
+    displayLabel: result.displayLabel,
+  };
+}
+
+async function extractEmbeddedSubtitles(
+  mediaPath: string,
+  start: number,
+  end: number
+): Promise<CaptionSegment[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        's',
+        '-show_entries',
+        'stream=index',
+        '-of',
+        'csv=p=0',
+        mediaPath,
+      ],
+      { timeout: 6000 }
+    );
+    if (!stdout.trim()) return [];
+
+    const tmpSrt = path.join(WORK_DIR, `sub-${Date.now()}.srt`);
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', mediaPath, '-map', '0:s:0', '-f', 'srt', tmpSrt],
+        { timeout: 12000 }
+      );
+      if (!fs.existsSync(tmpSrt)) return [];
+      const raw = fs.readFileSync(tmpSrt, 'utf8');
+      const parsed = parseSrtOrVtt(raw).filter((s) => s.end >= start && s.start <= end);
+      return parsed;
+    } finally {
+      if (fs.existsSync(tmpSrt)) fs.unlinkSync(tmpSrt);
+    }
+  } catch {
+    return [];
+  }
+}
+
+async function transcribeWithLocalWhisper(params: {
+  mediaPath: string;
+  start: number;
+  end: number;
+  language?: string;
+  pace: 'short' | 'medium' | 'sentence';
+}): Promise<{ segments: CaptionSegment[]; detectedLanguage?: string }> {
+  const { mediaPath, start, end, language, pace } = params;
+  const { samples, rmsFrames, overallRms } = await extractPcm16kMono(mediaPath, start, end, true);
+  if (samples.length < 400 || overallRms < 0.0025) {
+    return { segments: [] };
+  }
+
+  const { asr, Tensor } = await getLocalWhisperPipeline();
+  const normLang = normalizeCaptionLanguageParam(language);
+  let whisperLang = normLang.whisperName;
+  let detectedLanguage = normLang.isAuto ? undefined : normLang.displayLabel;
+
+  if (normLang.isAuto || !whisperLang) {
+    const detected = await detectLocalWhisperLanguage(asr, Tensor, samples);
+    whisperLang = detected.whisperLanguage;
+    detectedLanguage = detected.displayLabel;
+  }
+
+  // Split clip at low-RMS pause valleys into <= 21s chunks so Whisper stays inside
+  // its optimal 30s receptive field with zero dropped endings or stride drift.
+  const windows = splitAudioIntoSpeechWindows(rmsFrames, start, end, 0.05, 18, 9, 21);
+  const maxWords = pace === 'short' ? 4 : pace === 'medium' ? 6 : 10;
+  const allSegments: CaptionSegment[] = [];
+
+  for (const win of windows) {
+    if (!win.hasSpeech) continue;
+    const sIdx = Math.max(0, Math.floor((win.start - start) * 16000));
+    const eIdx = Math.min(samples.length, Math.ceil((win.end - start) * 16000));
+    if (eIdx - sIdx < 1600) continue;
+
+    const winAudio = samples.subarray(sIdx, eIdx);
+    const winDur = Math.max(0.5, win.end - win.start);
+
+    let rawChunks: Array<{ text?: string; timestamp?: [number | null, number | null] }> = [];
+    let isWordLevel = false;
+
+    try {
+      const wordOut = await asr(winAudio, {
+        language: whisperLang,
+        task: 'transcribe',
+        return_timestamps: 'word',
+        no_repeat_ngram_size: 3,
+        condition_on_prev_tokens: false,
+      });
+      if (Array.isArray(wordOut?.chunks) && wordOut.chunks.length > 0) {
+        rawChunks = wordOut.chunks;
+        isWordLevel = true;
+      }
+    } catch {
+      rawChunks = [];
+    }
+
+    if (rawChunks.length === 0) {
+      const segOut = await asr(winAudio, {
+        language: whisperLang,
+        task: 'transcribe',
+        return_timestamps: true,
+        no_repeat_ngram_size: 3,
+        condition_on_prev_tokens: false,
+      });
+      rawChunks =
+        Array.isArray(segOut?.chunks) && segOut.chunks.length > 0
+          ? segOut.chunks
+          : segOut?.text?.trim()
+          ? [{ text: segOut.text.trim(), timestamp: [0, winDur] }]
+          : [];
+      isWordLevel = false;
+    }
+
+    let winSegments: CaptionSegment[] = [];
+
+    if (isWordLevel) {
+      const timedWords: Array<{ word: string; start: number; end: number }> = [];
+      for (const ch of rawChunks) {
+        const w = String(ch.text ?? '')
+          .replace(/\[[^\]]*\]/g, '')
+          .replace(/\([^)]*\)/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!w || isWhisperHallucinationText(w)) continue;
+        const t0 = typeof ch.timestamp?.[0] === 'number' ? ch.timestamp[0] : 0;
+        const t1 =
+          typeof ch.timestamp?.[1] === 'number' && ch.timestamp[1] > t0
+            ? ch.timestamp[1]
+            : Math.min(winDur, t0 + Math.max(0.18, w.length * 0.055));
+        timedWords.push({ word: w, start: t0, end: t1 });
+      }
+
+      const built = buildSegmentsFromTimedWords(timedWords, win.start, win.end, pace);
+      for (const seg of built) {
+        if (isWhisperHallucinationText(seg.text)) continue;
+        const snapped = snapSegmentToAcousticBounds(seg.start, seg.end, rmsFrames, start, 0.05);
+        if (!snapped.hasEnergy) continue;
+        const s = snapped.start;
+        const e = Math.max(s + 0.22, snapped.end);
+        winSegments.push({
+          ...seg,
+          start: s,
+          end: e,
+          words: seg.words.map((wd) => {
+            const ws = Math.max(s, Math.min(e - 0.05, wd.start));
+            const we = Math.max(ws + 0.05, Math.min(e, wd.end));
+            return { word: wd.word, start: Math.round(ws * 100) / 100, end: Math.round(we * 100) / 100 };
+          }),
+        });
+      }
+    } else {
+      const rawSegs: Array<{ start: number; end: number; text: string }> = [];
+      for (const ch of rawChunks) {
+        const cleanText = String(ch.text ?? '')
+          .replace(/\[[^\]]*\]/g, '')
+          .replace(/\([^)]*\)/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!cleanText || isWhisperHallucinationText(cleanText)) continue;
+        const relS = typeof ch.timestamp?.[0] === 'number' ? ch.timestamp[0] : 0;
+        const relE =
+          typeof ch.timestamp?.[1] === 'number' && ch.timestamp[1] > relS
+            ? ch.timestamp[1]
+            : Math.min(winDur, relS + Math.max(1.0, cleanText.split(/\s+/).length * 0.35));
+
+        const words = cleanText.split(/\s+/).filter(Boolean);
+        if (words.length <= maxWords) {
+          rawSegs.push({ start: win.start + relS, end: win.start + relE, text: cleanText });
+        } else {
+          const span = Math.max(0.4, relE - relS);
+          let cursor = relS;
+          for (let i = 0; i < words.length; i += maxWords) {
+            const sub = words.slice(i, i + maxWords).join(' ');
+            const subW = sub.split(/\s+/).length;
+            const dur = Math.max(0.25, (subW / words.length) * span);
+            rawSegs.push({
+              start: win.start + cursor,
+              end: win.start + Math.min(relE, cursor + dur),
+              text: sub,
+            });
+            cursor = Math.min(relE, cursor + dur);
+          }
+        }
+      }
+      winSegments = normalizeChunkSegmentsToWindow(
+        rawSegs,
+        win.start,
+        win.end,
+        start,
+        end,
+        rmsFrames,
+        0.05
+      );
+    }
+
+    for (const seg of winSegments) {
+      for (const paced of splitCaptionSegmentByPace(seg, pace)) {
+        const prev = allSegments[allSegments.length - 1];
+        const clampedStart = prev ? Math.max(paced.start, prev.end) : paced.start;
+        if (clampedStart >= end - 0.15) continue;
+        const clampedEnd = Math.max(clampedStart + 0.22, Math.min(end, paced.end));
+        allSegments.push({
+          id: `whisper-${allSegments.length + 1}-${Math.round(clampedStart * 100)}`,
+          start: Math.round(clampedStart * 100) / 100,
+          end: Math.round(clampedEnd * 100) / 100,
+          text: paced.text,
+          words: paced.words.length
+            ? paced.words
+            : distributeWordTimings(paced.text, clampedStart, clampedEnd),
+        });
+      }
+    }
+  }
+
+  return { segments: allSegments, detectedLanguage };
+}
+
+class GroqApiError extends Error {
+  status: number;
+  code: string;
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * Sample-accurate Groq Whisper Large v3 Turbo transcription for a single <= 22s WAV chunk.
+ * Uses direct in-memory 16kHz PCM WAV slices (zero FFmpeg re-seek drift or MP3 padding)
+ * and snaps segment edges cleanly to the 50ms RMS speech profile.
+ */
+async function transcribeWithGroqFreeTier(params: {
+  wavBuffer: Buffer;
+  apiKey: string;
+  start: number;
+  end: number;
+  language?: string;
+  pace: 'short' | 'medium' | 'sentence';
+  rmsFrames?: number[];
+  clipStart?: number;
+}): Promise<{ segments: CaptionSegment[]; detectedIso?: string; detectedLanguage?: string }> {
+  const { wavBuffer, apiKey, start, end, language, pace, rmsFrames = [], clipStart = start } = params;
+  if (!apiKey.trim()) {
+    throw new GroqApiError('Groq API key is required for AI captions.', 401, 'GROQ_KEY_REQUIRED');
+  }
+
+  const normLang = normalizeCaptionLanguageParam(language);
+  const winDur = Math.max(0.5, end - start);
+
+  const form = new FormData();
+  form.append('file', new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' }), 'clip.wav');
+  form.append('model', 'whisper-large-v3-turbo');
+  form.append('response_format', 'verbose_json');
+  form.append('temperature', '0');
+  form.append('timestamp_granularities[]', 'word');
+  form.append('timestamp_granularities[]', 'segment');
+  if (!normLang.isAuto && normLang.isoCode) {
+    form.append('language', normLang.isoCode);
+  }
+
+  const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+    body: form,
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    let parsedMsg = errText;
+    try {
+      const parsedErr = JSON.parse(errText) as { error?: { message?: string } };
+      if (parsedErr?.error?.message) parsedMsg = parsedErr.error.message;
+    } catch {
+      // Keep raw text
+    }
+    if (res.status === 401 || res.status === 403 || parsedMsg.toLowerCase().includes('invalid api key')) {
+      throw new GroqApiError(
+        'Invalid Groq API key. Please check your key and try again.',
+        401,
+        'GROQ_INVALID_KEY'
+      );
+    }
+    if (res.status === 429) {
+      throw new GroqApiError(
+        'Groq rate limit reached. Please wait a few seconds and try again.',
+        429,
+        'GROQ_RATE_LIMIT'
+      );
+    }
+    throw new GroqApiError(
+      `Groq transcription error (${res.status}): ${parsedMsg.slice(0, 200)}`,
+      res.status >= 400 ? res.status : 502,
+      'GROQ_API_ERROR'
+    );
+  }
+
+  const data = (await res.json()) as {
+    language?: string;
+    words?: Array<{ word?: string; start?: number; end?: number }>;
+    segments?: Array<{ start?: number; end?: number; text?: string }>;
+  };
+
+  let rawBuilt: CaptionSegment[] = [];
+  if (Array.isArray(data.words) && data.words.length > 0) {
+    const cleanWords = sanitizeTimedWords(data.words, winDur);
+    if (cleanWords.length > 0) {
+      rawBuilt = buildSegmentsFromTimedWords(cleanWords, start, end, pace);
+    }
+  }
+  if (rawBuilt.length === 0 && Array.isArray(data.segments) && data.segments.length > 0) {
+    rawBuilt = normalizeChunkSegmentsToWindow(
+      data.segments.map((s) => ({
+        start: Number(s.start || 0),
+        end: Number(s.end || 0),
+        text: String(s.text ?? '').trim(),
+      })),
+      start,
+      end,
+      clipStart,
+      Math.max(end, clipStart + 1),
+      rmsFrames,
+      0.05
+    );
+  }
+
+  const segments: CaptionSegment[] = [];
+  for (const seg of rawBuilt) {
+    if (isWhisperHallucinationText(seg.text)) continue;
+    if (rmsFrames.length > 0) {
+      const snapped = snapSegmentToAcousticBounds(seg.start, seg.end, rmsFrames, clipStart, 0.05);
+      if (!snapped.hasEnergy) continue;
+      const s = snapped.start;
+      const e = Math.max(s + 0.2, snapped.end);
+      segments.push({
+        ...seg,
+        start: s,
+        end: e,
+        words: seg.words.map((wd) => {
+          const ws = Math.max(s, Math.min(e - 0.04, wd.start));
+          const we = Math.max(ws + 0.04, Math.min(e, wd.end));
+          return {
+            word: wd.word,
+            start: Math.round(ws * 100) / 100,
+            end: Math.round(we * 100) / 100,
+          };
+        }),
+      });
+    } else {
+      segments.push(seg);
+    }
+  }
+
+  const mappedLang = normalizeGroqLanguageNameToIso(data.language);
+  return {
+    segments,
+    detectedIso: mappedLang.isoCode ?? (normLang.isAuto ? undefined : normLang.isoCode),
+    detectedLanguage:
+      mappedLang.displayLabel ?? (normLang.isAuto ? undefined : normLang.displayLabel),
+  };
+}
+
+const SAMPLE_CLIPS: (SampleClip & {
+  colors: [string, string];
+  script: { start: number; end: number; text: string }[];
+})[] = [
+  {
+    id: 'sample-podcast',
+    title: 'Building Deep Focus and Creative Consistency',
+    author: 'ClipStudio Podcast Demo',
+    duration: 16,
+    description: 'Sample podcast clip for testing local captions, filters, and 9:16 export.',
+    language: 'en',
+    colors: ['#0f172a', '#1d4ed8'],
+    script: [
+      { start: 0.4, end: 3.4, text: 'The biggest mistake creators make at the start' },
+      { start: 3.6, end: 6.8, text: 'is waiting for perfect inspiration before recording.' },
+      { start: 7.1, end: 10.6, text: 'Real momentum starts when you build a simple system' },
+      { start: 10.8, end: 15.2, text: 'and publish sharp short-form clips every single day.' },
+    ],
+  },
+  {
+    id: 'sample-tech',
+    title: 'Why Short Vertical Clips Dominate Attention',
+    author: 'ClipStudio Creator Lab',
+    duration: 14,
+    description: 'Fast-paced clip tailored for TikTok, Instagram Reels, and YouTube Shorts.',
+    language: 'en',
+    colors: ['#18181b', '#0f766e'],
+    script: [
+      { start: 0.3, end: 3.1, text: 'In the first three seconds viewers decide everything.' },
+      { start: 3.3, end: 6.5, text: 'Crisp captions that track every spoken word' },
+      { start: 6.7, end: 10.1, text: 'more than double watch time and retention' },
+      { start: 10.3, end: 13.5, text: 'even when people watch completely on mute.' },
+    ],
+  },
+];
+
+// Track known media files on disk by source ID
+const mediaFileRegistry = new Map<string, string>();
+
+function extractCleanErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error.');
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string; code?: number } };
+    if (parsed?.error?.message) {
+      if (parsed.error.code === 503) {
+        return 'Service is temporarily busy. Please try again in a few seconds.';
+      }
+      return parsed.error.message;
+    }
+  } catch {
+    // Not raw JSON
+  }
+  if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
+    return 'Service is temporarily busy. Please try again in a few seconds.';
+  }
+  if (raw.includes('Command failed: ffmpeg') || raw.includes('ffmpeg version')) {
+    return 'This video has no valid audio stream or uses an unsupported format. Try a video file with audio enabled.';
+  }
+  return raw;
+}
+
+async function probeDuration(filePath: string, fallbackSec = 15): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'default=noprint_wrappers=1:nokey=1',
+      filePath,
+    ]);
+    const parsed = Number.parseFloat(stdout.trim());
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 10) / 10 : fallbackSec;
+  } catch {
+    return fallbackSec;
+  }
+}
+
+async function probeHasAudio(filePath: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-select_streams',
+      'a',
+      '-show_entries',
+      'stream=codec_type',
+      '-of',
+      'csv=p=0',
+      filePath,
+    ]);
+    return stdout.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function probeHasAudibleAudio(filePath: string): Promise<boolean> {
+  if (!(await probeHasAudio(filePath))) return false;
+  try {
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-i', filePath, '-vn', '-af', 'volumedetect', '-f', 'null', '-'],
+      { timeout: 15000 }
+    );
+    const maxDb = parseMaxVolumeDb(stderr);
+    // Suspended mobile AudioContext / silent Opus tracks report <= -90 dB or -inf dB
+    return maxDb === null ? true : maxDb > -88;
+  } catch {
+    // Unreadable or empty audio stream cannot be transcribed/filtered safely
+    return false;
+  }
+}
+
+async function ensureSampleVideo(sampleId: string): Promise<string> {
+  const sample = SAMPLE_CLIPS.find((s) => s.id === sampleId) ?? SAMPLE_CLIPS[0];
+  const outPath = path.join(SAMPLE_DIR, `${sample.id}.mp4`);
+  if (fs.existsSync(outPath) && fs.statSync(outPath).size > 5000) {
+    mediaFileRegistry.set(sample.id, outPath);
+    return outPath;
+  }
+
+  // Generate clean 16:9 1280x720 animated studio backdrop + pleasant ambient audio pulse via fast ffmpeg filters
+  const [c1, c2] = sample.colors;
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=${c1}:s=1280x720:d=${sample.duration}:r=30`,
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=220:sample_rate=44100:duration=${sample.duration}`,
+      '-vf',
+      `drawbox=x=0:y=0:w=1280:h=400:color=${c2}@0.38:t=fill,drawbox=x=120:y=100:w=1040:h=520:color=#ffffff@0.08:t=2,hue=h='t*18',format=yuv420p`,
+      '-af',
+      'volume=0.05',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '96k',
+      '-shortest',
+      outPath,
+    ],
+    { timeout: 30000 }
+  );
+
+  mediaFileRegistry.set(sample.id, outPath);
+  return outPath;
+}
+
+function normalizeSegments(
+  raw: { start: number; end: number; text: string; words?: { word: string; start: number; end: number }[] }[],
+  minTime: number,
+  maxTime: number
+): CaptionSegment[] {
+  return raw
+    .map((item, idx) => {
+      const start = Math.max(minTime, Math.min(maxTime - 0.2, Number(item.start) || minTime));
+      const end = Math.max(start + 0.2, Math.min(maxTime, Number(item.end) || start + 1.5));
+      const text = String(item.text ?? '').trim();
+      if (!text) return null;
+
+      let words = Array.isArray(item.words)
+        ? item.words
+            .map((w) => ({
+              word: String(w.word ?? '').trim(),
+              start: Math.max(start, Math.min(end, Number(w.start) || start)),
+              end: Math.max(start, Math.min(end, Number(w.end) || end)),
+            }))
+            .filter((w) => w.word.length > 0)
+        : [];
+
+      if (!words.length) {
+        words = distributeWordTimings(text, start, end);
+      }
+
+      return {
+        id: `cap-${idx + 1}-${Math.round(start * 100)}`,
+        start: Math.round(start * 100) / 100,
+        end: Math.round(end * 100) / 100,
+        text,
+        words,
+      };
+    })
+    .filter((s): s is CaptionSegment => s !== null);
+}
+
+function streamFileWithRange(req: express.Request, res: express.Response, filePath: string, mime: string) {
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Media fajl nije pronađen.' });
+    return;
+  }
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const range = req.headers.range;
+
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = Number.parseInt(parts[0], 10);
+    const end = parts[1] ? Number.parseInt(parts[1], 10) : fileSize - 1;
+    if (Number.isNaN(start) || start >= fileSize || end >= fileSize) {
+      res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': chunkSize,
+      'Content-Type': mime,
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, {
+      'Content-Length': fileSize,
+      'Content-Type': mime,
+      'Accept-Ranges': 'bytes',
+    });
+    fs.createReadStream(filePath).pipe(res);
+  }
+}
+
+function escapeAssText(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\n/g, '\\N');
+}
+
+function hexToAssColor(hex: string, alpha01 = 1): string {
+  const clean = hex.replace('#', '').trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean.padEnd(6, '0').slice(0, 6);
+  const r = full.slice(0, 2);
+  const g = full.slice(2, 4);
+  const b = full.slice(4, 6);
+  // ASS alpha: 00 = opaque, FF = transparent
+  const a = Math.round((1 - Math.max(0, Math.min(1, alpha01))) * 255)
+    .toString(16)
+    .padStart(2, '0')
+    .toUpperCase();
+  return `&H${a}${b}${g}${r}`.toUpperCase();
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  app.use(express.json({ limit: '15mb' }));
+
+  // Periodic cleanup of stale temporary uploads/exports (>6h old) to keep Ubuntu server disk clean
+  const cleanupStaleWorkFiles = () => {
+    const maxAgeMs = 6 * 60 * 60 * 1000;
+    const now = Date.now();
+    for (const dir of [MEDIA_DIR, EXPORT_DIR]) {
+      try {
+        for (const name of fs.readdirSync(dir)) {
+          const full = path.join(dir, name);
+          try {
+            const st = fs.statSync(full);
+            if (st.isFile() && now - st.mtimeMs > maxAgeMs) {
+              fs.unlinkSync(full);
+            }
+          } catch {
+            // Ignore race
+          }
+        }
+      } catch {
+        // Ignore directory read error
+      }
+    }
+  };
+  setInterval(cleanupStaleWorkFiles, 30 * 60 * 1000).unref();
+
+  app.get('/api/health', (_req, res) => {
+    const hasGroqKey = Boolean(process.env.GROQ_API_KEY?.trim());
+    res.json({
+      ok: true,
+      hasGroqKey,
+      hasAiCaptions: hasGroqKey,
+    });
+  });
+
+  app.get('/api/samples', (_req, res) => {
+    res.json({
+      samples: SAMPLE_CLIPS.map(({ id, title, author, duration, description, language }) => ({
+        id,
+        title,
+        author,
+        duration,
+        description,
+        language,
+      })),
+    });
+  });
+
+  app.get('/api/samples/:id/video', async (req, res) => {
+    try {
+      const sample = SAMPLE_CLIPS.find((s) => s.id === req.params.id);
+      if (!sample) {
+        res.status(404).json({ error: 'Sample clip not found.' });
+        return;
+      }
+      const filePath = await ensureSampleVideo(sample.id);
+      streamFileWithRange(req, res, filePath, 'video/mp4');
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error generating sample video.' });
+    }
+  });
+
+  app.get('/api/media/:id', (req, res) => {
+    const safeId = path.basename(req.params.id);
+    const registered = mediaFileRegistry.get(safeId) ?? path.join(MEDIA_DIR, safeId);
+    const ext = path.extname(registered).toLowerCase();
+    const mime =
+      ext === '.jpg' || ext === '.jpeg'
+        ? 'image/jpeg'
+        : ext === '.png'
+        ? 'image/png'
+        : ext === '.webm'
+        ? 'video/webm'
+        : ext === '.mov'
+        ? 'video/quicktime'
+        : 'video/mp4';
+    streamFileWithRange(req, res, registered, mime);
+  });
+
+  async function generatePosterFrame(videoPath: string, id: string): Promise<string | undefined> {
+    const posterFileName = `${id}-poster.jpg`;
+    const posterPath = path.join(MEDIA_DIR, posterFileName);
+    for (const ss of ['0.15', '0']) {
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-ss', ss, '-i', videoPath, '-vframes', '1', '-q:v', '3', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', posterPath],
+          { timeout: 15000 }
+        );
+        if (fs.existsSync(posterPath) && fs.statSync(posterPath).size > 200) {
+          mediaFileRegistry.set(posterFileName, posterPath);
+          return `/api/media/${posterFileName}`;
+        }
+      } catch {
+        // Retry at t=0 if ss=0.15 fails on ultra-short clips
+      }
+    }
+    return undefined;
+  }
+
+  const ytAudioCache = new Map<
+    string,
+    { videoId: string; startSec: number; endSec: number; filePath: string; createdAt: number }
+  >();
+
+  function resolveMediaPath(videoId?: string): string | null {
+    if (!videoId) return null;
+    const safeId = path.basename(videoId);
+    const fromReg = mediaFileRegistry.get(safeId) ?? mediaFileRegistry.get(`${safeId}.mp4`);
+    if (fromReg && fs.existsSync(fromReg)) return fromReg;
+    const inMedia = path.join(MEDIA_DIR, safeId.endsWith('.mp4') ? safeId : `${safeId}.mp4`);
+    if (fs.existsSync(inMedia)) return inMedia;
+    const inSample = path.join(SAMPLE_DIR, safeId.endsWith('.mp4') ? safeId : `${safeId}.mp4`);
+    if (fs.existsSync(inSample)) return inSample;
+    return null;
+  }
+
+  async function extractYouTubeTranscriptHint(
+    videoId: string,
+    clipStart: number,
+    clipEnd: number
+  ): Promise<CaptionSegment[]> {
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return [];
+    const clipDur = Math.max(1, clipEnd - clipStart);
+    try {
+      const { ClientType, Log } = await import('youtubei.js');
+      Log.setLevel(Log.Level.NONE);
+      for (const clientType of [ClientType.WEB, ClientType.MWEB]) {
+        try {
+          const yt = await Innertube.create({
+            client_type: clientType,
+            retrieve_player: false,
+          });
+          const info = await yt.getInfo(videoId);
+          const transcriptData = await info.getTranscript();
+          const initialSegments =
+            transcriptData?.transcript?.content?.body?.initial_segments ?? [];
+          const parsed: { start: number; end: number; text: string }[] = [];
+          for (const seg of initialSegments) {
+            const startMs = Number((seg as { start_ms?: string | number }).start_ms ?? 0);
+            const endMs = Number((seg as { end_ms?: string | number }).end_ms ?? startMs + 2500);
+            const text = String((seg as { snippet?: { text?: string } }).snippet?.text ?? '').trim();
+            const sSec = startMs / 1000;
+            const eSec = Math.max(sSec + 0.4, endMs / 1000);
+            if (text && eSec >= clipStart && sSec <= clipEnd) {
+              parsed.push({
+                start: Math.max(0, sSec - clipStart),
+                end: Math.min(clipDur, Math.max(0.4, eSec - clipStart)),
+                text,
+              });
+            }
+          }
+          const normalized = normalizeSegments(parsed, 0, clipDur);
+          if (normalized.length > 0) return normalized;
+        } catch {
+          // Try next client
+        }
+      }
+    } catch {
+      // Transcript unavailable
+    }
+    return [];
+  }
+
+  let pendingYtDeviceAuth: {
+    userCode: string;
+    verificationUrl: string;
+    expiresAt: number;
+    status: 'pending' | 'authorized' | 'error';
+    error?: string;
+  } | null = null;
+
+  function loadStoredYouTubeOAuthTokens(): StoredYouTubeOAuthTokens | null {
+    const envRaw = process.env.YOUTUBE_OAUTH_JSON?.trim();
+    if (envRaw) {
+      try {
+        const parsed = JSON.parse(envRaw);
+        if (isValidOAuthTokens(parsed)) return parsed;
+      } catch {
+        // Ignore malformed env JSON
+      }
+    }
+    if (fs.existsSync(YT_OAUTH_FILE)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(YT_OAUTH_FILE, 'utf8'));
+        if (isValidOAuthTokens(parsed)) return parsed;
+      } catch {
+        // Ignore malformed cache file
+      }
+    }
+    return null;
+  }
+
+  function saveStoredYouTubeOAuthTokens(tokens: unknown): void {
+    if (!isValidOAuthTokens(tokens)) return;
+    fs.writeFileSync(YT_OAUTH_FILE, JSON.stringify(tokens, null, 2), 'utf8');
+  }
+
+  function loadStoredYouTubeCookie(): string | undefined {
+    const envCookie = process.env.YOUTUBE_COOKIE?.trim();
+    if (envCookie) return normalizeCookieInput(envCookie) ?? envCookie;
+    if (fs.existsSync(YT_COOKIE_FILE)) {
+      try {
+        const fileCookie = fs.readFileSync(YT_COOKIE_FILE, 'utf8').trim();
+        if (fileCookie) return fileCookie;
+      } catch {
+        // Ignore read error
+      }
+    }
+    return undefined;
+  }
+
+  function getYouTubeAuthStatus(): YouTubeAuthStatusSummary {
+    const hasOAuthTokens = Boolean(loadStoredYouTubeOAuthTokens());
+    const hasCookie = Boolean(loadStoredYouTubeCookie());
+    const hasProxyUrl = Boolean(process.env.YT_AUDIO_PROXY_URL?.trim());
+    const method = classifyYouTubeAuthState({
+      hasOAuthTokens,
+      hasCookie,
+      hasProxyUrl,
+    });
+
+    if (
+      pendingYtDeviceAuth &&
+      pendingYtDeviceAuth.status === 'pending' &&
+      Date.now() > pendingYtDeviceAuth.expiresAt
+    ) {
+      pendingYtDeviceAuth = {
+        ...pendingYtDeviceAuth,
+        status: 'error',
+        error: 'Device code expired. Generate a new code and try again.',
+      };
+    }
+
+    return {
+      connected: method !== 'none',
+      method,
+      pending: pendingYtDeviceAuth ? { ...pendingYtDeviceAuth } : null,
+    };
+  }
+
+  async function tryDownloadStreamUrlToAudio(
+    url: string,
+    clientUa: string | undefined,
+    safeStart: number,
+    safeDur: number,
+    outAudioPath: string
+  ): Promise<boolean> {
+    let probeOk = false;
+    try {
+      const probe = await fetch(url, {
+        headers: {
+          Range: 'bytes=0-1024',
+          ...(clientUa ? { 'User-Agent': clientUa } : {}),
+          Referer: 'https://www.youtube.com/',
+          Origin: 'https://www.youtube.com',
+        },
+        signal: AbortSignal.timeout(4500),
+      });
+      probe.body?.cancel();
+      probeOk = probe.ok;
+    } catch {
+      probeOk = false;
+    }
+
+    if (!probeOk) return false;
+
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          ...(clientUa ? ['-user_agent', clientUa] : []),
+          '-headers',
+          'Referer: https://www.youtube.com/\r\nOrigin: https://www.youtube.com\r\n',
+          '-reconnect',
+          '1',
+          '-reconnect_streamed',
+          '1',
+          '-reconnect_delay_max',
+          '3',
+          '-ss',
+          safeStart.toFixed(2),
+          '-t',
+          safeDur.toFixed(2),
+          '-i',
+          url,
+          '-vn',
+          '-c:a',
+          'aac',
+          '-ar',
+          '44100',
+          '-ac',
+          '2',
+          '-b:a',
+          '128k',
+          outAudioPath,
+        ],
+        { timeout: 45000 }
+      );
+
+      if (
+        fs.existsSync(outAudioPath) &&
+        fs.statSync(outAudioPath).size > 2000 &&
+        (await probeHasAudibleAudio(outAudioPath))
+      ) {
+        return true;
+      }
+    } catch {
+      if (fs.existsSync(outAudioPath)) {
+        try {
+          fs.unlinkSync(outAudioPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+    }
+    return false;
+  }
+
+  async function tryDownloadAudioWithTvSamsungOAuth(
+    ytTv: Innertube,
+    videoId: string,
+    safeStart: number,
+    safeDur: number,
+    outAudioPath: string
+  ): Promise<boolean> {
+    const accessToken = ytTv.session.oauth?.oauth2_tokens?.access_token;
+    if (!accessToken) return false;
+
+    const tvSamsungClient = {
+      clientName: 'TVHTML5',
+      clientVersion: '5.20260707',
+      deviceMake: 'Samsung',
+      deviceModel: 'UKS9800',
+      osName: 'Tizen',
+      osVersion: '2.4.0',
+      userAgent:
+        'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1',
+    };
+
+    try {
+      const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+          'User-Agent': tvSamsungClient.userAgent,
+          'X-Youtube-Client-Name': '7',
+          'X-Youtube-Client-Version': tvSamsungClient.clientVersion,
+          Origin: 'https://www.youtube.com',
+        },
+        body: JSON.stringify({
+          videoId,
+          context: {
+            client: {
+              ...ytTv.session.context.client,
+              ...tvSamsungClient,
+            },
+          },
+          playbackContext: {
+            contentPlaybackContext: {
+              signatureTimestamp: ytTv.session.player?.signature_timestamp || 20000,
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return false;
+      const raw = (await res.json()) as {
+        streamingData?: {
+          adaptiveFormats?: Array<{
+            itag?: number;
+            mimeType?: string;
+            bitrate?: number;
+            url?: string;
+            signatureCipher?: string;
+          }>;
+          formats?: Array<{
+            itag?: number;
+            mimeType?: string;
+            bitrate?: number;
+            url?: string;
+            signatureCipher?: string;
+          }>;
+        };
+      };
+
+      const fmts = [
+        ...(raw.streamingData?.adaptiveFormats ?? []),
+        ...(raw.streamingData?.formats ?? []),
+      ]
+        .filter((f) => (f.mimeType ?? '').includes('audio'))
+        .sort((a, b) => {
+          const aMp4 = (a.mimeType ?? '').includes('audio/mp4') ? 1 : 0;
+          const bMp4 = (b.mimeType ?? '').includes('audio/mp4') ? 1 : 0;
+          if (bMp4 !== aMp4) return bMp4 - aMp4;
+          return (b.bitrate ?? 0) - (a.bitrate ?? 0);
+        });
+
+      let tried = 0;
+      for (const cand of fmts) {
+        if (tried >= 4) break;
+        let url = cand.url;
+        if (ytTv.session.player) {
+          try {
+            url = await ytTv.session.player.decipher(
+              cand.url || undefined,
+              cand.signatureCipher || undefined
+            );
+            const parsedUrl = new URL(url);
+            parsedUrl.searchParams.set('cver', tvSamsungClient.clientVersion);
+            url = parsedUrl.toString();
+          } catch {
+            // Keep raw url if present
+          }
+        }
+        if (!url) continue;
+        tried += 1;
+
+        const ok = await tryDownloadStreamUrlToAudio(
+          url,
+          tvSamsungClient.userAgent,
+          safeStart,
+          safeDur,
+          outAudioPath
+        );
+        if (ok) return true;
+      }
+    } catch {
+      // Fallback to next extractor
+    }
+    return false;
+  }
+
+  async function tryDownloadAudioWithInnertube(
+    yt: Innertube,
+    videoId: string,
+    safeStart: number,
+    safeDur: number,
+    outAudioPath: string
+  ): Promise<boolean> {
+    try {
+      const info = await yt.getBasicInfo(videoId);
+      const fmts = [
+        ...(info.streaming_data?.adaptive_formats ?? []),
+        ...(info.streaming_data?.formats ?? []),
+      ];
+
+      const audioCandidates = fmts
+        .filter((f) => f.has_audio)
+        .sort((a, b) => {
+          const aOnly = a.has_video ? 0 : 1;
+          const bOnly = b.has_video ? 0 : 1;
+          if (bOnly !== aOnly) return bOnly - aOnly;
+          const aMp4 = (a.mime_type ?? '').includes('audio/mp4') ? 1 : 0;
+          const bMp4 = (b.mime_type ?? '').includes('audio/mp4') ? 1 : 0;
+          if (bMp4 !== aMp4) return bMp4 - aMp4;
+          return (b.bitrate ?? 0) - (a.bitrate ?? 0);
+        });
+
+      const clientUa = (yt.session.context?.client as { userAgent?: string } | undefined)?.userAgent;
+      let tried = 0;
+      for (const cand of audioCandidates) {
+        if (tried >= 4) break;
+        let url = cand.url;
+        // Always decipher when player is loaded so both signatureCipher and ?n= throttle params are transformed
+        if (yt.session.player) {
+          try {
+            const deciphered = await cand.decipher(yt.session.player);
+            if (deciphered) url = deciphered;
+          } catch {
+            // Keep raw cand.url if present
+          }
+        }
+        if (!url) continue;
+        tried += 1;
+
+        const ok = await tryDownloadStreamUrlToAudio(
+          url,
+          clientUa,
+          safeStart,
+          safeDur,
+          outAudioPath
+        );
+        if (ok) return true;
+      }
+    } catch {
+      // Fallback to yt.download below
+    }
+
+    const rawDlPath = path.join(WORK_DIR, `yt-dl-${videoId}-${Date.now()}.bin`);
+    try {
+      const webStream = await yt.download(videoId, {
+        type: 'audio',
+        quality: 'bestefficiency',
+      });
+      const nodeReadable = Readable.fromWeb(webStream as never);
+      const writeStream = fs.createWriteStream(rawDlPath);
+      nodeReadable.pipe(writeStream);
+      await finished(writeStream);
+      if (fs.existsSync(rawDlPath) && fs.statSync(rawDlPath).size > 2000) {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-ss',
+            safeStart.toFixed(2),
+            '-t',
+            safeDur.toFixed(2),
+            '-i',
+            rawDlPath,
+            '-vn',
+            '-c:a',
+            'aac',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-b:a',
+            '128k',
+            outAudioPath,
+          ],
+          { timeout: 45000 }
+        );
+        if (
+          fs.existsSync(outAudioPath) &&
+          fs.statSync(outAudioPath).size > 2000 &&
+          (await probeHasAudibleAudio(outAudioPath))
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore download fallback error
+    } finally {
+      if (fs.existsSync(rawDlPath)) {
+        try {
+          fs.unlinkSync(rawDlPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+    }
+
+    return false;
+  }
+
+  async function extractYouTubeAudioSlice(
+    videoId: string,
+    startSec: number,
+    durationSec: number
+  ): Promise<string | null> {
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+    const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    const safeDur = Math.max(1, Math.min(240, Number.isFinite(durationSec) ? durationSec : 15));
+    const reqEnd = safeStart + safeDur;
+    const cacheKey = `${videoId}:${Math.floor(safeStart)}:${Math.ceil(safeDur)}`;
+
+    // Reuse any fresh cached slice covering [safeStart, reqEnd] (exact or slightly wider from probe-audio)
+    const now = Date.now();
+    for (const entry of ytAudioCache.values()) {
+      if (
+        entry.videoId === videoId &&
+        now - entry.createdAt < 15 * 60 * 1000 &&
+        Math.abs(entry.startSec - safeStart) <= 0.6 &&
+        entry.endSec >= reqEnd - 0.8 &&
+        fs.existsSync(entry.filePath) &&
+        fs.statSync(entry.filePath).size > 2000
+      ) {
+        return entry.filePath;
+      }
+    }
+
+    const outAudioPath = path.join(WORK_DIR, `yt-audio-${videoId}-${Date.now()}.m4a`);
+
+    try {
+      // 1. Optional external YT audio proxy service (if configured via YT_AUDIO_PROXY_URL)
+      const proxyBase = process.env.YT_AUDIO_PROXY_URL?.trim();
+      if (proxyBase) {
+        try {
+          const proxyUrl = new URL(proxyBase);
+          proxyUrl.searchParams.set('videoId', videoId);
+          proxyUrl.searchParams.set('start', safeStart.toFixed(2));
+          proxyUrl.searchParams.set('duration', safeDur.toFixed(2));
+          const proxyRes = await fetch(proxyUrl.toString(), { signal: AbortSignal.timeout(25000) });
+          if (proxyRes.ok) {
+            const ct = (proxyRes.headers.get('content-type') || '').toLowerCase();
+            let streamUrl: string | null = null;
+            if (ct.includes('application/json')) {
+              const json = (await proxyRes.json()) as { url?: string; audioUrl?: string };
+              streamUrl = json.url || json.audioUrl || null;
+            } else if (ct.includes('audio/') || ct.includes('application/octet-stream') || ct.includes('video/')) {
+              const rawProxyPath = path.join(WORK_DIR, `yt-proxy-${videoId}-${Date.now()}.bin`);
+              const buf = Buffer.from(await proxyRes.arrayBuffer());
+              fs.writeFileSync(rawProxyPath, buf);
+              streamUrl = rawProxyPath;
+            }
+            if (streamUrl) {
+              try {
+                await execFileAsync(
+                  'ffmpeg',
+                  [
+                    '-y',
+                    '-ss',
+                    safeStart.toFixed(2),
+                    '-t',
+                    safeDur.toFixed(2),
+                    '-i',
+                    streamUrl,
+                    '-vn',
+                    '-c:a',
+                    'aac',
+                    '-ar',
+                    '44100',
+                    '-ac',
+                    '2',
+                    '-b:a',
+                    '128k',
+                    outAudioPath,
+                  ],
+                  { timeout: 45000 }
+                );
+                if (
+                  fs.existsSync(outAudioPath) &&
+                  fs.statSync(outAudioPath).size > 2000 &&
+                  (await probeHasAudibleAudio(outAudioPath))
+                ) {
+                  ytAudioCache.set(cacheKey, {
+                    videoId,
+                    startSec: safeStart,
+                    endSec: reqEnd,
+                    filePath: outAudioPath,
+                    createdAt: Date.now(),
+                  });
+                  return outAudioPath;
+                }
+              } finally {
+                if (streamUrl.startsWith(WORK_DIR) && fs.existsSync(streamUrl)) {
+                  try {
+                    fs.unlinkSync(streamUrl);
+                  } catch {
+                    // Ignore cleanup error
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Continue to OAuth / InnerTube methods
+        }
+      }
+
+      const { ClientType, Log } = await import('youtubei.js');
+      Log.setLevel(Log.Level.NONE);
+
+      // 2. Authenticated TV OAuth2 session (1-time device link via google.com/device)
+      const oauthTokens = loadStoredYouTubeOAuthTokens();
+      if (oauthTokens) {
+        try {
+          const ytTv = await Innertube.create({
+            client_type: ClientType.TV,
+            retrieve_player: true,
+            cache: new UniversalCache(true, YT_CACHE_DIR),
+          });
+          ytTv.session.on('update-credentials', ({ credentials }) => {
+            saveStoredYouTubeOAuthTokens(credentials);
+          });
+          await ytTv.session.signIn(oauthTokens);
+          if (ytTv.session.oauth?.oauth2_tokens) {
+            saveStoredYouTubeOAuthTokens(ytTv.session.oauth.oauth2_tokens);
+          }
+
+          // Try tv_samsung OAuth profile first (bypasses kabuki-reload-high-error on Cobalt TV client)
+          const okSamsung = await tryDownloadAudioWithTvSamsungOAuth(
+            ytTv,
+            videoId,
+            safeStart,
+            safeDur,
+            outAudioPath
+          );
+          if (okSamsung) {
+            ytAudioCache.set(cacheKey, {
+              videoId,
+              startSec: safeStart,
+              endSec: reqEnd,
+              filePath: outAudioPath,
+              createdAt: Date.now(),
+            });
+            return outAudioPath;
+          }
+
+          const okTv = await tryDownloadAudioWithInnertube(
+            ytTv,
+            videoId,
+            safeStart,
+            safeDur,
+            outAudioPath
+          );
+          if (okTv) {
+            ytAudioCache.set(cacheKey, {
+              videoId,
+              startSec: safeStart,
+              endSec: reqEnd,
+              filePath: outAudioPath,
+              createdAt: Date.now(),
+            });
+            return outAudioPath;
+          }
+        } catch {
+          // Continue to InnerTube / yt-dlp fallback
+        }
+      }
+
+      // 3. InnerTube multi-client sweep with player deciphering enabled
+      const ytCookie = loadStoredYouTubeCookie();
+      const clientsToTry = ytCookie
+        ? [
+            ClientType.TV_SIMPLY,
+            ClientType.WEB,
+            ClientType.MWEB,
+            ClientType.TV,
+            ClientType.IOS,
+            ClientType.ANDROID_VR,
+          ]
+        : [
+            ClientType.TV_SIMPLY,
+            ClientType.IOS,
+            ClientType.ANDROID_VR,
+            ClientType.VISIONOS,
+            ClientType.ANDROID,
+            ClientType.MWEB,
+            ClientType.WEB,
+          ];
+
+      for (const clientType of clientsToTry) {
+        try {
+          const yt = await Innertube.create({
+            client_type: clientType,
+            cookie: ytCookie,
+            retrieve_player:
+              clientType === ClientType.TV_SIMPLY ||
+              clientType === ClientType.WEB ||
+              clientType === ClientType.MWEB ||
+              clientType === ClientType.TV,
+          });
+          const ok = await tryDownloadAudioWithInnertube(
+            yt,
+            videoId,
+            safeStart,
+            safeDur,
+            outAudioPath
+          );
+          if (ok) {
+            ytAudioCache.set(cacheKey, {
+              videoId,
+              startSec: safeStart,
+              endSec: reqEnd,
+              filePath: outAudioPath,
+              createdAt: Date.now(),
+            });
+            return outAudioPath;
+          }
+        } catch {
+          // Try next client
+        }
+      }
+
+      // 4. Native yt-dlp binary fallback (works out-of-the-box on Ubuntu VPS / dedicated servers)
+      const localYtDlp = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+      const ytDlpCandidates = [
+        ...(fs.existsSync(localYtDlp) ? [localYtDlp] : []),
+        'yt-dlp',
+      ];
+      for (const bin of ytDlpCandidates) {
+        try {
+          const { stdout } = await execFileAsync(
+            bin,
+            [
+              '--no-playlist',
+              '--no-warnings',
+              '-f',
+              'bestaudio[ext=m4a]/bestaudio/best',
+              '-g',
+              `https://www.youtube.com/watch?v=${videoId}`,
+            ],
+            { timeout: 15000 }
+          );
+          const directUrl = stdout
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.startsWith('http'));
+          if (directUrl) {
+            const ok = await tryDownloadStreamUrlToAudio(
+              directUrl,
+              undefined,
+              safeStart,
+              safeDur,
+              outAudioPath
+            );
+            if (ok) {
+              ytAudioCache.set(cacheKey, {
+                videoId,
+                startSec: safeStart,
+                endSec: reqEnd,
+                filePath: outAudioPath,
+                createdAt: Date.now(),
+              });
+              return outAudioPath;
+            }
+          }
+        } catch {
+          // Try next candidate
+        }
+      }
+    } catch {
+      // Ignore extraction failure
+    }
+
+    if (fs.existsSync(outAudioPath)) {
+      try {
+        fs.unlinkSync(outAudioPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    return null;
+  }
+
+  async function finalizeUploadedMedia(
+    rawPath: string,
+    origName: string,
+    id: string,
+    youtubeAudio?: { videoId?: string; startSec?: number; endSec?: number }
+  ): Promise<VideoSource> {
+    let cleanName = origName;
+    try {
+      cleanName = decodeURIComponent(origName);
+    } catch {
+      cleanName = origName;
+    }
+
+    const ext = path.extname(cleanName).toLowerCase();
+    let vCodec = '';
+    let pixFmt = '';
+    let vProfile = '';
+    let colorTransfer = '';
+    let aCodec = '';
+
+    try {
+      const { stdout } = await execFileAsync('ffprobe', [
+        '-v',
+        'error',
+        '-show_entries',
+        'stream=codec_type,codec_name,pix_fmt,profile,color_transfer',
+        '-of',
+        'json',
+        rawPath,
+      ]);
+      const parsed = JSON.parse(stdout) as {
+        streams?: {
+          codec_type?: string;
+          codec_name?: string;
+          pix_fmt?: string;
+          profile?: string;
+          color_transfer?: string;
+        }[];
+      };
+      const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+      const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+      vCodec = (vStream?.codec_name ?? '').toLowerCase();
+      pixFmt = (vStream?.pix_fmt ?? '').toLowerCase();
+      vProfile = (vStream?.profile ?? '').toLowerCase();
+      colorTransfer = (vStream?.color_transfer ?? '').toLowerCase();
+      aCodec = (aStream?.codec_name ?? '').toLowerCase();
+    } catch {
+      // Handled below if ffmpeg cannot decode
+    }
+
+    if (!vCodec) {
+      throw new Error('Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.');
+    }
+
+    const ytVideoId =
+      youtubeAudio?.videoId && /^[a-zA-Z0-9_-]{11}$/.test(youtubeAudio.videoId)
+        ? youtubeAudio.videoId
+        : undefined;
+    const ytStartSec = Math.max(0, Number(youtubeAudio?.startSec ?? 0) || 0);
+
+    // If a phone/browser capture has no audible internal audio track (silent Opus or 0 audio tracks),
+    // automatically extract and mux pure direct YouTube audio for the exact [startSec, duration] window.
+    const rawHasAudibleAudio = aCodec ? await probeHasAudibleAudio(rawPath) : false;
+    let muxedYtAudioPath: string | null = null;
+    if (!rawHasAudibleAudio && ytVideoId) {
+      const ytSpanDur = Math.max(
+        0,
+        (Number(youtubeAudio?.endSec ?? 0) || 0) - ytStartSec
+      );
+      const probedRawDur = await probeDuration(rawPath, 0);
+      const targetAudioDur = Math.min(240, Math.max(probedRawDur, ytSpanDur, 15) + 2);
+      muxedYtAudioPath = await extractYouTubeAudioSlice(ytVideoId, ytStartSec, targetAudioDur);
+    }
+
+    // Browsers frequently render black frames if H.264 uses 10-bit, yuv422p/yuv444p, HDR transfers, or missing faststart moov atom.
+    const isStandard8Bit420 = pixFmt === 'yuv420p' && !vProfile.includes('10') && !colorTransfer.includes('arib') && !colorTransfer.includes('smpte2084');
+    const canStreamCopyVideo = ext === '.mp4' && vCodec === 'h264' && isStandard8Bit420 && !muxedYtAudioPath;
+    const canStreamCopyAudio = !aCodec || aCodec === 'aac' || aCodec === 'mp3';
+
+    const finalFileName = `${id}.mp4`;
+    const finalPath = path.join(MEDIA_DIR, finalFileName);
+    let finalHasAudio = rawHasAudibleAudio;
+
+    try {
+      if (muxedYtAudioPath) {
+        const videoArgs =
+          ext === '.mp4' && vCodec === 'h264' && isStandard8Bit420
+            ? ['-c:v', 'copy']
+            : [
+                '-vf',
+                'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                '-c:v',
+                'libx264',
+                '-profile:v',
+                'main',
+                '-level',
+                '4.1',
+                '-preset',
+                'veryfast',
+                '-crf',
+                '21',
+                '-pix_fmt',
+                'yuv420p',
+              ];
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            rawPath,
+            '-i',
+            muxedYtAudioPath,
+            '-filter_complex',
+            '[1:a]apad=pad_dur=0.5[aout]',
+            '-map',
+            '0:v:0',
+            '-map',
+            '[aout]',
+            ...videoArgs,
+            '-c:a',
+            'aac',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-b:a',
+            '128k',
+            '-shortest',
+            '-movflags',
+            '+faststart',
+            finalPath,
+          ],
+          { timeout: 180000 }
+        );
+        finalHasAudio = true;
+        if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+          fs.unlinkSync(rawPath);
+        }
+      } else if (canStreamCopyVideo && canStreamCopyAudio) {
+        // Remux with faststart (and normalize browser MediaRecorder AAC timestamps when recorded from YT)
+        try {
+          const remuxArgs =
+            ytVideoId && aCodec
+              ? [
+                  '-y',
+                  '-i',
+                  rawPath,
+                  '-c:v',
+                  'copy',
+                  '-c:a',
+                  'aac',
+                  '-ar',
+                  '44100',
+                  '-ac',
+                  '2',
+                  '-b:a',
+                  '128k',
+                  '-movflags',
+                  '+faststart',
+                  finalPath,
+                ]
+              : ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', finalPath];
+          await execFileAsync('ffmpeg', remuxArgs, { timeout: 60000 });
+          if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+            fs.unlinkSync(rawPath);
+          }
+        } catch {
+          if (rawPath !== finalPath) {
+            fs.renameSync(rawPath, finalPath);
+          }
+        }
+        finalHasAudio = aCodec ? await probeHasAudibleAudio(finalPath) : false;
+      } else {
+        // Transcode any format/pixel-format (.mov, HEVC, 10-bit H.264, yuv444p, .mkv, .avi, .webm, etc.) to universal 8-bit H.264 yuv420p + stereo 44.1kHz AAC MP4
+        const args = [
+          '-y',
+          '-i',
+          rawPath,
+          '-vf',
+          'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+          '-c:v',
+          'libx264',
+          '-profile:v',
+          'main',
+          '-level',
+          '4.1',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '21',
+          '-pix_fmt',
+          'yuv420p',
+          ...(aCodec ? ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k'] : ['-an']),
+          '-movflags',
+          '+faststart',
+          finalPath,
+        ];
+        await execFileAsync('ffmpeg', args, { timeout: 180000 });
+        if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+          fs.unlinkSync(rawPath);
+        }
+        finalHasAudio = aCodec ? await probeHasAudibleAudio(finalPath) : false;
+      }
+    } finally {
+      // Cached YouTube audio slices in ytAudioCache are preserved briefly for export reuse;
+      // only clean up non-cached temp files here.
+      if (muxedYtAudioPath && fs.existsSync(muxedYtAudioPath)) {
+        const isCached = Array.from(ytAudioCache.values()).some(
+          (entry) => entry.filePath === muxedYtAudioPath
+        );
+        if (!isCached) {
+          try {
+            fs.unlinkSync(muxedYtAudioPath);
+          } catch {
+            // Ignore cleanup error
+          }
+        }
+      }
+    }
+
+    mediaFileRegistry.set(id, finalPath);
+    mediaFileRegistry.set(finalFileName, finalPath);
+
+    const [duration, thumbnailUrl] = await Promise.all([
+      probeDuration(finalPath),
+      generatePosterFrame(finalPath, id),
+    ]);
+
+    return {
+      id,
+      kind: 'upload',
+      title: path.basename(cleanName, path.extname(cleanName)) || 'Uploaded Video',
+      author: ytVideoId ? 'YouTube Capture' : 'Local Video',
+      duration,
+      thumbnailUrl,
+      streamUrl: `/api/media/${finalFileName}`,
+      embedOnly: false,
+      hasAudio: finalHasAudio,
+      ...(ytVideoId
+        ? {
+            youtubeId: ytVideoId,
+            clipStartOffset: ytStartSec,
+            clipEndOffset: Math.round((ytStartSec + duration) * 100) / 100,
+          }
+        : {}),
+    };
+  }
+
+  app.post('/api/upload/init', (req, res) => {
+    const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const origName = String(req.body?.filename ?? 'video.mp4');
+    const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+    const rawPath = path.join(MEDIA_DIR, `${uploadId}.raw${safeExt}`);
+    fs.writeFileSync(rawPath, Buffer.alloc(0));
+    mediaFileRegistry.set(`raw-${uploadId}`, rawPath);
+    res.json({ uploadId });
+  });
+
+  app.post(
+    '/api/upload/chunk',
+    express.raw({ type: '*/*', limit: '10mb' }),
+    (req, res) => {
+      try {
+        const uploadId = path.basename(String(req.query.uploadId ?? ''));
+        const rawPath = mediaFileRegistry.get(`raw-${uploadId}`);
+        if (!rawPath || !fs.existsSync(rawPath)) {
+          res.status(404).json({ error: 'Upload session not found.' });
+          return;
+        }
+        const buf = req.body as Buffer;
+        if (!buf || !Buffer.isBuffer(buf)) {
+          res.status(400).json({ error: 'Empty file chunk.' });
+          return;
+        }
+        fs.appendFileSync(rawPath, buf);
+        res.json({ ok: true, bytes: buf.length });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to upload file chunk.' });
+      }
+    }
+  );
+
+  app.post('/api/upload/complete', async (req, res) => {
+    const uploadId = path.basename(String(req.body?.uploadId ?? ''));
+    const origName = String(req.body?.filename ?? 'video.mp4');
+    const youtubeAudio =
+      req.body?.youtubeAudio && typeof req.body.youtubeAudio === 'object'
+        ? {
+            videoId:
+              typeof req.body.youtubeAudio.videoId === 'string'
+                ? req.body.youtubeAudio.videoId
+                : undefined,
+            startSec: Number(req.body.youtubeAudio.startSec ?? 0),
+            endSec: Number(req.body.youtubeAudio.endSec ?? 0),
+          }
+        : undefined;
+    const rawPath = mediaFileRegistry.get(`raw-${uploadId}`);
+    if (!rawPath || !fs.existsSync(rawPath)) {
+      res.status(404).json({ error: 'Uploaded file was not found on the server.' });
+      return;
+    }
+    try {
+      const id = `upload-${Date.now()}`;
+      const source = await finalizeUploadedMedia(rawPath, origName, id, youtubeAudio);
+      mediaFileRegistry.delete(`raw-${uploadId}`);
+      res.json({ source });
+    } catch (err) {
+      if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath);
+      mediaFileRegistry.delete(`raw-${uploadId}`);
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to process this video format.' });
+    }
+  });
+
+  app.post(
+    '/api/upload',
+    express.raw({ type: '*/*', limit: '250mb' }),
+    async (req, res) => {
+      try {
+        const buffer = req.body as Buffer;
+        if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+          res.status(400).json({ error: 'No file uploaded.' });
+          return;
+        }
+        const origName = String(req.headers['x-filename'] ?? 'video.mp4');
+        const id = `upload-${Date.now()}`;
+        const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+        const rawPath = path.join(MEDIA_DIR, `${id}.raw${safeExt}`);
+        fs.writeFileSync(rawPath, buffer);
+        const source = await finalizeUploadedMedia(rawPath, origName, id);
+        res.json({ source });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Error uploading file.' });
+      }
+    }
+  );
+
+  // YouTube Audio Sync authentication status & 1-time Google TV device link
+  app.get('/api/youtube/auth/status', (_req, res) => {
+    res.json(getYouTubeAuthStatus());
+  });
+
+  app.post('/api/youtube/auth/start', async (_req, res) => {
+    try {
+      const { ClientType, Log } = await import('youtubei.js');
+      Log.setLevel(Log.Level.NONE);
+
+      const yt = await Innertube.create({
+        client_type: ClientType.TV,
+        retrieve_player: true,
+        cache: new UniversalCache(true, YT_CACHE_DIR),
+      });
+
+      const devicePayload = await new Promise<{
+        userCode: string;
+        verificationUrl: string;
+        expiresIn: number;
+      }>((resolve, reject) => {
+        let settled = false;
+        const timeoutId = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            reject(new Error('Timed out requesting Google device link code.'));
+          }
+        }, 12000);
+
+        yt.session.on('auth-pending', (data) => {
+          const userCode = String(data.user_code || '');
+          const verificationUrl = String(data.verification_url || 'https://www.google.com/device');
+          const expiresIn = Math.max(60, Number(data.expires_in || 1800));
+          pendingYtDeviceAuth = {
+            userCode,
+            verificationUrl,
+            expiresAt: Date.now() + expiresIn * 1000,
+            status: 'pending',
+          };
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeoutId);
+            resolve({ userCode, verificationUrl, expiresIn });
+          }
+        });
+
+        yt.session.on('auth', async ({ credentials }) => {
+          saveStoredYouTubeOAuthTokens(credentials);
+          try {
+            await yt.session.oauth.cacheCredentials();
+          } catch {
+            // Disk file YT_OAUTH_FILE already holds tokens
+          }
+          ytAudioCache.clear();
+          if (pendingYtDeviceAuth) {
+            pendingYtDeviceAuth = {
+              ...pendingYtDeviceAuth,
+              status: 'authorized',
+              error: undefined,
+            };
+          }
+        });
+
+        yt.session.on('auth-error', (err) => {
+          const msg = err instanceof Error ? err.message : 'YouTube authorization was cancelled or expired.';
+          if (pendingYtDeviceAuth) {
+            pendingYtDeviceAuth = {
+              ...pendingYtDeviceAuth,
+              status: 'error',
+              error: msg,
+            };
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeoutId);
+            reject(new Error(msg));
+          }
+        });
+
+        void yt.session.signIn().catch((err) => {
+          const msg = err instanceof Error ? err.message : 'Unable to start YouTube authorization.';
+          if (pendingYtDeviceAuth && pendingYtDeviceAuth.status === 'pending') {
+            pendingYtDeviceAuth = {
+              ...pendingYtDeviceAuth,
+              status: 'error',
+              error: msg,
+            };
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeoutId);
+            reject(new Error(msg));
+          }
+        });
+      });
+
+      res.json({
+        ...devicePayload,
+        status: getYouTubeAuthStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not initiate YouTube device linking.',
+      });
+    }
+  });
+
+  app.post('/api/youtube/auth/cookie', (req, res) => {
+    const rawCookie = typeof req.body?.cookie === 'string' ? req.body.cookie : '';
+    const normalized = normalizeCookieInput(rawCookie);
+    if (!normalized) {
+      res.status(400).json({
+        error: 'Paste a valid YouTube Cookie header or JSON cookie export.',
+      });
+      return;
+    }
+    fs.writeFileSync(YT_COOKIE_FILE, normalized, 'utf8');
+    ytAudioCache.clear();
+    res.json({ ok: true, status: getYouTubeAuthStatus() });
+  });
+
+  app.post('/api/youtube/auth/disconnect', async (_req, res) => {
+    pendingYtDeviceAuth = null;
+    ytAudioCache.clear();
+    for (const f of [YT_OAUTH_FILE, YT_COOKIE_FILE, path.join(YT_CACHE_DIR, 'youtubei_oauth_credentials')]) {
+      if (fs.existsSync(f)) {
+        try {
+          fs.unlinkSync(f);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
+    res.json({ ok: true, status: getYouTubeAuthStatus() });
+  });
+
+  // Retroactively attach clean YouTube audio to an already-recorded silent clip
+  app.post('/api/media/:id/sync-youtube-audio', async (req, res) => {
+    try {
+      const safeId = path.basename(req.params.id);
+      const mediaPath = resolveMediaPath(safeId);
+      if (!mediaPath || !fs.existsSync(mediaPath)) {
+        res.status(404).json({ error: 'Recorded media file not found on server.' });
+        return;
+      }
+
+      const rawYtId = typeof req.body?.youtubeId === 'string' ? req.body.youtubeId : '';
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(rawYtId)) {
+        res.status(400).json({ error: 'Missing valid YouTube video ID.' });
+        return;
+      }
+
+      const clipStartOffset = Math.max(0, Number(req.body?.clipStartOffset ?? 0) || 0);
+      const dur = await probeDuration(mediaPath, 15);
+      const targetAudioDur = Math.min(240, Math.max(dur, 5) + 2);
+      const ytAudioPath = await extractYouTubeAudioSlice(rawYtId, clipStartOffset, targetAudioDur);
+      if (!ytAudioPath) {
+        res.status(422).json({
+          error:
+            'YouTube blocked audio download for this session. Connect YouTube Audio Sync first and try again.',
+          authStatus: getYouTubeAuthStatus(),
+        });
+        return;
+      }
+
+      const tempMuxPath = path.join(MEDIA_DIR, `${safeId}.syncing-${Date.now()}.mp4`);
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            mediaPath,
+            '-i',
+            ytAudioPath,
+            '-filter_complex',
+            '[1:a]apad=pad_dur=0.5[aout]',
+            '-map',
+            '0:v:0',
+            '-map',
+            '[aout]',
+            '-c:v',
+            'copy',
+            '-c:a',
+            'aac',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-b:a',
+            '128k',
+            '-shortest',
+            '-movflags',
+            '+faststart',
+            tempMuxPath,
+          ],
+          { timeout: 120000 }
+        );
+        fs.renameSync(tempMuxPath, mediaPath);
+      } finally {
+        if (fs.existsSync(tempMuxPath)) {
+          try {
+            fs.unlinkSync(tempMuxPath);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+
+      const hasAudio = await probeHasAudibleAudio(mediaPath);
+      const baseId = safeId.replace(/\.mp4$/i, '');
+      res.json({
+        ok: hasAudio,
+        hasAudio,
+        streamUrl: `/api/media/${baseId}.mp4?v=${Date.now()}`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: extractCleanErrorMessage(err),
+      });
+    }
+  });
+
+  app.get('/api/youtube/meta', async (req, res) => {
+    const rawUrl = String(req.query.url ?? '').trim();
+    const videoId = extractYouTubeId(rawUrl);
+    if (!videoId) {
+      res.status(400).json({ error: 'Invalid YouTube URL.' });
+      return;
+    }
+
+    let title = `YouTube Video (${videoId})`;
+    let author = 'YouTube';
+    let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    try {
+      const oembedRes = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (oembedRes.ok) {
+        const data = (await oembedRes.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (data.title) title = data.title;
+        if (data.author_name) author = data.author_name;
+        if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+      }
+    } catch {
+      // Keep fallback title/thumbnail
+    }
+
+    res.json({ videoId, title, author, thumbnailUrl });
+  });
+
+  app.post('/api/youtube/load', async (req, res) => {
+    const url = String(req.body?.url ?? '').trim();
+    const videoId = extractYouTubeId(url);
+    if (!videoId) {
+      res.status(400).json({ error: 'Enter a valid YouTube URL (e.g. youtube.com/watch?v=... or youtu.be/...).' });
+      return;
+    }
+
+    const rawStart = Number(req.body?.startTime ?? 0);
+    const rawEnd = Number(req.body?.endTime ?? 180);
+    const clipStart = Math.max(0, Number.isFinite(rawStart) ? rawStart : 0);
+    const clipEnd = Number.isFinite(rawEnd) && rawEnd > clipStart ? rawEnd : clipStart + 90;
+    const clipDur = clipEnd - clipStart;
+
+    if (clipDur > 180) {
+      res.status(400).json({ error: 'Maximum YouTube clip length is 3 minutes (180 seconds).' });
+      return;
+    }
+
+    let title = `YouTube Video (${videoId})`;
+    let author = 'YouTube Channel';
+    let fullDuration = Math.max(clipEnd, 180);
+    let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    let transcriptHint: CaptionSegment[] = [];
+    let streamUrl: string | undefined;
+    let embedOnly = true;
+    let notice: string | undefined;
+
+    // 1. Fetch reliable oEmbed metadata first
+    try {
+      const oembedRes = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+        { signal: AbortSignal.timeout(6000) }
+      );
+      if (oembedRes.ok) {
+        const data = (await oembedRes.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (data.title) title = data.title;
+        if (data.author_name) author = data.author_name;
+        if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+      }
+    } catch {
+      // Ignore oEmbed failure and proceed to Innertube
+    }
+
+    // 2. Try youtubei.js across clients for transcript and direct slice recording (only [clipStart, clipEnd])
+    const sliceKey = `${videoId}-${Math.round(clipStart)}-${Math.round(clipEnd)}`;
+    const cachedSlice = path.join(MEDIA_DIR, `${sliceKey}.mp4`);
+
+    if (fs.existsSync(cachedSlice) && fs.statSync(cachedSlice).size > 20000) {
+      mediaFileRegistry.set(sliceKey, cachedSlice);
+      mediaFileRegistry.set(`${sliceKey}.mp4`, cachedSlice);
+      const probed = await probeDuration(cachedSlice);
+      streamUrl = `/api/media/${sliceKey}.mp4`;
+      embedOnly = false;
+      fullDuration = probed > 0.5 ? probed : clipDur;
+    } else {
+      try {
+        const { ClientType } = await import('youtubei.js');
+        const clientsToTry = [ClientType.WEB, ClientType.IOS, ClientType.ANDROID, ClientType.MWEB];
+        for (const clientType of clientsToTry) {
+          try {
+            const yt = await Innertube.create({
+              client_type: clientType,
+              retrieve_player: clientType === ClientType.WEB || clientType === ClientType.MWEB,
+            });
+            const info = await yt.getInfo(videoId);
+
+            if (info.basic_info?.title) title = info.basic_info.title;
+            if (info.basic_info?.author) author = info.basic_info.author;
+            if (info.basic_info?.duration && info.basic_info.duration > 0) {
+              fullDuration = info.basic_info.duration;
+            }
+
+            if (transcriptHint.length === 0) {
+              try {
+                const transcriptData = await info.getTranscript();
+                const initialSegments =
+                  transcriptData?.transcript?.content?.body?.initial_segments ?? [];
+                const parsed: { start: number; end: number; text: string }[] = [];
+                for (const seg of initialSegments) {
+                  const startMs = Number((seg as { start_ms?: string | number }).start_ms ?? 0);
+                  const endMs = Number((seg as { end_ms?: string | number }).end_ms ?? startMs + 2500);
+                  const text = String((seg as { snippet?: { text?: string } }).snippet?.text ?? '').trim();
+                  const sSec = startMs / 1000;
+                  const eSec = Math.max(sSec + 0.4, endMs / 1000);
+                  if (text && eSec >= clipStart && sSec <= clipEnd) {
+                    parsed.push({
+                      start: Math.max(0, sSec - clipStart),
+                      end: Math.min(clipDur, Math.max(0.4, eSec - clipStart)),
+                      text,
+                    });
+                  }
+                }
+                transcriptHint = normalizeSegments(parsed, 0, clipDur);
+              } catch {
+                // Transcript may be unavailable
+              }
+            }
+
+            const fmts = [
+              ...(info.streaming_data?.formats ?? []),
+              ...(info.streaming_data?.adaptive_formats ?? []),
+            ];
+            const bestProgressive = fmts.find((f) => f.has_video && f.has_audio && f.url);
+            let directUrl = bestProgressive?.url;
+            if (!directUrl && bestProgressive && yt.session.player) {
+              try {
+                directUrl = await bestProgressive.decipher(yt.session.player);
+              } catch {
+                directUrl = undefined;
+              }
+            }
+
+            if (directUrl) {
+              // Record ONLY the selected [clipStart, clipEnd] window (max 3 min) via FFmpeg HTTP seek
+              await execFileAsync(
+                'ffmpeg',
+                [
+                  '-y',
+                  '-ss',
+                  clipStart.toFixed(2),
+                  '-t',
+                  clipDur.toFixed(2),
+                  '-i',
+                  directUrl,
+                  '-c:v',
+                  'libx264',
+                  '-preset',
+                  'veryfast',
+                  '-pix_fmt',
+                  'yuv420p',
+                  '-c:a',
+                  'aac',
+                  '-b:a',
+                  '128k',
+                  '-movflags',
+                  '+faststart',
+                  cachedSlice,
+                ],
+                { timeout: 60000 }
+              );
+              if (fs.existsSync(cachedSlice) && fs.statSync(cachedSlice).size > 20000) {
+                mediaFileRegistry.set(sliceKey, cachedSlice);
+                mediaFileRegistry.set(`${sliceKey}.mp4`, cachedSlice);
+                const probed = await probeDuration(cachedSlice);
+                fullDuration = probed > 0.5 ? probed : clipDur;
+                streamUrl = `/api/media/${sliceKey}.mp4`;
+                embedOnly = false;
+                break;
+              }
+            }
+          } catch {
+            // Try next YouTube client
+          }
+        }
+      } catch {
+        // Fallback to embed slice if YouTube blocks server IP
+      }
+    }
+
+    if (embedOnly) {
+      notice =
+        'YouTube blocks direct server stream download. The clip is loaded in the embedded player for the selected range; upload a local video file or export .SRT captions.';
+    }
+
+    const posterUrl = streamUrl ? await generatePosterFrame(cachedSlice, sliceKey) : thumbnailUrl;
+
+    const source: VideoSource = {
+      id: embedOnly ? videoId : sliceKey,
+      kind: 'youtube',
+      originalUrl: url,
+      youtubeId: videoId,
+      title,
+      author,
+      duration: embedOnly ? clipDur : fullDuration,
+      thumbnailUrl: posterUrl ?? thumbnailUrl,
+      streamUrl,
+      embedOnly,
+      transcriptHint: transcriptHint.length ? transcriptHint : undefined,
+      notice,
+      clipStartOffset: embedOnly ? clipStart : 0,
+      clipEndOffset: embedOnly ? clipEnd : clipDur,
+    };
+
+    res.json({ source });
+  });
+
+  /**
+   * Resolves the cleanest audible audio source for caption transcription:
+   * 1. Uploaded/local media file on disk (if it has an audible audio stream)
+   * 2. Direct YouTube audio slice aligned to [clipStartOffset, clipStartOffset + end]
+   *    (fixes mobile screen-recordings from YouTubeCaptureScreen that lack internal tab audio).
+   */
+  async function resolveCaptionsAudioSource(params: {
+    videoId: string;
+    youtubeId?: string;
+    clipStartOffset?: number;
+    end: number;
+  }): Promise<{ mediaPath: string | null; audioPath: string | null; hasAudio: boolean }> {
+    const mediaPath = resolveMediaPath(params.videoId);
+    if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
+      return { mediaPath, audioPath: mediaPath, hasAudio: true };
+    }
+
+    const validYtId =
+      params.youtubeId && /^[a-zA-Z0-9_-]{11}$/.test(params.youtubeId)
+        ? params.youtubeId
+        : undefined;
+    if (validYtId) {
+      const baseOffset = Math.max(0, Number(params.clipStartOffset ?? 0) || 0);
+      const targetDur = Math.min(240, Math.max(15, params.end) + 2);
+      const ytAudio = await extractYouTubeAudioSlice(validYtId, baseOffset, targetDur);
+      if (ytAudio) {
+        return { mediaPath, audioPath: ytAudio, hasAudio: true };
+      }
+    }
+
+    return { mediaPath, audioPath: null, hasAudio: false };
+  }
+
+  // 100% Local Zero-API Speech-Activity & Script Alignment Engine (no external API keys required)
+  async function runLocalVoiceDetection(params: {
+    videoId: string;
+    youtubeId?: string;
+    clipStartOffset?: number;
+    start: number;
+    end: number;
+    pace: 'short' | 'medium' | 'sentence';
+    language?: string;
+    scriptText?: string;
+    transcriptHint?: CaptionSegment[];
+  }): Promise<{
+    segments: CaptionSegment[];
+    intervals: { start: number; end: number }[];
+    mode: 'sample' | 'transcript-hint' | 'script-sync' | 'embedded-subtitles' | 'local-whisper' | 'no-speech';
+    hasAudio: boolean;
+    detectedLanguage?: string;
+    error?: string;
+  }> {
+    const {
+      videoId,
+      youtubeId,
+      clipStartOffset = 0,
+      start,
+      end,
+      pace,
+      language = 'auto',
+      scriptText = '',
+      transcriptHint = [],
+    } = params;
+
+    const { mediaPath, audioPath, hasAudio } = await resolveCaptionsAudioSource({
+      videoId,
+      youtubeId,
+      clipStartOffset,
+      end,
+    });
+
+    const trimmedScript = scriptText.trim();
+    if (trimmedScript) {
+      let silenceStderr = '';
+      if (audioPath && hasAudio) {
+        try {
+          const { stderr } = await execFileAsync(
+            'ffmpeg',
+            [
+              '-i',
+              audioPath,
+              ...(start > 0 ? ['-ss', start.toFixed(3)] : []),
+              '-t',
+              Math.max(0.5, end - start).toFixed(3),
+              '-vn',
+              '-af',
+              'silencedetect=noise=-32dB:d=0.35',
+              '-f',
+              'null',
+              '-',
+            ],
+            { timeout: 20000 }
+          );
+          silenceStderr = stderr || '';
+        } catch (err) {
+          silenceStderr =
+            typeof (err as { stderr?: string })?.stderr === 'string'
+              ? (err as { stderr: string }).stderr
+              : '';
+        }
+      }
+      const intervals = parseSilenceDetectOutput(silenceStderr, start, end);
+      return {
+        segments: alignScriptToIntervals(trimmedScript, intervals, pace),
+        intervals,
+        mode: 'script-sync',
+        hasAudio,
+      };
+    }
+
+    const sampleMatch = SAMPLE_CLIPS.find((s) => s.id === videoId);
+    if (sampleMatch) {
+      const fullText = sampleMatch.script
+        .filter((l) => l.end >= start && l.start <= end)
+        .map((l) => l.text)
+        .join(' ');
+      const sampleIntervals = sampleMatch.script
+        .filter((l) => l.end >= start && l.start <= end)
+        .map((l) => ({
+          start: Math.max(start, l.start),
+          end: Math.min(end, l.end),
+        }));
+      return {
+        segments: alignScriptToIntervals(
+          fullText || sampleMatch.script.map((l) => l.text).join(' '),
+          sampleIntervals,
+          pace
+        ),
+        intervals: sampleIntervals,
+        mode: 'sample',
+        hasAudio: true,
+      };
+    }
+
+    // 1. Try embedded subtitle stream in the uploaded video file (if present)
+    if (mediaPath) {
+      const embedded = await extractEmbeddedSubtitles(mediaPath, start, end);
+      if (embedded.length > 0) {
+        return {
+          segments: embedded,
+          intervals: embedded.map((s) => ({ start: s.start, end: s.end })),
+          mode: 'embedded-subtitles',
+          hasAudio,
+        };
+      }
+    }
+
+    // 2. Real 100% Local Whisper Small ONNX speech-to-text from video OR extracted YouTube audio
+    if (audioPath && hasAudio) {
+      const transcribed = await transcribeWithLocalWhisper({
+        mediaPath: audioPath,
+        start,
+        end,
+        language,
+        pace,
+      });
+      if (transcribed.segments.length > 0) {
+        return {
+          segments: transcribed.segments,
+          intervals: transcribed.segments.map((s) => ({ start: s.start, end: s.end })),
+          mode: 'local-whisper',
+          hasAudio: true,
+          detectedLanguage: transcribed.detectedLanguage,
+        };
+      }
+      return {
+        segments: [],
+        intervals: [],
+        mode: 'no-speech',
+        hasAudio: true,
+        detectedLanguage: transcribed.detectedLanguage,
+        error:
+          'No clear spoken dialogue was detected in this video audio. Try selecting the exact spoken language, paste a script to sync, or import an .SRT file.',
+      };
+    }
+
+    // 3. Fallback: YouTube transcript hint if audio download wasn't possible
+    let clippedHint = Array.isArray(transcriptHint)
+      ? transcriptHint.filter((s) => s.end >= start && s.start <= end)
+      : [];
+    if (clippedHint.length === 0 && youtubeId) {
+      const fetchedHint = await extractYouTubeTranscriptHint(
+        youtubeId,
+        clipStartOffset + start,
+        clipStartOffset + end
+      );
+      clippedHint = fetchedHint.map((s) => ({
+        ...s,
+        start: Math.round((s.start + start) * 100) / 100,
+        end: Math.round((s.end + start) * 100) / 100,
+        words: s.words.map((w) => ({
+          ...w,
+          start: Math.round((w.start + start) * 100) / 100,
+          end: Math.round((w.end + start) * 100) / 100,
+        })),
+      }));
+    }
+    if (clippedHint.length > 0) {
+      const hintText = clippedHint.map((s) => s.text).join(' ');
+      const hintIntervals = clippedHint.map((s) => ({
+        start: Math.max(start, s.start),
+        end: Math.min(end, s.end),
+      }));
+      return {
+        segments: alignScriptToIntervals(hintText, hintIntervals, pace),
+        intervals: hintIntervals,
+        mode: 'transcript-hint',
+        hasAudio,
+      };
+    }
+
+    return {
+      segments: [],
+      intervals: [],
+      mode: 'no-speech',
+      hasAudio: false,
+      error:
+        'No audio track was detected for captions. Export the video and upload it with sound (or paste a script / import an .SRT / .VTT file).',
+    };
+  }
+
+  app.post('/api/captions/local-detect', async (req, res) => {
+    try {
+      const {
+        videoId,
+        youtubeId,
+        clipStartOffset = 0,
+        startTime,
+        endTime,
+        pace = 'short',
+        language = 'auto',
+        scriptText = '',
+        transcriptHint = [],
+      } = req.body as {
+        videoId: string;
+        youtubeId?: string;
+        clipStartOffset?: number;
+        startTime: number;
+        endTime: number;
+        pace?: 'short' | 'medium' | 'sentence';
+        language?: string;
+        scriptText?: string;
+        transcriptHint?: CaptionSegment[];
+      };
+      const start = Math.max(0, Number(startTime) || 0);
+      const end = Math.max(start + 1, Number(endTime) || start + 10);
+
+      const result = await runLocalVoiceDetection({
+        videoId,
+        youtubeId,
+        clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
+        start,
+        end,
+        pace,
+        language,
+        scriptText,
+        transcriptHint,
+      });
+      if (result.error && result.segments.length === 0) {
+        res.status(422).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: extractCleanErrorMessage(err) });
+    }
+  });
+
+  // Groq-ONLY AI Caption Generation (Whisper Large v3 Turbo + sample-accurate WAV slicing + acoustic snapping)
+  app.post('/api/captions/generate', async (req, res) => {
+    try {
+      const {
+        videoId,
+        youtubeId,
+        clipStartOffset = 0,
+        startTime,
+        endTime,
+        language = 'auto',
+        pace = 'short',
+        transcriptHint = [],
+        groqApiKey: bodyGroqKey,
+      } = req.body as {
+        videoId: string;
+        kind?: string;
+        title?: string;
+        youtubeId?: string;
+        clipStartOffset?: number;
+        startTime: number;
+        endTime: number;
+        language?: string;
+        pace?: 'short' | 'medium' | 'sentence';
+        transcriptHint?: CaptionSegment[];
+        groqApiKey?: string;
+      };
+
+      const headerGroqKey =
+        typeof req.headers['x-groq-api-key'] === 'string' ? req.headers['x-groq-api-key'].trim() : '';
+      const groqApiKey =
+        (typeof bodyGroqKey === 'string' ? bodyGroqKey.trim() : '') ||
+        headerGroqKey ||
+        process.env.GROQ_API_KEY?.trim() ||
+        '';
+
+      if (!groqApiKey) {
+        res.status(401).json({
+          code: 'GROQ_KEY_REQUIRED',
+          error: 'Please enter your Groq API key to generate AI captions.',
+        });
+        return;
+      }
+
+      const start = Math.max(0, Number(startTime) || 0);
+      const end = Math.max(start + 1, Number(endTime) || start + 10);
+      const normLang = normalizeCaptionLanguageParam(language);
+
+      const sampleMatch = SAMPLE_CLIPS.find((s) => s.id === videoId);
+      if (sampleMatch) {
+        const fullText = sampleMatch.script
+          .filter((l) => l.end >= start && l.start <= end)
+          .map((l) => l.text)
+          .join(' ');
+        const sampleIntervals = sampleMatch.script
+          .filter((l) => l.end >= start && l.start <= end)
+          .map((l) => ({
+            start: Math.max(start, l.start),
+            end: Math.min(end, l.end),
+          }));
+        res.json({
+          segments: alignScriptToIntervals(
+            fullText || sampleMatch.script.map((l) => l.text).join(' '),
+            sampleIntervals,
+            pace
+          ),
+          mode: 'groq-sample-sync',
+          detectedLanguage: 'English',
+          hasAudio: true,
+        });
+        return;
+      }
+
+      const { audioPath, hasAudio } = await resolveCaptionsAudioSource({
+        videoId,
+        youtubeId,
+        clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
+        end,
+      });
+
+      if (audioPath && hasAudio) {
+        const { samples, rmsFrames, overallRms } = await extractPcm16kMono(audioPath, start, end, true);
+        if (samples.length >= 400 && overallRms >= 0.0025) {
+          const speechWindows = splitAudioIntoSpeechWindows(rmsFrames, start, end, 0.05, 18, 9, 22)
+            .filter((w) => w.hasSpeech);
+
+          const effectiveWindows =
+            speechWindows.length > 0
+              ? speechWindows
+              : [{ start, end: Math.min(end, start + 22), hasSpeech: true }];
+
+          let resolvedIso = normLang.isoCode;
+          let resolvedLabel = normLang.displayLabel;
+          const chunkResults: CaptionSegment[][] = new Array(effectiveWindows.length).fill([]);
+
+          const runGroqWindow = async (winIdx: number, langOverride?: string) => {
+            const win = effectiveWindows[winIdx];
+            const sIdx = Math.max(0, Math.floor((win.start - start) * 16000));
+            const eIdx = Math.min(samples.length, Math.ceil((win.end - start) * 16000));
+            if (eIdx - sIdx < 1600) return { segments: [] as CaptionSegment[] };
+
+            const wavBuffer = encodePcm16MonoWav(samples, sIdx, eIdx, 16000);
+            return transcribeWithGroqFreeTier({
+              wavBuffer,
+              apiKey: groqApiKey,
+              start: win.start,
+              end: win.end,
+              language: langOverride,
+              pace,
+              rmsFrames,
+              clipStart: start,
+            });
+          };
+
+          // Step 1: On auto-detect, transcribe the highest speech-modulated chunk FIRST so Groq
+          // identifies the true spoken language from clear speech (never silent/noisy intros) and
+          // locks that language consistently across every remaining chunk.
+          let firstDoneIdx = -1;
+          if (normLang.isAuto) {
+            const langWindows = selectLanguageDetectionWindows(samples, 16000, 16, 1);
+            firstDoneIdx = pickBestLanguageWindowIndex(effectiveWindows, langWindows[0], start);
+            const firstRes = await runGroqWindow(firstDoneIdx, 'auto');
+            chunkResults[firstDoneIdx] = firstRes.segments;
+            if (firstRes.detectedIso) resolvedIso = firstRes.detectedIso;
+            if (firstRes.detectedLanguage) resolvedLabel = firstRes.detectedLanguage;
+          }
+
+          // Step 2: Transcribe all remaining chunks in parallel using sample-accurate WAV slices
+          const remainingIndices = effectiveWindows
+            .map((_, idx) => idx)
+            .filter((idx) => idx !== firstDoneIdx);
+          let cursorIdx = 0;
+
+          const workers = Array.from(
+            { length: Math.min(3, Math.max(1, remainingIndices.length)) },
+            async () => {
+              while (cursorIdx < remainingIndices.length) {
+                const winIdx = remainingIndices[cursorIdx++];
+                const resWin = await runGroqWindow(winIdx, resolvedIso ?? language);
+                chunkResults[winIdx] = resWin.segments;
+                if (!resolvedIso && resWin.detectedIso) resolvedIso = resWin.detectedIso;
+                if ((!resolvedLabel || resolvedLabel === 'Auto-detected language') && resWin.detectedLanguage) {
+                  resolvedLabel = resWin.detectedLanguage;
+                }
+              }
+            }
+          );
+          await Promise.all(workers);
+
+          const mergedSegments: CaptionSegment[] = [];
+          for (const list of chunkResults) {
+            for (const rawSeg of list) {
+              if (!rawSeg.text || isWhisperHallucinationText(rawSeg.text)) continue;
+              for (const seg of splitCaptionSegmentByPace(rawSeg, pace)) {
+                const prev = mergedSegments[mergedSegments.length - 1];
+                const s = prev ? Math.max(seg.start, prev.end) : seg.start;
+                if (s >= end - 0.05) continue;
+                const e = Math.max(s + 0.2, Math.min(end, seg.end));
+                mergedSegments.push({
+                  id: `groq-${mergedSegments.length + 1}-${Math.round(s * 100)}`,
+                  start: Math.round(s * 100) / 100,
+                  end: Math.round(e * 100) / 100,
+                  text: seg.text,
+                  words:
+                    seg.words.length > 0
+                      ? seg.words.map((wd) => {
+                          const ws = Math.max(s, Math.min(e - 0.04, wd.start));
+                          const we = Math.max(ws + 0.04, Math.min(e, wd.end));
+                          return {
+                            word: wd.word,
+                            start: Math.round(ws * 100) / 100,
+                            end: Math.round(we * 100) / 100,
+                          };
+                        })
+                      : distributeWordTimings(seg.text, s, e),
+                });
+              }
+            }
+          }
+
+          if (mergedSegments.length > 0) {
+            res.json({
+              segments: mergedSegments,
+              mode: 'groq-whisper-large-v3-turbo',
+              hasAudio: true,
+              detectedLanguage:
+                resolvedLabel && resolvedLabel !== 'Auto-detected language'
+                  ? resolvedLabel
+                  : normLang.isAuto
+                  ? 'Auto-detected'
+                  : normLang.displayLabel,
+            });
+            return;
+          }
+
+          res.status(422).json({
+            error:
+              'Groq did not detect clear spoken words in this audio. Try selecting the exact spoken language or check audio volume.',
+          });
+          return;
+        }
+      }
+
+      // Transcript hint fallback if YouTube audio could not be downloaded
+      let clippedHint = Array.isArray(transcriptHint)
+        ? transcriptHint.filter((s) => s.end >= start && s.start <= end)
+        : [];
+      if (clippedHint.length === 0 && youtubeId) {
+        const cleanOffset = Math.max(0, Number(clipStartOffset) || 0);
+        const fetchedHint = await extractYouTubeTranscriptHint(
+          youtubeId,
+          cleanOffset + start,
+          cleanOffset + end
+        );
+        clippedHint = fetchedHint.map((s) => ({
+          ...s,
+          start: Math.round((s.start + start) * 100) / 100,
+          end: Math.round((s.end + start) * 100) / 100,
+          words: s.words.map((w) => ({
+            ...w,
+            start: Math.round((w.start + start) * 100) / 100,
+            end: Math.round((w.end + start) * 100) / 100,
+          })),
+        }));
+      }
+      if (clippedHint.length > 0) {
+        const hintText = clippedHint.map((s) => s.text).join(' ');
+        const hintIntervals = clippedHint.map((s) => ({
+          start: Math.max(start, s.start),
+          end: Math.min(end, s.end),
+        }));
+        res.json({
+          segments: alignScriptToIntervals(hintText, hintIntervals, pace),
+          mode: 'transcript-hint',
+          hasAudio,
+          detectedLanguage: normLang.isAuto ? 'Auto-detected' : normLang.displayLabel,
+        });
+        return;
+      }
+
+      res.status(422).json({
+        error:
+          'No audio track was detected for captions. Export the video and upload it with sound (or paste a script / import an .SRT / .VTT file).',
+      });
+    } catch (err) {
+      if (err instanceof GroqApiError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      const msg = extractCleanErrorMessage(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Probe whether the server already has clean audio for export (media file or cached/fresh YouTube extraction)
+  app.post('/api/export/probe-audio', async (req, res) => {
+    const authStatus = getYouTubeAuthStatus();
+    try {
+      const videoId = typeof req.body?.videoId === 'string' ? req.body.videoId : undefined;
+      const youtubeId =
+        typeof req.body?.youtubeId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(req.body.youtubeId)
+          ? req.body.youtubeId
+          : undefined;
+      const clipStartOffset = Math.max(0, Number(req.body?.clipStartOffset ?? 0) || 0);
+      const startTime = Math.max(0, Number(req.body?.startTime ?? 0) || 0);
+      const endTime = Math.max(startTime + 1, Number(req.body?.endTime ?? startTime + 15) || startTime + 15);
+
+      const mediaPath = resolveMediaPath(videoId);
+      if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
+        res.json({
+          hasServerAudio: true,
+          source: 'media',
+          authConnected: authStatus.connected,
+          authMethod: authStatus.method,
+        });
+        return;
+      }
+
+      if (youtubeId) {
+        const sliceStart = clipStartOffset + startTime;
+        const sliceDur = Math.min(240, Math.max(1, endTime - startTime) + 2);
+        const extracted = await extractYouTubeAudioSlice(youtubeId, sliceStart, sliceDur);
+        if (extracted) {
+          res.json({
+            hasServerAudio: true,
+            source: 'youtube',
+            authConnected: authStatus.connected,
+            authMethod: authStatus.method,
+          });
+          return;
+        }
+      }
+
+      res.json({
+        hasServerAudio: false,
+        source: 'none',
+        authConnected: authStatus.connected,
+        authMethod: authStatus.method,
+      });
+    } catch {
+      res.json({
+        hasServerAudio: false,
+        source: 'none',
+        authConnected: authStatus.connected,
+        authMethod: authStatus.method,
+      });
+    }
+  });
+
+  // Transcode canvas-rendered WebM stream from client into MP4 / WebM / MOV via FFmpeg
+  // and mux authoritative synchronized audio from the server source file or YouTube audio slice
+  app.post(
+    '/api/export',
+    express.raw({ type: '*/*', limit: '300mb' }),
+    async (req, res) => {
+      const format = (String(req.query.format ?? 'mp4').toLowerCase() as ExportFormat) || 'mp4';
+      const quality = (String(req.query.quality ?? '1080p') as ExportQuality) || '1080p';
+      const platform = (String(req.query.platform ?? 'tiktok') as ExportPlatform) || 'tiktok';
+      const fps = Number(req.query.fps) === 60 ? 60 : 30;
+      const dims = computeExportDimensions(platform, quality);
+      const audioPlan = parseExportAudioPlanHeader(
+        typeof req.headers['x-export-audio-plan'] === 'string'
+          ? req.headers['x-export-audio-plan']
+          : undefined
+      );
+
+      const inputBuf = req.body as Buffer;
+      if (!inputBuf || !Buffer.isBuffer(inputBuf) || inputBuf.length < 100) {
+        res.status(400).json({ error: 'Missing rendered video stream for export.' });
+        return;
+      }
+
+      const stamp = Date.now();
+      const inPath = path.join(EXPORT_DIR, `in-${stamp}.webm`);
+      const safeExt = format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
+      const outPath = path.join(EXPORT_DIR, `klipstudio-${stamp}.${safeExt}`);
+
+      try {
+        fs.writeFileSync(inPath, inputBuf);
+
+        const scaleFilter = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`;
+
+        // Resolve authoritative audio track:
+        // 1. Pristine original media file on disk (bypasses suspended mobile AudioContext / silent WebM Opus)
+        // 2. Server-extracted YouTube audio slice (fixes clips playing via YouTube IFrame Audio Companion)
+        // 3. Audible audio track inside the uploaded WebM (e.g. browser-captured YouTube tab audio)
+        let externalAudioPath: string | null = null;
+        let externalBaseOffsetSec = 0;
+
+        const mediaPath = resolveMediaPath(audioPlan?.videoId);
+        if (audioPlan && audioPlan.clips.length > 0) {
+          if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
+            externalAudioPath = mediaPath;
+            externalBaseOffsetSec = 0;
+          } else if (audioPlan.youtubeId) {
+            const minSrc = Math.min(...audioPlan.clips.map((c) => c.sourceStart));
+            const maxSrc = Math.max(...audioPlan.clips.map((c) => c.sourceEnd));
+            const ytSliceStart = Math.max(0, audioPlan.clipStartOffset + minSrc);
+            const ytSliceDur = Math.min(240, Math.max(1, maxSrc - minSrc) + 2);
+            const extractedYt = await extractYouTubeAudioSlice(
+              audioPlan.youtubeId,
+              ytSliceStart,
+              ytSliceDur
+            );
+            if (extractedYt) {
+              externalAudioPath = extractedYt;
+              externalBaseOffsetSec = minSrc;
+            }
+          }
+        }
+
+        const audioGraph =
+          externalAudioPath && audioPlan && audioPlan.clips.length > 0
+            ? buildTimelineAudioFilterGraph({
+                clips: audioPlan.clips,
+                masterSpeed: audioPlan.masterSpeed,
+                masterVolume: audioPlan.masterVolume,
+                inputIndex: 1,
+                baseOffsetSec: externalBaseOffsetSec,
+                padTail: true,
+              })
+            : null;
+
+        const webmHasAudibleAudio = !audioGraph ? await probeHasAudibleAudio(inPath) : false;
+        const audioStatus = audioGraph || webmHasAudibleAudio ? 'included' : 'missing';
+
+        const videoCodecArgs =
+          safeExt === 'webm'
+            ? [
+                '-r',
+                String(fps),
+                '-c:v',
+                'libvpx',
+                '-b:v',
+                dims.bitrate,
+                '-deadline',
+                'realtime',
+                '-cpu-used',
+                '4',
+              ]
+            : [
+                '-r',
+                String(fps),
+                '-c:v',
+                'libx264',
+                '-preset',
+                'veryfast',
+                '-crf',
+                quality === '2160p' ? '18' : quality === '1080p' ? '20' : '23',
+                '-pix_fmt',
+                'yuv420p',
+              ];
+
+        const audioCodecArgs =
+          safeExt === 'webm'
+            ? ['-c:a', 'libvorbis', '-ar', '44100', '-ac', '2']
+            : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '160k'];
+
+        let args: string[];
+        if (externalAudioPath && audioGraph) {
+          args = [
+            '-y',
+            '-i',
+            inPath,
+            '-i',
+            externalAudioPath,
+            '-filter_complex',
+            `[0:v]${scaleFilter}[vout];${audioGraph.filterComplex}`,
+            '-map',
+            '[vout]',
+            '-map',
+            audioGraph.outputLabel,
+            ...videoCodecArgs,
+            ...audioCodecArgs,
+            '-shortest',
+            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            outPath,
+          ];
+        } else if (webmHasAudibleAudio) {
+          args = [
+            '-y',
+            '-i',
+            inPath,
+            '-vf',
+            scaleFilter,
+            '-map',
+            '0:v:0',
+            '-map',
+            '0:a:0',
+            ...videoCodecArgs,
+            ...audioCodecArgs,
+            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            outPath,
+          ];
+        } else {
+          args = [
+            '-y',
+            '-i',
+            inPath,
+            '-vf',
+            scaleFilter,
+            '-map',
+            '0:v:0',
+            ...videoCodecArgs,
+            '-an',
+            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            outPath,
+          ];
+        }
+
+        await execFileAsync('ffmpeg', args, { timeout: 180000 });
+
+        const mime =
+          safeExt === 'webm'
+            ? 'video/webm'
+            : safeExt === 'mov'
+            ? 'video/quicktime'
+            : 'video/mp4';
+
+        res.setHeader('Content-Type', mime);
+        res.setHeader('X-Export-Audio-Status', audioStatus);
+        res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="klipstudio-${platform}-${quality}.${safeExt}"`
+        );
+        const stream = fs.createReadStream(outPath);
+        stream.on('close', () => {
+          if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
+          if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+        });
+        stream.pipe(res);
+      } catch (err) {
+        if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
+        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+        res.status(500).json({
+          error: extractCleanErrorMessage(err),
+        });
+      }
+    }
+  );
+
+  // Server-side direct FFmpeg trim + crop + ASS subtitle burn-in export (reliable fallback)
+  app.post('/api/export-server', async (req, res) => {
+    const stamp = Date.now();
+    const assPath = path.join(EXPORT_DIR, `subs-${stamp}.ass`);
+    let outPath = '';
+
+    try {
+      const {
+        videoId,
+        youtubeId,
+        clipStartOffset = 0,
+        startTime,
+        endTime,
+        timelineClips,
+        masterSpeed = 1,
+        masterVolume = 100,
+        platform = 'tiktok',
+        quality = '1080p',
+        format = 'mp4',
+        fps = 30,
+        burnSubtitles = true,
+        segments = [],
+        textColor = '#FFFFFF',
+        highlightColor = '#FFE600',
+        bgColor = '#000000',
+        bgOpacity = 0.6,
+        positionOffsetY = 78,
+      } = req.body as {
+        videoId: string;
+        youtubeId?: string;
+        clipStartOffset?: number;
+        startTime: number;
+        endTime: number;
+        timelineClips?: ExportAudioClipSpec[];
+        masterSpeed?: number;
+        masterVolume?: number;
+        platform: ExportPlatform;
+        quality: ExportQuality;
+        format: ExportFormat;
+        fps: 30 | 60;
+        burnSubtitles: boolean;
+        segments: CaptionSegment[];
+        textColor?: string;
+        highlightColor?: string;
+        bgColor?: string;
+        bgOpacity?: number;
+        positionOffsetY?: number;
+      };
+
+      const mediaPath = resolveMediaPath(videoId);
+
+      if (!mediaPath) {
+        res.status(400).json({
+          error: 'Source video file is not available on the server for direct export.',
+        });
+        return;
+      }
+
+      const start = Math.max(0, Number(startTime) || 0);
+      const end = Math.max(start + 0.5, Number(endTime) || start + 5);
+      const dims = computeExportDimensions(platform, quality);
+      const safeExt = format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
+      outPath = path.join(EXPORT_DIR, `server-${stamp}.${safeExt}`);
+
+      // Build ASS subtitle file when burning subtitles
+      let vf = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,crop=${dims.width}:${dims.height},format=yuv420p`;
+
+      if (burnSubtitles && Array.isArray(segments) && segments.length > 0) {
+        const marginV = Math.round(
+          ((100 - Math.min(92, Math.max(10, positionOffsetY))) / 100) * dims.height
+        );
+        const fontSize = Math.round(dims.width * 0.048);
+        const primaryAss = hexToAssColor(textColor, 1);
+        const secondaryAss = hexToAssColor(highlightColor, 1);
+        const backAss = hexToAssColor(bgColor, bgOpacity);
+
+        const toAssTime = (sec: number) => {
+          const s = Math.max(0, sec);
+          const h = Math.floor(s / 3600);
+          const m = Math.floor((s % 3600) / 60);
+          const r = s % 60;
+          return `${h}:${String(m).padStart(2, '0')}:${r.toFixed(2).padStart(5, '0')}`;
+        };
+
+        const lines = segments
+          .filter((s) => s.end > start && s.start < end)
+          .map((s) => {
+            const relStart = Math.max(0, s.start - start);
+            const relEnd = Math.max(relStart + 0.2, Math.min(end - start, s.end - start));
+            let lineText = escapeAssText(s.text);
+            if (Array.isArray(s.words) && s.words.length > 0) {
+              lineText = s.words
+                .map((w) => {
+                  const durCs = Math.max(10, Math.round((w.end - w.start) * 100));
+                  return `{\\kf${durCs}}${escapeAssText(w.word)}`;
+                })
+                .join(' ');
+            }
+            return `Dialogue: 0,${toAssTime(relStart)},${toAssTime(relEnd)},Default,,0,0,0,,${lineText}`;
+          })
+          .join('\n');
+
+        const assDoc = `[Script Info]
+ScriptType: v4.00+
+PlayResX: ${dims.width}
+PlayResY: ${dims.height}
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,${fontSize},${secondaryAss},${primaryAss},&H00000000,${backAss},-1,0,0,0,100,100,0,0,${bgOpacity > 0.1 ? 3 : 1},2,1,2,40,40,${marginV},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+${lines}
+`;
+        fs.writeFileSync(assPath, assDoc, 'utf8');
+        vf += `,ass='${assPath}'`;
+      }
+
+      const mediaHasAudio = await probeHasAudibleAudio(mediaPath);
+      const validYoutubeId =
+        typeof youtubeId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(youtubeId)
+          ? youtubeId
+          : undefined;
+      const safeClips: ExportAudioClipSpec[] =
+        Array.isArray(timelineClips) && timelineClips.length > 0
+          ? timelineClips
+          : [{ sourceStart: start, sourceEnd: end, speed: 1, volume: 100, muted: false }];
+
+      let ytAudioPath: string | null = null;
+      if (!mediaHasAudio && validYoutubeId) {
+        const ytStart = Math.max(0, Number(clipStartOffset || 0) + start);
+        const ytDur = Math.min(240, Math.max(1, end - start) + 2);
+        ytAudioPath = await extractYouTubeAudioSlice(validYoutubeId, ytStart, ytDur);
+      }
+
+      const audioStatus = mediaHasAudio || ytAudioPath ? 'included' : 'missing';
+      const codecArgs =
+        safeExt === 'webm'
+          ? ['-c:v', 'libvpx', '-b:v', dims.bitrate, '-c:a', 'libvorbis']
+          : [
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '20',
+              '-pix_fmt',
+              'yuv420p',
+              '-c:a',
+              'aac',
+              '-ar',
+              '44100',
+              '-ac',
+              '2',
+              '-b:a',
+              '160k',
+              ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            ];
+
+      let args: string[];
+      if (ytAudioPath) {
+        const graph = buildTimelineAudioFilterGraph({
+          clips: safeClips,
+          masterSpeed,
+          masterVolume,
+          inputIndex: 1,
+          baseOffsetSec: start,
+          padTail: false,
+        });
+        args = [
+          '-y',
+          '-ss',
+          String(start),
+          '-to',
+          String(end),
+          '-i',
+          mediaPath,
+          '-i',
+          ytAudioPath,
+          '-filter_complex',
+          `[0:v]${vf}[vout];${graph ? graph.filterComplex : '[1:a]apad=pad_dur=0.5[aout]'}`,
+          '-map',
+          '[vout]',
+          '-map',
+          '[aout]',
+          '-r',
+          String(fps),
+          ...codecArgs,
+          '-shortest',
+          outPath,
+        ];
+      } else if (mediaHasAudio) {
+        const hasAudioEdits =
+          safeClips.length > 1 ||
+          Math.abs(masterSpeed - 1) > 0.01 ||
+          Math.abs(masterVolume - 100) > 0.5 ||
+          safeClips.some(
+            (c) =>
+              c.muted || Math.abs((c.speed || 1) - 1) > 0.01 || Math.abs((c.volume ?? 100) - 100) > 0.5
+          );
+        const mediaGraph = hasAudioEdits
+          ? buildTimelineAudioFilterGraph({
+              clips: safeClips,
+              masterSpeed,
+              masterVolume,
+              inputIndex: 0,
+              baseOffsetSec: start,
+              padTail: true,
+            })
+          : null;
+        if (mediaGraph) {
+          args = [
+            '-y',
+            '-ss',
+            String(start),
+            '-to',
+            String(end),
+            '-i',
+            mediaPath,
+            '-filter_complex',
+            `[0:v]${vf}[vout];${mediaGraph.filterComplex}`,
+            '-map',
+            '[vout]',
+            '-map',
+            mediaGraph.outputLabel,
+            '-r',
+            String(fps),
+            ...codecArgs,
+            '-shortest',
+            outPath,
+          ];
+        } else {
+          args = [
+            '-y',
+            '-ss',
+            String(start),
+            '-to',
+            String(end),
+            '-i',
+            mediaPath,
+            '-vf',
+            vf,
+            '-r',
+            String(fps),
+            ...codecArgs,
+            outPath,
+          ];
+        }
+      } else {
+        args = [
+          '-y',
+          '-ss',
+          String(start),
+          '-to',
+          String(end),
+          '-i',
+          mediaPath,
+          '-vf',
+          vf,
+          '-r',
+          String(fps),
+          ...codecArgs,
+          '-an',
+          outPath,
+        ];
+      }
+
+      await execFileAsync('ffmpeg', args, { timeout: 180000 });
+      const mime =
+        safeExt === 'webm'
+          ? 'video/webm'
+          : safeExt === 'mov'
+          ? 'video/quicktime'
+          : 'video/mp4';
+
+      res.setHeader('Content-Type', mime);
+      res.setHeader('X-Export-Audio-Status', audioStatus);
+      res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="klipstudio-${platform}-${quality}.${safeExt}"`
+      );
+      const stream = fs.createReadStream(outPath);
+      stream.on('close', () => {
+        if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
+        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+      });
+      stream.pipe(res);
+    } catch (err) {
+      if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
+      if (outPath && fs.existsSync(outPath)) fs.unlinkSync(outPath);
+      res.status(500).json({ error: extractCleanErrorMessage(err) });
+    }
+  });
+
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+      plugins: [
+        {
+          name: 'klipstudio-disable-vite-ws-client',
+          enforce: 'post',
+          transform(code, id) {
+            const cleanId = id.split('?')[0].replace(/\\/g, '/');
+            if (!cleanId.endsWith('/vite/dist/client/client.mjs')) return null;
+            const noopTransport = 'let wsTransport = { async connect() {}, async disconnect() {}, send() {} };';
+            const wsTransportPattern = /let wsTransport = createWebSocketModuleRunnerTransport\(\{[\s\S]*?\}\);/;
+            if (wsTransportPattern.test(code)) {
+              return code.replace(wsTransportPattern, noopTransport);
+            }
+            return code.replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR WebSocket disabled */'
+            );
+          },
+        },
+      ],
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`KlipStudio server listening on http://localhost:${PORT}`);
+    // Pre-warm sample videos asynchronously so they load instantaneously
+    Promise.all(SAMPLE_CLIPS.map((s) => ensureSampleVideo(s.id).catch(() => {})));
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start KlipStudio server:', err);
+  process.exit(1);
+});

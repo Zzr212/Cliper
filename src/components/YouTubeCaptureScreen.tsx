@@ -1,0 +1,1178 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  Circle,
+  Copy,
+  ExternalLink,
+  ShieldCheck,
+  Square,
+  Upload,
+  Volume2,
+} from 'lucide-react';
+import {
+  type CaptureFrameMode,
+  buildDisplayMediaOptions,
+  buildStandaloneCaptureUrl,
+  classifyDisplayCaptureError,
+  computeCaptureCropRect,
+  formatTimecode,
+  isIosPlatform,
+} from '../utils/youtube';
+import { ClipStudioLogo } from './ClipStudioLogo';
+import { YouTubeAudioSyncModal } from './YouTubeAudioSyncModal';
+
+interface YouTubePlayerInstance {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  mute: () => void;
+  unMute: () => void;
+  isMuted?: () => boolean;
+  setVolume: (volume: number) => void;
+  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  getCurrentTime?: () => number;
+  getPlayerState: () => number;
+  destroy: () => void;
+}
+
+interface YouTubeNamespace {
+  Player: new (
+    el: HTMLElement | string,
+    opts: {
+      videoId: string;
+      width?: string | number;
+      height?: string | number;
+      playerVars?: Record<string, string | number>;
+      events?: {
+        onReady?: (e: { target: YouTubePlayerInstance }) => void;
+        onStateChange?: (e: { data: number; target: YouTubePlayerInstance }) => void;
+      };
+    }
+  ) => YouTubePlayerInstance;
+  PlayerState: {
+    UNSTARTED: number;
+    ENDED: number;
+    PLAYING: number;
+    PAUSED: number;
+    BUFFERING: number;
+    CUED: number;
+  };
+}
+
+declare global {
+  interface Window {
+    YT?: YouTubeNamespace;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiPromise: Promise<YouTubeNamespace> | null = null;
+
+function loadYouTubeIframeApi(): Promise<YouTubeNamespace> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Browser environment required'));
+  }
+  if (window.YT?.Player) {
+    return Promise.resolve(window.YT);
+  }
+  if (ytApiPromise) return ytApiPromise;
+
+  ytApiPromise = new Promise<YouTubeNamespace>((resolve, reject) => {
+    const prevReady = window.onYouTubeIframeAPIReady;
+    const timeoutId = window.setTimeout(() => {
+      reject(new Error('YouTube player API did not load in time.'));
+    }, 10000);
+
+    window.onYouTubeIframeAPIReady = () => {
+      window.clearTimeout(timeoutId);
+      if (prevReady) prevReady();
+      if (window.YT?.Player) {
+        resolve(window.YT);
+      } else {
+        reject(new Error('YouTube player is unavailable.'));
+      }
+    };
+
+    const existing = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
+    if (!existing) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      script.onerror = () => {
+        window.clearTimeout(timeoutId);
+        reject(new Error('Failed to load YouTube player script.'));
+      };
+      document.head.appendChild(script);
+    }
+  });
+
+  return ytApiPromise;
+}
+
+const FRAME_MODE_OPTIONS: Array<{
+  id: CaptureFrameMode;
+  label: string;
+  glyphClass: string;
+  boxClass: string;
+}> = [
+  { id: '16:9', label: '16:9', glyphClass: 'w-4 h-2.5', boxClass: 'inset-0' },
+  {
+    id: '9:16',
+    label: '9:16 TikTok',
+    glyphClass: 'w-2.5 h-4',
+    boxClass: 'top-0 bottom-0 left-1/2 -translate-x-1/2 aspect-[9/16] h-full',
+  },
+  {
+    id: '4:5',
+    label: '4:5 IG',
+    glyphClass: 'w-3 h-3.5',
+    boxClass: 'top-0 bottom-0 left-1/2 -translate-x-1/2 aspect-[4/5] h-full',
+  },
+  {
+    id: '1:1',
+    label: '1:1',
+    glyphClass: 'w-3.5 h-3.5',
+    boxClass: 'top-0 bottom-0 left-1/2 -translate-x-1/2 aspect-square h-full',
+  },
+];
+
+export interface YouTubeCaptureTarget {
+  url: string;
+  videoId: string;
+  title: string;
+  startSec: number;
+  endSec: number;
+  autoStart?: boolean;
+  frameMode?: CaptureFrameMode;
+}
+
+export interface RecordedClipAudioMeta {
+  youtubeVideoId: string;
+  startSec: number;
+  endSec: number;
+  hasCapturedAudio: boolean;
+}
+
+interface YouTubeCaptureScreenProps {
+  target: YouTubeCaptureTarget;
+  onCancel: () => void;
+  onClipRecorded: (
+    file: File,
+    displayTitle: string,
+    frameMode: CaptureFrameMode,
+    audioMeta?: RecordedClipAudioMeta
+  ) => Promise<void>;
+}
+
+type CaptureStatus = 'idle' | 'authorizing' | 'starting' | 'recording' | 'finalizing';
+
+export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
+  target,
+  onCancel,
+  onClipRecorded,
+}) => {
+  const captureRegionRef = useRef<HTMLDivElement>(null);
+  const frameCropBoxRef = useRef<HTMLDivElement>(null);
+  const playerHostRef = useRef<HTMLDivElement>(null);
+  const ytPlayerRef = useRef<YouTubePlayerInstance | null>(null);
+  const ytReadyRef = useRef(false);
+  const ytPlayingResolverRef = useRef<(() => void) | null>(null);
+  const autoTriggeredRef = useRef(false);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const displayStreamRef = useRef<MediaStream | null>(null);
+  const canvasCleanupRef = useRef<(() => void) | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const actualRecordStartSecRef = useRef<number>(target.startSec);
+  const recordedElapsedSecRef = useRef<number>(0);
+
+  const isIosDevice = useMemo(
+    () =>
+      typeof navigator !== 'undefined' &&
+      isIosPlatform(navigator.userAgent, navigator.maxTouchPoints || 0),
+    []
+  );
+
+  const [status, setStatus] = useState<CaptureStatus>('idle');
+  const [playerReady, setPlayerReady] = useState(false);
+  const [frameMode, setFrameMode] = useState<CaptureFrameMode>(target.frameMode || '9:16');
+  const [audioSource, setAudioSource] = useState<'tab' | 'none'>('none');
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [touchRipple, setTouchRipple] = useState<{ xPct: number; yPct: number } | null>(null);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [isIframeBlocked, setIsIframeBlocked] = useState(false);
+  const [awaitingNewTabTap, setAwaitingNewTabTap] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [serverAudioReady, setServerAudioReady] = useState<boolean | null>(null);
+  const [authConnected, setAuthConnected] = useState(false);
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+
+  const durationSec = Math.max(1, Math.round((target.endSec - target.startSec) * 10) / 10);
+  const activeFrameSpec =
+    FRAME_MODE_OPTIONS.find((f) => f.id === frameMode) ?? FRAME_MODE_OPTIONS[0];
+
+  const standaloneUrl = useMemo(() => {
+    if (typeof window === 'undefined') return '';
+    return buildStandaloneCaptureUrl(
+      window.location.origin,
+      window.location.pathname,
+      target.videoId,
+      target.startSec,
+      target.endSec,
+      { auto: true, frame: frameMode }
+    );
+  }, [target.videoId, target.startSec, target.endSec, frameMode]);
+
+  const sendIframeCommand = useCallback((func: string, args: unknown[] = []) => {
+    const iframe = playerHostRef.current?.querySelector('iframe');
+    if (!iframe?.contentWindow) return;
+    try {
+      iframe.contentWindow.postMessage(
+        JSON.stringify({ event: 'command', func, args }),
+        '*'
+      );
+    } catch {
+      // Ignore cross-origin postMessage errors
+    }
+  }, []);
+
+  const cleanupRecordingHandles = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (canvasCleanupRef.current) {
+      canvasCleanupRef.current();
+      canvasCleanupRef.current = null;
+    }
+    if (displayStreamRef.current) {
+      displayStreamRef.current.getTracks().forEach((t) => t.stop());
+      displayStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  // Mount YouTube IFrame Player API inside captureRegionRef
+  useEffect(() => {
+    let active = true;
+    ytReadyRef.current = false;
+    autoTriggeredRef.current = false;
+    setPlayerReady(false);
+
+    void loadYouTubeIframeApi()
+      .then((YT) => {
+        if (!active || !playerHostRef.current) return;
+        playerHostRef.current.innerHTML = '';
+        const mountNode = document.createElement('div');
+        mountNode.style.width = '100%';
+        mountNode.style.height = '100%';
+        playerHostRef.current.appendChild(mountNode);
+
+        ytPlayerRef.current = new YT.Player(mountNode, {
+          videoId: target.videoId,
+          width: '100%',
+          height: '100%',
+          playerVars: {
+            start: Math.floor(target.startSec),
+            controls: 0,
+            modestbranding: 1,
+            rel: 0,
+            fs: 0,
+            iv_load_policy: 3,
+            playsinline: 1,
+            enablejsapi: 1,
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: () => {
+              if (!active) return;
+              ytReadyRef.current = true;
+              setPlayerReady(true);
+            },
+            onStateChange: (ev) => {
+              if (ev.data === YT.PlayerState.PLAYING && ytPlayingResolverRef.current) {
+                ytPlayingResolverRef.current();
+                ytPlayingResolverRef.current = null;
+              }
+            },
+          },
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setPlayerReady(true);
+      });
+
+    return () => {
+      active = false;
+      cleanupRecordingHandles();
+      try {
+        ytPlayerRef.current?.destroy();
+      } catch {
+        // Ignore teardown errors
+      }
+      ytPlayerRef.current = null;
+    };
+  }, [target.videoId, target.startSec, cleanupRecordingHandles]);
+
+  const probeServerAudio = useCallback(async () => {
+    setServerAudioReady(null);
+    try {
+      const r = await fetch('/api/export/probe-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          youtubeId: target.videoId,
+          clipStartOffset: 0,
+          startTime: target.startSec,
+          endTime: target.endSec,
+        }),
+      });
+      const data = r.ok
+        ? ((await r.json()) as { hasServerAudio?: boolean; authConnected?: boolean })
+        : null;
+      setServerAudioReady(Boolean(data?.hasServerAudio));
+      setAuthConnected(Boolean(data?.authConnected));
+    } catch {
+      setServerAudioReady(false);
+    }
+  }, [target.videoId, target.startSec, target.endSec]);
+
+  // Silently pre-warm server YouTube audio extraction while user prepares to capture
+  useEffect(() => {
+    void probeServerAudio();
+  }, [probeServerAudio]);
+
+  const stopRecordingNow = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    try {
+      ytPlayerRef.current?.pauseVideo();
+    } catch {
+      // Ignore
+    }
+    const mr = mediaRecorderRef.current;
+    if (mr && mr.state !== 'inactive') {
+      setStatus('finalizing');
+      mr.stop();
+    } else {
+      cleanupRecordingHandles();
+      setStatus('idle');
+    }
+  }, [cleanupRecordingHandles]);
+
+  /**
+   * Synchronously unlocks UNMUTED YouTube media playback inside the user's genuine touch/click
+   * gesture so mobile Chrome/Safari keeps YouTube sound audible (never muted) during capture.
+   */
+  const primeYouTubeGestureSync = useCallback(() => {
+    try {
+      ytPlayerRef.current?.unMute?.();
+      ytPlayerRef.current?.setVolume?.(100);
+      ytPlayerRef.current?.seekTo?.(target.startSec, true);
+      ytPlayerRef.current?.playVideo?.();
+    } catch {
+      // Ignore
+    }
+    sendIframeCommand('unMute');
+    sendIframeCommand('setVolume', [100]);
+    sendIframeCommand('seekTo', [target.startSec, true]);
+    sendIframeCommand('playVideo');
+  }, [target.startSec, sendIframeCommand]);
+
+  const handleTakeClip = useCallback(
+    async (opts?: { isAutoAttempt?: boolean; tapPoint?: { xPct: number; yPct: number } }) => {
+      if (status !== 'idle') return;
+      setCaptureError(null);
+      setIsIframeBlocked(false);
+      setAwaitingNewTabTap(false);
+      setCopiedLink(false);
+
+      if (!opts?.isAutoAttempt) {
+        // Immediate tactile touch feedback & synchronous gesture unlock
+        setTouchRipple(opts?.tapPoint ?? { xPct: 50, yPct: 50 });
+        window.setTimeout(() => setTouchRipple(null), 340);
+        primeYouTubeGestureSync();
+      }
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+        setCaptureError(
+          'Local capture is not supported in this browser. Use Chrome/Edge or Upload video.'
+        );
+        return;
+      }
+
+      setStatus('authorizing');
+
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+      const promptStartedAt = Date.now();
+
+      let displayStream: MediaStream;
+      try {
+        const preferredOpts = buildDisplayMediaOptions() as unknown as DisplayMediaStreamOptions;
+
+        try {
+          displayStream = await navigator.mediaDevices.getDisplayMedia(preferredOpts);
+        } catch (firstErr) {
+          const firstName = firstErr instanceof DOMException ? firstErr.name : '';
+          if (firstName === 'TypeError' || firstName === 'OverconstrainedError') {
+            displayStream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: true,
+            });
+          } else {
+            throw firstErr;
+          }
+        }
+      } catch (err) {
+        setStatus('idle');
+        try {
+          ytPlayerRef.current?.pauseVideo?.();
+        } catch {
+          // Ignore
+        }
+
+        // If this was an automatic retry immediately on new-tab load and browser requires a fresh tap,
+        // show a smooth continuation prompt instead of a red error.
+        if (opts?.isAutoAttempt) {
+          setAwaitingNewTabTap(true);
+          return;
+        }
+
+        const elapsedMs = Date.now() - promptStartedAt;
+        const errName =
+          err instanceof DOMException ? err.name : err instanceof Error ? err.name : '';
+        const errMsg = err instanceof Error ? err.message : String(err ?? '');
+        const classified = classifyDisplayCaptureError(errName, errMsg, elapsedMs, inIframe);
+        setIsIframeBlocked(classified.kind === 'iframe-blocked');
+        setCaptureError(classified.message);
+        return;
+      }
+
+      displayStreamRef.current = displayStream;
+      const videoTrack = displayStream.getVideoTracks()[0];
+      if (!videoTrack) {
+        cleanupRecordingHandles();
+        setStatus('idle');
+        setCaptureError('No video track found for recording.');
+        return;
+      }
+
+      // Strictly capture direct tab/system audio only — NEVER open device microphone
+      const capturedAudioTracks: MediaStreamTrack[] = displayStream
+        .getAudioTracks()
+        .filter((t) => t.readyState === 'live');
+      for (const track of capturedAudioTracks) {
+        track.enabled = true;
+      }
+      setAudioSource(capturedAudioTracks.length > 0 ? 'tab' : 'none');
+      setStatus('starting');
+
+      // Step 1: Strictly crop captured stream to the configured player record frame
+      // (Works for BOTH desktop tab capture AND iPhone/Android screen capture!)
+      const cropEl = frameCropBoxRef.current || captureRegionRef.current;
+      let usingNativeCrop = false;
+      const winWithCrop = window as unknown as {
+        CropTarget?: { fromElement: (el: Element) => Promise<unknown> };
+      };
+      const trackWithCrop = videoTrack as unknown as {
+        cropTo?: (cropTarget: unknown) => Promise<void>;
+      };
+
+      if (
+        cropEl &&
+        frameMode === '16:9' &&
+        winWithCrop.CropTarget &&
+        typeof trackWithCrop.cropTo === 'function'
+      ) {
+        try {
+          const cropTarget = await winWithCrop.CropTarget.fromElement(cropEl);
+          await trackWithCrop.cropTo(cropTarget);
+          usingNativeCrop = true;
+        } catch {
+          usingNativeCrop = false;
+        }
+      }
+
+      let recordStream: MediaStream = new MediaStream([
+        ...displayStream.getVideoTracks(),
+        ...capturedAudioTracks,
+      ]);
+
+      if (!usingNativeCrop && cropEl) {
+        const trackSettings = videoTrack.getSettings();
+        try {
+          const hiddenVideo = document.createElement('video');
+          hiddenVideo.srcObject = new MediaStream([videoTrack]);
+          hiddenVideo.muted = true;
+          hiddenVideo.playsInline = true;
+          await hiddenVideo.play();
+
+          await new Promise<void>((resolve) => {
+            if (hiddenVideo.videoWidth > 0) {
+              resolve();
+            } else {
+              hiddenVideo.onloadedmetadata = () => resolve();
+              window.setTimeout(resolve, 700);
+            }
+          });
+
+          const getLiveCrop = () => {
+            const r = cropEl.getBoundingClientRect();
+            return computeCaptureCropRect({
+              videoWidth: hiddenVideo.videoWidth || window.innerWidth,
+              videoHeight: hiddenVideo.videoHeight || window.innerHeight,
+              viewportWidth: window.innerWidth,
+              viewportHeight: window.innerHeight,
+              targetRect: {
+                left: r.left,
+                top: r.top,
+                width: r.width,
+                height: r.height,
+              },
+              displaySurface: (trackSettings as { displaySurface?: string }).displaySurface,
+            });
+          };
+
+          const initialCrop = getLiveCrop();
+          const canvas = document.createElement('canvas');
+          canvas.width = initialCrop.outWidth;
+          canvas.height = initialCrop.outHeight;
+          const ctx = canvas.getContext('2d');
+
+          if (ctx) {
+            const drawSingleFrame = () => {
+              if (hiddenVideo.readyState >= 2) {
+                const live = getLiveCrop();
+                ctx.drawImage(
+                  hiddenVideo,
+                  live.sx,
+                  live.sy,
+                  live.sw,
+                  live.sh,
+                  0,
+                  0,
+                  canvas.width,
+                  canvas.height
+                );
+              }
+            };
+            drawSingleFrame();
+            let rafId = 0;
+            const drawLoop = () => {
+              drawSingleFrame();
+              rafId = window.requestAnimationFrame(drawLoop);
+            };
+            rafId = window.requestAnimationFrame(drawLoop);
+
+            const canvasStream = canvas.captureStream(30);
+            recordStream = new MediaStream([
+              ...canvasStream.getVideoTracks(),
+              ...capturedAudioTracks,
+            ]);
+            canvasCleanupRef.current = () => {
+              window.cancelAnimationFrame(rafId);
+              canvasStream.getTracks().forEach((t) => t.stop());
+              hiddenVideo.pause();
+              hiddenVideo.srcObject = null;
+            };
+          }
+        } catch {
+          recordStream = displayStream;
+        }
+      }
+
+      // Step 2: Rewind cleanly to exact startSec, unmute & ensure PLAYING
+      const waitForStatePlaying = (timeoutMs: number) =>
+        new Promise<boolean>((resolve) => {
+          try {
+            const st = ytPlayerRef.current?.getPlayerState?.();
+            if (st === window.YT?.PlayerState.PLAYING) {
+              resolve(true);
+              return;
+            }
+          } catch {
+            // Continue waiting
+          }
+          let settled = false;
+          const timer = window.setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            ytPlayingResolverRef.current = null;
+            resolve(false);
+          }, timeoutMs);
+
+          ytPlayingResolverRef.current = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            ytPlayingResolverRef.current = null;
+            resolve(true);
+          };
+        });
+
+      try {
+        ytPlayerRef.current?.unMute?.();
+        ytPlayerRef.current?.setVolume?.(100);
+        ytPlayerRef.current?.seekTo?.(target.startSec, true);
+        ytPlayerRef.current?.playVideo?.();
+      } catch {
+        // Fallback below
+      }
+      sendIframeCommand('unMute');
+      sendIframeCommand('setVolume', [100]);
+      sendIframeCommand('seekTo', [target.startSec, true]);
+      sendIframeCommand('playVideo');
+
+      let started = await waitForStatePlaying(2500);
+      if (!started && displayStreamRef.current) {
+        // Retry unmuted first so tab audio is never muted during the start of capture
+        try {
+          ytPlayerRef.current?.unMute?.();
+          ytPlayerRef.current?.setVolume?.(100);
+          ytPlayerRef.current?.playVideo?.();
+        } catch {
+          // Ignore
+        }
+        sendIframeCommand('unMute');
+        sendIframeCommand('setVolume', [100]);
+        sendIframeCommand('playVideo');
+        started = await waitForStatePlaying(900);
+      }
+
+      if (!started && displayStreamRef.current) {
+        // Browser autoplay policy blocked unmuted playback — start muted briefly then unmute immediately
+        try {
+          ytPlayerRef.current?.mute?.();
+          ytPlayerRef.current?.playVideo?.();
+        } catch {
+          // Ignore
+        }
+        sendIframeCommand('mute');
+        sendIframeCommand('playVideo');
+        started = await waitForStatePlaying(1000);
+        if (started) {
+          try {
+            ytPlayerRef.current?.unMute?.();
+            ytPlayerRef.current?.setVolume?.(100);
+          } catch {
+            // Ignore
+          }
+          sendIframeCommand('unMute');
+          sendIframeCommand('setVolume', [100]);
+        }
+      }
+
+      setTouchRipple(null);
+      await new Promise((r) => window.setTimeout(r, 220));
+
+      if (!displayStreamRef.current) {
+        return;
+      }
+
+      // Step 3: Start MediaRecorder strictly for the chosen Od -> Do duration
+      const mimeCandidates = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4',
+        'video/webm',
+      ];
+      const supportedMime =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m))
+          : undefined;
+
+      chunksRef.current = [];
+      let recorder: MediaRecorder;
+      try {
+        if (supportedMime) {
+          try {
+            recorder = new MediaRecorder(recordStream, {
+              mimeType: supportedMime,
+              videoBitsPerSecond: 4_500_000,
+              ...(capturedAudioTracks.length > 0 ? { audioBitsPerSecond: 128_000 } : {}),
+            });
+          } catch {
+            recorder = new MediaRecorder(recordStream);
+          }
+        } else {
+          recorder = new MediaRecorder(recordStream);
+        }
+      } catch {
+        cleanupRecordingHandles();
+        setStatus('idle');
+        setCaptureError('Video recorder is not supported in this browser.');
+        return;
+      }
+
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          chunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const actualMime = recorder.mimeType || supportedMime || 'video/webm';
+        const recordedBlob = new Blob(chunksRef.current, { type: actualMime });
+        chunksRef.current = [];
+        const hasCapturedAudio = capturedAudioTracks.some((t) => t.readyState === 'live');
+        const startOffset = actualRecordStartSecRef.current;
+        const recDur = Math.max(1, recordedElapsedSecRef.current || durationSec);
+        cleanupRecordingHandles();
+
+        if (recordedBlob.size < 2000) {
+          setStatus('idle');
+          setCaptureError('Recording was empty or too short. Please try again.');
+          return;
+        }
+
+        const safeFileSlug = target.videoId.replace(/[^a-zA-Z0-9_-]/g, '');
+        const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
+        const recordedFile = new File([recordedBlob], `yt-${safeFileSlug}.${ext}`, {
+          type: actualMime,
+        });
+        void onClipRecorded(recordedFile, target.title, frameMode, {
+          youtubeVideoId: target.videoId,
+          startSec: startOffset,
+          endSec: Math.round((startOffset + recDur) * 100) / 100,
+          hasCapturedAudio,
+        });
+      };
+
+      videoTrack.onended = () => {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          stopRecordingNow();
+        }
+      };
+
+      // Snapshot exact YouTube playback offset at recording start for frame-accurate direct audio sync
+      let exactStart = target.startSec;
+      try {
+        ytPlayerRef.current?.unMute?.();
+        ytPlayerRef.current?.setVolume?.(100);
+        const curYtTime = ytPlayerRef.current?.getCurrentTime?.();
+        if (
+          typeof curYtTime === 'number' &&
+          Number.isFinite(curYtTime) &&
+          curYtTime >= Math.max(0, target.startSec - 1.5) &&
+          curYtTime <= target.endSec
+        ) {
+          exactStart = Math.round(curYtTime * 100) / 100;
+        }
+      } catch {
+        // Fallback to configured target.startSec
+      }
+      sendIframeCommand('unMute');
+      sendIframeCommand('setVolume', [100]);
+
+      actualRecordStartSecRef.current = exactStart;
+      recordedElapsedSecRef.current = 0;
+      setElapsedSec(0);
+      setStatus('recording');
+      const startedAt = Date.now();
+      recorder.start(250);
+
+      timerRef.current = window.setInterval(() => {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        recordedElapsedSecRef.current = elapsed;
+        setElapsedSec(Math.min(durationSec, elapsed));
+        if (elapsed >= durationSec) {
+          stopRecordingNow();
+        }
+      }, 100);
+    },
+    [
+      status,
+      frameMode,
+      durationSec,
+      target.startSec,
+      target.videoId,
+      target.title,
+      primeYouTubeGestureSync,
+      sendIframeCommand,
+      cleanupRecordingHandles,
+      stopRecordingNow,
+      onClipRecorded,
+    ]
+  );
+
+  // When opened via "Otvori u novom tabu" (&auto=1), automatically cue and repeat Take clip!
+  useEffect(() => {
+    if (!target.autoStart || !playerReady || autoTriggeredRef.current || status !== 'idle') return;
+    autoTriggeredRef.current = true;
+    try {
+      ytPlayerRef.current?.seekTo?.(target.startSec, true);
+    } catch {
+      // Ignore
+    }
+    const timer = window.setTimeout(() => {
+      void handleTakeClip({ isAutoAttempt: true });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [target.autoStart, target.startSec, playerReady, status, handleTakeClip]);
+
+  const handleTouchOverlayTrigger = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const xPct = Math.max(8, Math.min(92, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
+    const yPct = Math.max(8, Math.min(92, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
+    void handleTakeClip({ tapPoint: { xPct, yPct } });
+  };
+
+  const progressPct = Math.min(100, Math.round((elapsedSec / durationSec) * 100));
+  const hideGuidesForCleanCapture = status === 'recording' || status === 'starting';
+
+  return (
+    <div
+      data-testid="yt-capture-screen"
+      className="flex h-dvh w-full flex-col overflow-hidden bg-[#F5F5F7] text-[#1D1D1F]"
+    >
+      {/* Top Minimal Header */}
+      <header className="flex h-13 shrink-0 items-center justify-between border-b border-black/[0.06] bg-white/85 px-3 backdrop-blur-xl sm:px-5">
+        <button
+          type="button"
+          disabled={status === 'recording' || status === 'finalizing'}
+          onClick={() => {
+            cleanupRecordingHandles();
+            onCancel();
+          }}
+          className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-semibold text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-40 cursor-pointer"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          <span>Back</span>
+        </button>
+
+        <div className="min-w-0 px-3 text-center">
+          <p className="truncate font-ui text-xs font-bold text-[#1D1D1F] sm:text-sm">
+            {target.title}
+          </p>
+          <p className="font-mono-tabular text-[11px] text-[#6E6E73]">
+            {formatTimecode(target.startSec, false)} – {formatTimecode(target.endSec, false)} ·{' '}
+            {formatTimecode(durationSec, false)}
+          </p>
+        </div>
+
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            disabled={status === 'recording' || status === 'finalizing'}
+            onClick={() => setSyncModalOpen(true)}
+            data-testid="yt-header-audio-sync-btn"
+            aria-label={
+              serverAudioReady || authConnected
+                ? 'YouTube Audio Sync active'
+                : 'Configure YouTube Audio Sync'
+            }
+            className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold transition-colors disabled:opacity-40 cursor-pointer ${
+              serverAudioReady || authConnected
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 hover:bg-emerald-500/15'
+                : 'border-black/[0.08] bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+            }`}
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">
+              {serverAudioReady || authConnected ? 'Audio Sync ON' : 'Audio Sync'}
+            </span>
+          </button>
+          <ClipStudioLogo size={28} />
+        </div>
+      </header>
+
+      {/* Center Clean YouTube Frame-Record Stage */}
+      <main className="flex min-h-0 flex-1 flex-col items-center justify-center px-3 py-3 sm:px-6">
+        <div className="flex w-full max-w-[min(46rem,calc(44dvh*16/9))] flex-col items-center">
+          {/* In-Webapp Record Frame Picker above the player */}
+          <div
+            data-testid="yt-frame-selector"
+            role="radiogroup"
+            aria-label="Select capture frame inside player"
+            className="mb-2.5 flex flex-wrap items-center justify-center gap-1.5"
+          >
+            {FRAME_MODE_OPTIONS.map((opt) => {
+              const selected = frameMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={status !== 'idle'}
+                  data-testid={`yt-frame-opt-${opt.id}`}
+                  onClick={() => setFrameMode(opt.id)}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold transition-all touch-manipulation cursor-pointer disabled:opacity-50 ${
+                    selected
+                      ? 'border-[#0071E3] bg-[#0071E3] text-white shadow-sm'
+                      : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-[#EBEBF0]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`block rounded-[2px] border-[1.5px] ${opt.glyphClass} ${
+                      selected ? 'border-white' : 'border-[#1D1D1F]/70'
+                    }`}
+                  />
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* YouTube Player Stage with Exact In-Player Frame Crop Box */}
+          <div
+            ref={captureRegionRef}
+            data-testid="yt-capture-stage"
+            className="relative aspect-video w-full overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-black/15"
+          >
+            <div ref={playerHostRef} className="h-full w-full" />
+
+            {/* Exact Frame Record Target Box inside the player (guides hide during recording so frame stays 100% clean) */}
+            <div
+              ref={frameCropBoxRef}
+              data-testid="yt-frame-record-box"
+              className={`pointer-events-none absolute z-[5] transition-all duration-200 ${activeFrameSpec.boxClass} ${
+                !hideGuidesForCleanCapture && frameMode !== '16:9'
+                  ? 'border-2 border-[#0A84FF] shadow-[0_0_0_9999px_rgba(0,0,0,0.48)]'
+                  : ''
+              }`}
+            >
+              {!hideGuidesForCleanCapture && frameMode !== '16:9' && (
+                <span className="absolute left-1.5 top-1.5 rounded-md bg-[#0A84FF] px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold text-white shadow-sm">
+                  {frameMode}
+                </span>
+              )}
+            </div>
+
+            {/* Optimized Touch-Click Overlay aligned over the YouTube player center */}
+            {status === 'idle' && playerReady && (
+              <button
+                type="button"
+                data-testid="yt-center-autoclick"
+                aria-label="Tap to start video and record selected frame"
+                title="Tap video center or Take clip to record the selected frame"
+                onPointerUp={handleTouchOverlayTrigger}
+                className="absolute inset-0 z-10 flex items-center justify-center bg-transparent touch-manipulation select-none cursor-pointer focus:outline-none"
+              >
+                <span className="sr-only">Take clip</span>
+              </button>
+            )}
+
+            {/* Instant tactile touch ripple at the exact tap location (clears before recording) */}
+            {touchRipple && status !== 'recording' && (
+              <div
+                data-testid="yt-autoclick-pulse"
+                aria-hidden="true"
+                className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
+                style={{ left: `${touchRipple.xPct}%`, top: `${touchRipple.yPct}%` }}
+              >
+                <span className="block h-14 w-14 animate-ping rounded-full bg-[#0A84FF]/55" />
+              </div>
+            )}
+
+            {!playerReady && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0E0E11] text-white">
+                <ClipStudioLogo size={42} />
+                <span className="text-xs font-medium text-white/75">
+                  Loading YouTube video...
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Controls Below Capture Frame — generous spacing & stable height keep crop 100% clean */}
+          <div className="mt-5 flex min-h-[164px] w-full max-w-md flex-col items-center justify-start text-center">
+            {status === 'recording' ? (
+              <div data-testid="yt-recording-indicator" className="w-full">
+                <div className="flex items-center justify-between text-xs font-semibold">
+                  <span className="inline-flex items-center gap-2 text-[#DC2626]">
+                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#FF3B30]" />
+                    <span>
+                      Recording ({frameMode}) {formatTimecode(target.startSec + elapsedSec, false)} →{' '}
+                      {formatTimecode(target.endSec, false)}
+                    </span>
+                  </span>
+                  <span className="font-mono-tabular text-[#1D1D1F]">
+                    Remaining: {formatTimecode(Math.max(0, durationSec - elapsedSec), false)}
+                  </span>
+                </div>
+                <p className="mt-1 text-left text-[10px] font-medium text-[#6E6E73]">
+                  {audioSource === 'tab'
+                    ? 'Audio: recording direct YouTube tab audio (microphone off)'
+                    : serverAudioReady
+                    ? 'Audio: microphone off — syncing clean YouTube audio automatically'
+                    : 'Audio: no tab audio provided by browser — video-only capture'}
+                </p>
+
+                <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-black/[0.08]">
+                  <div
+                    className="h-full rounded-full bg-[#0071E3] transition-all duration-150"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={stopRecordingNow}
+                  className="mt-3.5 inline-flex h-11 items-center justify-center gap-2 rounded-full bg-[#1D1D1F] px-6 text-xs font-semibold text-white transition-all hover:bg-black active:scale-[0.98] touch-manipulation cursor-pointer"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <span>Stop & send to ClipStudio</span>
+                </button>
+              </div>
+            ) : status === 'authorizing' || status === 'starting' || status === 'finalizing' ? (
+              <div className="flex flex-col items-center gap-2">
+                <ClipStudioLogo size={38} />
+                <p className="text-xs font-semibold text-[#1D1D1F]">
+                  {status === 'authorizing'
+                    ? 'Confirm browser permission — only the selected player frame is recorded...'
+                    : status === 'starting'
+                    ? `Starting playback from ${formatTimecode(target.startSec, false)} in ${frameMode} frame...`
+                    : 'Finalizing recording and converting to MP4...'}
+                </p>
+              </div>
+            ) : (
+              <>
+                {awaitingNewTabTap && (
+                  <p
+                    data-testid="yt-autostart-banner"
+                    className="mb-2.5 rounded-full bg-[#0071E3]/10 px-3.5 py-1.5 text-[11px] font-semibold text-[#0071E3]"
+                  >
+                    New tab ready — tap Take clip or the video center to continue
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="take-clip-button"
+                  onClick={() => void handleTakeClip()}
+                  className={`inline-flex h-12 min-w-[210px] items-center justify-center gap-2.5 rounded-full bg-[#0071E3] px-8 text-sm font-semibold text-white shadow-lg shadow-[#0071E3]/25 transition-all hover:bg-[#0077ED] active:scale-[0.97] touch-manipulation cursor-pointer ${
+                    awaitingNewTabTap ? 'ring-4 ring-[#0071E3]/30' : ''
+                  }`}
+                >
+                  <Circle className="h-3.5 w-3.5 fill-[#FF453A] text-[#FF453A]" />
+                  <span>Take clip</span>
+                </button>
+
+                <p className="mt-2.5 text-[11px] leading-relaxed text-[#6E6E73]">
+                  Records only the{' '}
+                  <strong className="text-[#1D1D1F]">{frameMode} frame</strong> inside the player from{' '}
+                  <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                    {formatTimecode(target.startSec, false)}
+                  </span>{' '}
+                  to{' '}
+                  <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                    {formatTimecode(target.endSec, false)}
+                  </span>{' '}
+                  (timer:{' '}
+                  <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                    {formatTimecode(durationSec, false)}
+                  </span>
+                  ).
+                </p>
+
+                {serverAudioReady === true ? (
+                  <div
+                    data-testid="yt-audio-capture-ready"
+                    className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/[0.09] px-3 py-1.5 text-[11px] font-semibold text-emerald-800"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                    <span>YouTube Audio Sync active — sound included automatically</span>
+                  </div>
+                ) : serverAudioReady === false ? (
+                  <div
+                    data-testid="yt-audio-capture-tip"
+                    className="mt-2.5 flex w-full max-w-sm flex-col items-center gap-2 rounded-2xl border border-[#0071E3]/20 bg-[#0071E3]/[0.06] px-3.5 py-2.5 text-[11px] leading-snug text-[#1D1D1F]"
+                  >
+                    <p className="text-[#424245]">
+                      {isIosDevice
+                        ? 'Link your YouTube device once (10s) so your iPhone recording automatically includes original YouTube sound.'
+                        : 'Link YouTube Audio Sync once (10s) for guaranteed sound, or check "Also share tab audio" in Chrome.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setSyncModalOpen(true)}
+                      data-testid="yt-connect-audio-btn"
+                      className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#0071E3] px-3.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#0077ED] cursor-pointer"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>
+                        {authConnected ? 'Check YouTube Audio Sync' : 'Connect YouTube Audio (1-time)'}
+                      </span>
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            )}
+
+            {captureError && (
+              <div
+                role="alert"
+                data-testid="yt-capture-error"
+                className="mt-3 w-full rounded-2xl border border-red-500/20 bg-red-500/[0.08] p-3 text-left text-xs text-[#B91C1C]"
+              >
+                <p className="font-medium leading-relaxed">{captureError}</p>
+                {isIframeBlocked && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <a
+                      href={standaloneUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="yt-open-standalone-link"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#0071E3] px-3.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#0077ED]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open & continue in new tab</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(standaloneUrl).then(() => {
+                          setCopiedLink(true);
+                          window.setTimeout(() => setCopiedLink(false), 2000);
+                        });
+                      }}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-[#1D1D1F] shadow-xs hover:bg-[#F5F5F7] cursor-pointer"
+                    >
+                      {copiedLink ? (
+                        <Check className="h-3.5 w-3.5 text-[#30D158]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 text-[#6E6E73]" />
+                      )}
+                      <span>{copiedLink ? 'Copied' : 'Copy link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onCancel}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-white/80 px-3 text-xs font-semibold text-[#6E6E73] hover:bg-white hover:text-[#1D1D1F] cursor-pointer"
+                    >
+                      <Upload className="h-3.5 w-3.5 text-[#0071E3]" />
+                      <span>Upload video</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </main>
+
+      <YouTubeAudioSyncModal
+        open={syncModalOpen}
+        onClose={() => setSyncModalOpen(false)}
+        onConnected={probeServerAudio}
+        onDisconnected={probeServerAudio}
+      />
+    </div>
+  );
+};

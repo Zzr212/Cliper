@@ -1,0 +1,6 @@
+{
+  "name": "KlipStudio",
+  "description": "Moderni studio za rezanje YouTube videa, automatsko kreiranje titlova koji prate govor, 120+ stilova i izvoz za TikTok, Instagram Reels i YouTube Shorts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
