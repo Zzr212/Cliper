@@ -1,9 +1,13 @@
 import 'dotenv/config';
+import dns from 'dns';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import os from 'os';
 import path from 'path';
 import vm from 'vm';
+import zlib from 'zlib';
 import { execFile, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { finished } from 'stream/promises';
@@ -12,6 +16,13 @@ import ffmpegStatic from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { Innertube, Platform, UniversalCache } from 'youtubei.js';
 import { createServer as createViteServer } from 'vite';
+
+// Prefer IPv4 DNS results on Ubuntu / Oracle Cloud VPS instances where IPv6 routes to Google/YouTube stall Node's undici fetch
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on older runtimes
+}
 import {
   aggregateWhisperLanguageLogits,
   alignScriptToIntervals,
@@ -137,6 +148,188 @@ Platform.shim.eval = async (
   const code = `${data.output}\nreturn { ${properties.join(', ')} };`;
   return new vm.Script(`(function() { ${code} })()`).runInNewContext({});
 };
+
+function formatFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err ?? 'Network request failed.');
+  const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+  const causeCode = cause?.code ? ` (${cause.code})` : '';
+  const causeMsg = cause?.message && cause.message !== err.message ? `: ${cause.message}` : '';
+  return `${err.message}${causeCode}${causeMsg}`;
+}
+
+async function ipv4NodeFetch(
+  input: string | URL | Request,
+  init?: RequestInit,
+  redirectCount = 0
+): Promise<Response> {
+  const rawUrl =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+      ? input.toString()
+      : input.url;
+  const parsedUrl = new URL(rawUrl);
+  const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+
+  const headers: Record<string, string> = {};
+  const appendHeaders = (src?: HeadersInit) => {
+    if (!src) return;
+    if (src instanceof Headers) {
+      src.forEach((v, k) => {
+        headers[k] = v;
+      });
+    } else if (Array.isArray(src)) {
+      for (const [k, v] of src) headers[k] = v;
+    } else {
+      for (const [k, v] of Object.entries(src)) {
+        if (v !== undefined) headers[k] = String(v);
+      }
+    }
+  };
+  if (input instanceof Request) appendHeaders(input.headers);
+  appendHeaders(init?.headers);
+
+  let bodyBuf: Buffer | undefined;
+  const rawBody = init?.body;
+  if (rawBody !== undefined && rawBody !== null) {
+    if (typeof rawBody === 'string') {
+      bodyBuf = Buffer.from(rawBody, 'utf8');
+    } else if (rawBody instanceof URLSearchParams) {
+      bodyBuf = Buffer.from(rawBody.toString(), 'utf8');
+    } else if (Buffer.isBuffer(rawBody)) {
+      bodyBuf = rawBody;
+    } else if (rawBody instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(rawBody);
+    } else if (ArrayBuffer.isView(rawBody)) {
+      bodyBuf = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+    }
+  } else if (input instanceof Request && method !== 'GET' && method !== 'HEAD') {
+    const ab = await input.clone().arrayBuffer();
+    if (ab.byteLength > 0) bodyBuf = Buffer.from(ab);
+  }
+
+  if (bodyBuf && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+    headers['Content-Length'] = String(bodyBuf.length);
+  }
+  if (!Object.keys(headers).some((k) => k.toLowerCase() === 'accept-encoding')) {
+    headers['Accept-Encoding'] = 'gzip, deflate, br';
+  }
+
+  return await new Promise<Response>((resolve, reject) => {
+    const transport = parsedUrl.protocol === 'http:' ? http : https;
+    const req = transport.request(
+      parsedUrl,
+      {
+        method,
+        headers,
+        family: 4,
+        timeout: 20000,
+      },
+      (res) => {
+        const status = res.statusCode || 500;
+        const location = res.headers.location;
+        if (
+          location &&
+          redirectCount < 5 &&
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+        ) {
+          res.resume();
+          const nextUrl = new URL(location, parsedUrl).toString();
+          const nextMethod = status === 303 ? 'GET' : method;
+          const nextInit: RequestInit = {
+            ...init,
+            method: nextMethod,
+            body: status === 303 ? undefined : init?.body,
+          };
+          ipv4NodeFetch(nextUrl, nextInit, redirectCount + 1).then(resolve, reject);
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        const encoding = String(res.headers['content-encoding'] || '').toLowerCase();
+        let stream: NodeJS.ReadableStream = res;
+        if (encoding === 'gzip') {
+          stream = res.pipe(zlib.createGunzip());
+        } else if (encoding === 'deflate') {
+          stream = res.pipe(zlib.createInflate());
+        } else if (encoding === 'br') {
+          stream = res.pipe(zlib.createBrotliDecompress());
+        }
+
+        stream.on('data', (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        stream.on('error', reject);
+        stream.on('end', () => {
+          const outHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue;
+            const lower = k.toLowerCase();
+            if (lower === 'content-encoding' || lower === 'content-length' || lower === 'transfer-encoding') {
+              continue;
+            }
+            if (Array.isArray(v)) {
+              for (const item of v) outHeaders.append(k, item);
+            } else {
+              outHeaders.set(k, v);
+            }
+          }
+          const bodyData = Buffer.concat(chunks);
+          const nullBodyStatus = status === 204 || status === 205 || status === 304;
+          resolve(
+            new Response(nullBodyStatus ? null : bodyData, {
+              status,
+              statusText: res.statusMessage || '',
+              headers: outHeaders,
+            })
+          );
+        });
+      }
+    );
+
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        req.destroy(new Error('Request aborted'));
+        return;
+      }
+      init.signal.addEventListener(
+        'abort',
+        () => {
+          req.destroy(new Error('Request aborted'));
+        },
+        { once: true }
+      );
+    }
+
+    req.on('timeout', () => {
+      req.destroy(new Error('IPv4 HTTPS request timed out'));
+    });
+    req.on('error', reject);
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+async function resilientServerFetch(
+  input: string | URL | Request,
+  init?: RequestInit
+): Promise<Response> {
+  const fallbackInput = input instanceof Request ? input.clone() : input;
+  try {
+    return await globalThis.fetch(input, init);
+  } catch (firstErr) {
+    try {
+      return await ipv4NodeFetch(fallbackInput, init);
+    } catch (secondErr) {
+      throw new Error(
+        `${formatFetchError(firstErr)} | IPv4 fallback: ${formatFetchError(secondErr)}`
+      );
+    }
+  }
+}
+
+// Route all youtubei.js requests (InnerTube & OAuth2 device code) through IPv4-safe resilient fetch
+Platform.shim.fetch = resilientServerFetch as unknown as typeof Platform.shim.fetch;
 
 const PORT = Number(process.env.PORT) || 3000;
 const WORK_DIR = process.env.KLIPSTUDIO_WORK_DIR?.trim() || '/tmp/klipstudio';
@@ -1300,7 +1493,7 @@ async function startServer() {
   ): Promise<boolean> {
     let probeOk = false;
     try {
-      const probe = await fetch(url, {
+      const probe = await resilientServerFetch(url, {
         headers: {
           Range: 'bytes=0-1024',
           ...(clientUa ? { 'User-Agent': clientUa } : {}),
@@ -1392,7 +1585,7 @@ async function startServer() {
     };
 
     try {
-      const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      const res = await resilientServerFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2425,9 +2618,20 @@ async function startServer() {
       const { ClientType, Log } = await import('youtubei.js');
       Log.setLevel(Log.Level.NONE);
 
+      // Clear stale cached oauth credentials so clicking "New code" always issues a fresh device code
+      const cachedCredsFile = path.join(YT_CACHE_DIR, 'youtubei_oauth_credentials');
+      if (fs.existsSync(cachedCredsFile)) {
+        try {
+          fs.unlinkSync(cachedCredsFile);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+
       const yt = await Innertube.create({
         client_type: ClientType.TV,
-        retrieve_player: true,
+        retrieve_player: false,
+        fetch: resilientServerFetch,
         cache: new UniversalCache(true, YT_CACHE_DIR),
       });
 
@@ -2442,7 +2646,7 @@ async function startServer() {
             settled = true;
             reject(new Error('Timed out requesting Google device link code.'));
           }
-        }, 12000);
+        }, 25000);
 
         yt.session.on('auth-pending', (data) => {
           const userCode = String(data.user_code || '');
@@ -2462,7 +2666,14 @@ async function startServer() {
         });
 
         yt.session.on('auth', async ({ credentials }) => {
-          saveStoredYouTubeOAuthTokens(credentials);
+          const enriched =
+            credentials && typeof credentials === 'object'
+              ? {
+                  ...(credentials as Record<string, unknown>),
+                  ...(yt.session.oauth?.client_id ? { client: yt.session.oauth.client_id } : {}),
+                }
+              : credentials;
+          saveStoredYouTubeOAuthTokens(enriched);
           try {
             await yt.session.oauth.cacheCredentials();
           } catch {
@@ -2479,7 +2690,7 @@ async function startServer() {
         });
 
         yt.session.on('auth-error', (err) => {
-          const msg = err instanceof Error ? err.message : 'YouTube authorization was cancelled or expired.';
+          const msg = formatFetchError(err);
           if (pendingYtDeviceAuth) {
             pendingYtDeviceAuth = {
               ...pendingYtDeviceAuth,
@@ -2495,7 +2706,7 @@ async function startServer() {
         });
 
         void yt.session.signIn().catch((err) => {
-          const msg = err instanceof Error ? err.message : 'Unable to start YouTube authorization.';
+          const msg = formatFetchError(err);
           if (pendingYtDeviceAuth && pendingYtDeviceAuth.status === 'pending') {
             pendingYtDeviceAuth = {
               ...pendingYtDeviceAuth,
@@ -2517,7 +2728,7 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Could not initiate YouTube device linking.',
+        error: formatFetchError(err),
       });
     }
   });
