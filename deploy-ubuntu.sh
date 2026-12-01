@@ -46,6 +46,18 @@ EOF
   echo "Created ${APP_DIR}/.env"
 fi
 
+# Ensure at least 2 GB Swap on 1 GB RAM micro instances so Linux OOM killer never kills Node/FFmpeg
+SWAP_MB="$(free -m | awk '/^Swap:/ {print $2}')"
+if [[ "${SWAP_MB:-0}" -lt 1024 && ! -f /swapfile ]]; then
+  echo "==> Creating 2 GB swapfile for low-RAM VPS stability..."
+  fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
+fi
+
 echo "==> [4/6] Installing Node packages & building production frontend (dist/)..."
 cd "${APP_DIR}"
 npm install
@@ -57,7 +69,7 @@ if ! command -v pm2 >/dev/null 2>&1; then
 fi
 
 pm2 delete clipstudio >/dev/null 2>&1 || true
-NODE_ENV=production PORT=${PORT} KLIPSTUDIO_WORK_DIR="${WORK_DIR}" pm2 start npm --name "clipstudio" -- start
+NODE_ENV=production NODE_OPTIONS="--max-old-space-size=384" PORT=${PORT} KLIPSTUDIO_WORK_DIR="${WORK_DIR}" pm2 start npm --name "clipstudio" -- start
 pm2 save
 pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
 
@@ -65,6 +77,9 @@ echo "==> [6/6] Configuring Nginx reverse proxy for ${DOMAIN} and www.${DOMAIN}.
 mkdir -p /etc/nginx/conf.d
 cat > "/etc/nginx/conf.d/clipstudio-limits.conf" <<EOF
 client_max_body_size 350M;
+proxy_read_timeout 600s;
+proxy_connect_timeout 300s;
+proxy_send_timeout 600s;
 EOF
 
 cat > "/etc/nginx/sites-available/${DOMAIN}" <<EOF
@@ -75,9 +90,9 @@ server {
 
     # Allow large video uploads & canvas exports up to 350MB
     client_max_body_size 350M;
-    proxy_read_timeout 300s;
+    proxy_read_timeout 600s;
     proxy_connect_timeout 300s;
-    proxy_send_timeout 300s;
+    proxy_send_timeout 600s;
 
     location / {
         proxy_pass http://127.0.0.1:${PORT};

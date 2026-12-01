@@ -391,6 +391,7 @@ export default function App() {
       }
 
       // 512 KB chunks stay well below default 1 MB Nginx / reverse-proxy body limits (prevents HTTP 413)
+      // Each chunk includes its exact byte offset and auto-retries up to 3x on transient mobile network drops
       const chunkSize = 512 * 1024;
       const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
 
@@ -400,38 +401,61 @@ export default function App() {
         const slice = file.slice(start, end);
         const chunkBuf = await slice.arrayBuffer();
 
-        const chunkRes = await fetch(
-          `/api/upload/chunk?uploadId=${encodeURIComponent(initData.uploadId)}&index=${i}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: chunkBuf,
+        let uploaded = false;
+        let lastChunkErr: Error | null = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const chunkRes = await fetch(
+              `/api/upload/chunk?uploadId=${encodeURIComponent(
+                initData.uploadId
+              )}&index=${i}&offset=${start}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: chunkBuf,
+              }
+            );
+            const chunkData = await safeJson<{ ok?: boolean; bytes?: number; error?: string }>(
+              chunkRes
+            );
+            if (chunkRes.ok && chunkData.ok) {
+              uploaded = true;
+              break;
+            }
+            const retriable = chunkRes.status === 502 || chunkRes.status === 503 || chunkRes.status === 504;
+            lastChunkErr = new Error(chunkData.error || `Error uploading video chunk (${chunkRes.status}).`);
+            if (!retriable) break;
+          } catch (netErr) {
+            lastChunkErr =
+              netErr instanceof Error ? netErr : new Error('Network interrupted while uploading chunk.');
           }
-        );
-        const chunkData = await safeJson<{ ok?: boolean; bytes?: number; error?: string }>(
-          chunkRes
-        );
-        if (!chunkRes.ok || !chunkData.ok) {
-          throw new Error(chunkData.error || 'Error uploading video chunk.');
+          await new Promise((r) => window.setTimeout(r, 700 * (attempt + 1)));
+        }
+        if (!uploaded) {
+          throw lastChunkErr || new Error('Error uploading video chunk.');
         }
 
         const pct = Math.min(82, Math.max(10, Math.round(((i + 1) / totalChunks) * 80)));
         setUploadStatus({ pct, label: `Uploading video (${pct}%)...` });
       }
 
+      const defaultOptimizeLabel =
+        youtubeAudio && !youtubeAudio.hasCapturedAudio
+          ? 'Syncing clean YouTube audio & optimizing MP4...'
+          : 'Optimizing video format on server...';
+
       setUploadStatus({
-        pct: 92,
-        label:
-          youtubeAudio && !youtubeAudio.hasCapturedAudio
-            ? 'Syncing clean YouTube audio & optimizing MP4...'
-            : 'Processing & optimizing format...',
+        pct: 86,
+        label: defaultOptimizeLabel,
       });
-      const completeRes = await fetch('/api/upload/complete', {
+
+      const completeRes = await fetch('/api/upload/complete?async=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           uploadId: initData.uploadId,
           filename: file.name || 'video.mp4',
+          async: true,
           ...(youtubeAudio
             ? {
                 youtubeAudio: {
@@ -443,15 +467,89 @@ export default function App() {
             : {}),
         }),
       });
-      const data = await safeJson<{ source?: VideoSource; error?: string }>(completeRes);
-      if (!completeRes.ok || !data.source) {
-        throw new Error(data.error || 'Video format processing failed.');
+      const completeData = await safeJson<{
+        source?: VideoSource;
+        jobId?: string;
+        status?: string;
+        error?: string;
+      }>(completeRes);
+      if (!completeRes.ok || (!completeData.source && !completeData.jobId)) {
+        throw new Error(completeData.error || 'Video format processing failed.');
+      }
+
+      let resolvedSource: VideoSource | undefined = completeData.source;
+
+      // Poll async upload job so slow low-CPU servers never trigger 60s Nginx/Cloudflare 504 timeouts
+      if (!resolvedSource && completeData.jobId) {
+        const jobId = completeData.jobId;
+        const pollStartedAt = Date.now();
+        let consecutiveNetErrors = 0;
+        let visualPct = 87;
+
+        while (!resolvedSource) {
+          if (Date.now() - pollStartedAt > 11 * 60 * 1000) {
+            throw new Error('Video optimization took too long on the server. Please try a shorter clip.');
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
+
+          let statusRes: Response;
+          try {
+            statusRes = await fetch(`/api/upload/status/${encodeURIComponent(jobId)}`, {
+              cache: 'no-store',
+            });
+            consecutiveNetErrors = 0;
+          } catch {
+            consecutiveNetErrors += 1;
+            if (consecutiveNetErrors >= 8) {
+              throw new Error('Connection lost while optimizing video. Please try again.');
+            }
+            continue;
+          }
+
+          if (statusRes.status === 502 || statusRes.status === 503 || statusRes.status === 504) {
+            consecutiveNetErrors += 1;
+            if (consecutiveNetErrors >= 8) {
+              throw new Error(`Server temporarily busy (${statusRes.status}). Please try again.`);
+            }
+            continue;
+          }
+
+          const statusData = await safeJson<{
+            status?: 'queued' | 'processing' | 'ready' | 'error';
+            progressPct?: number;
+            message?: string;
+            source?: VideoSource;
+            error?: string;
+          }>(statusRes);
+
+          if (!statusRes.ok) {
+            throw new Error(statusData.error || 'Video format processing failed.');
+          }
+
+          if (statusData.status === 'ready' && statusData.source) {
+            resolvedSource = statusData.source;
+            break;
+          }
+          if (statusData.status === 'error') {
+            throw new Error(statusData.error || 'Video format processing failed.');
+          }
+
+          visualPct = Math.min(97, Math.max(visualPct + 1, statusData.progressPct ?? visualPct));
+          setUploadStatus({
+            pct: visualPct,
+            label: statusData.message || defaultOptimizeLabel,
+          });
+        }
+      }
+
+      if (!resolvedSource) {
+        throw new Error('Video format processing failed.');
       }
 
       const finalSource: VideoSource =
         customTitle && customTitle.trim()
-          ? { ...data.source, title: customTitle.trim() }
-          : data.source;
+          ? { ...resolvedSource, title: customTitle.trim() }
+          : resolvedSource;
 
       setUploadStatus({ pct: 100, label: 'Ready' });
       setReadySource(finalSource);

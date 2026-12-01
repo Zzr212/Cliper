@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import vm from 'vm';
 import { execFile, spawnSync } from 'child_process';
@@ -54,8 +55,26 @@ import type {
 } from './src/types/studio';
 import { extractYouTubeId } from './src/utils/youtube';
 import { computeExportDimensions, distributeWordTimings } from './src/utils/captionTiming';
+import {
+  AsyncTaskQueue,
+  buildUploadScaleFilter,
+  canStreamCopyUploadedVideo,
+  computeFfmpegResourceProfile,
+  sanitizeJobId,
+} from './src/utils/serverQueue';
 
 const rawExecFileAsync = promisify(execFile);
+
+const SERVER_RESOURCE_PROFILE = computeFfmpegResourceProfile({
+  totalMemMb: os.totalmem() / (1024 * 1024),
+  cpuCount: os.cpus().length,
+  forceLowResource: process.env.KLIPSTUDIO_LOW_RESOURCE === '1',
+  maxConcurrencyOverride: process.env.KLIPSTUDIO_MAX_CONCURRENT_JOBS
+    ? Number(process.env.KLIPSTUDIO_MAX_CONCURRENT_JOBS)
+    : undefined,
+});
+
+const ffmpegQueue = new AsyncTaskQueue(SERVER_RESOURCE_PROFILE.maxConcurrency);
 
 function resolveMediaBinary(
   binaryName: 'ffmpeg' | 'ffprobe',
@@ -798,8 +817,20 @@ async function probeHasAudibleAudio(filePath: string): Promise<boolean> {
   try {
     const { stderr } = await execFileAsync(
       'ffmpeg',
-      ['-hide_banner', '-i', filePath, '-vn', '-af', 'volumedetect', '-f', 'null', '-'],
-      { timeout: 15000 }
+      [
+        '-hide_banner',
+        '-threads',
+        String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+        '-i',
+        filePath,
+        '-vn',
+        '-af',
+        'volumedetect',
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeout: SERVER_RESOURCE_PROFILE.isLowResource ? 45000 : 15000 }
     );
     const maxDb = parseMaxVolumeDb(stderr);
     // Suspended mobile AudioContext / silent Opus tracks report <= -90 dB or -inf dB
@@ -958,10 +989,56 @@ async function startServer() {
 
   app.use(express.json({ limit: '15mb' }));
 
-  // Periodic cleanup of stale temporary uploads/exports (>6h old) to keep Ubuntu server disk clean
+  type UploadJobRecord = {
+    id: string;
+    status: 'queued' | 'processing' | 'ready' | 'error';
+    progressPct: number;
+    message: string;
+    source?: VideoSource;
+    error?: string;
+    createdAt: number;
+    updatedAt: number;
+  };
+
+  type ExportJobRecord = {
+    id: string;
+    status: 'queued' | 'processing' | 'ready' | 'error';
+    progressPct: number;
+    message: string;
+    outPath?: string;
+    mimeType?: string;
+    filename?: string;
+    audioStatus?: 'included' | 'missing';
+    error?: string;
+    createdAt: number;
+    updatedAt: number;
+  };
+
+  const uploadJobs = new Map<string, UploadJobRecord>();
+  const exportJobs = new Map<string, ExportJobRecord>();
+
+  // Periodic cleanup of stale temporary uploads/exports (>2h old) & finished async jobs (>30m old)
   const cleanupStaleWorkFiles = () => {
-    const maxAgeMs = 6 * 60 * 60 * 1000;
+    const maxAgeMs = 2 * 60 * 60 * 1000;
+    const jobTtlMs = 30 * 60 * 1000;
     const now = Date.now();
+    for (const [jid, job] of uploadJobs.entries()) {
+      if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
+        uploadJobs.delete(jid);
+      }
+    }
+    for (const [jid, job] of exportJobs.entries()) {
+      if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
+        if (job.outPath && fs.existsSync(job.outPath)) {
+          try {
+            fs.unlinkSync(job.outPath);
+          } catch {
+            // Ignore race
+          }
+        }
+        exportJobs.delete(jid);
+      }
+    }
     for (const dir of [MEDIA_DIR, EXPORT_DIR]) {
       try {
         for (const name of fs.readdirSync(dir)) {
@@ -980,7 +1057,7 @@ async function startServer() {
       }
     }
   };
-  setInterval(cleanupStaleWorkFiles, 30 * 60 * 1000).unref();
+  setInterval(cleanupStaleWorkFiles, 15 * 60 * 1000).unref();
 
   app.get('/api/health', (_req, res) => {
     const hasGroqKey = Boolean(process.env.GROQ_API_KEY?.trim());
@@ -988,6 +1065,8 @@ async function startServer() {
       ok: true,
       hasGroqKey,
       hasAiCaptions: hasGroqKey,
+      lowResourceMode: SERVER_RESOURCE_PROFILE.isLowResource,
+      maxConcurrency: SERVER_RESOURCE_PROFILE.maxConcurrency,
     });
   });
 
@@ -1042,8 +1121,23 @@ async function startServer() {
       try {
         await execFileAsync(
           'ffmpeg',
-          ['-y', '-ss', ss, '-i', videoPath, '-vframes', '1', '-q:v', '3', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', posterPath],
-          { timeout: 15000 }
+          [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-ss',
+            ss,
+            '-i',
+            videoPath,
+            '-vframes',
+            '1',
+            '-q:v',
+            '4',
+            '-vf',
+            'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+            posterPath,
+          ],
+          { timeout: SERVER_RESOURCE_PROFILE.isLowResource ? 45000 : 15000 }
         );
         if (fs.existsSync(posterPath) && fs.statSync(posterPath).size > 200) {
           mediaFileRegistry.set(posterFileName, posterPath);
@@ -1902,9 +1996,14 @@ async function startServer() {
       !vProfile.includes('10') &&
       !colorTransfer.includes('arib') &&
       !colorTransfer.includes('smpte2084');
-    const canStreamCopyVideo =
-      ext === '.mp4' && vCodec === 'h264' && isStandard8Bit420 && !muxedYtAudioPath;
+    const canStreamCopyVideo = canStreamCopyUploadedVideo({
+      ext,
+      vCodec,
+      isStandard8Bit420,
+      hasMuxedYtAudio: Boolean(muxedYtAudioPath),
+    });
     const canStreamCopyAudio = !aCodec || aCodec === 'aac' || aCodec === 'mp3';
+    const uploadScaleFilter = buildUploadScaleFilter(SERVER_RESOURCE_PROFILE.maxUploadDimension);
 
     const finalFileName = `${id}.mp4`;
     const finalPath = path.join(MEDIA_DIR, finalFileName);
@@ -1912,25 +2011,30 @@ async function startServer() {
 
     try {
       if (muxedYtAudioPath) {
-        const videoArgs =
-          ext === '.mp4' && vCodec === 'h264' && isStandard8Bit420
-            ? ['-c:v', 'copy']
-            : [
-                '-vf',
-                'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-                '-c:v',
-                'libx264',
-                '-profile:v',
-                'main',
-                '-level',
-                '4.1',
-                '-preset',
-                'veryfast',
-                '-crf',
-                '21',
-                '-pix_fmt',
-                'yuv420p',
-              ];
+        const videoArgs = canStreamCopyUploadedVideo({
+          ext,
+          vCodec,
+          isStandard8Bit420,
+          hasMuxedYtAudio: false,
+        })
+          ? ['-c:v', 'copy']
+          : [
+              '-vf',
+              uploadScaleFilter,
+              '-c:v',
+              'libx264',
+              '-profile:v',
+              'main',
+              '-level',
+              '4.1',
+              '-preset',
+              SERVER_RESOURCE_PROFILE.x264Preset,
+              '-crf',
+              SERVER_RESOURCE_PROFILE.isLowResource ? '23' : '21',
+              '-pix_fmt',
+              'yuv420p',
+              ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+            ];
         await execFileAsync(
           'ffmpeg',
           [
@@ -1959,19 +2063,21 @@ async function startServer() {
             '+faststart',
             finalPath,
           ],
-          { timeout: 180000 }
+          { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs }
         );
         finalHasAudio = true;
         if (rawPath !== finalPath && fs.existsSync(rawPath)) {
           fs.unlinkSync(rawPath);
         }
       } else if (canStreamCopyVideo && canStreamCopyAudio) {
-        // Remux with faststart (and normalize browser MediaRecorder AAC timestamps when recorded from YT)
+        // Fast zero-CPU remux with faststart (works for standard 8-bit H.264 .mp4, .mov, .m4v)
         try {
           const remuxArgs =
             ytVideoId && aCodec
               ? [
                   '-y',
+                  '-threads',
+                  String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
                   '-i',
                   rawPath,
                   '-c:v',
@@ -1989,7 +2095,7 @@ async function startServer() {
                   finalPath,
                 ]
               : ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', finalPath];
-          await execFileAsync('ffmpeg', remuxArgs, { timeout: 60000 });
+          await execFileAsync('ffmpeg', remuxArgs, { timeout: 120000 });
           if (rawPath !== finalPath && fs.existsSync(rawPath)) {
             fs.unlinkSync(rawPath);
           }
@@ -2000,16 +2106,17 @@ async function startServer() {
         }
         finalHasAudio = aCodec ? await probeHasAudibleAudio(finalPath) : false;
       } else {
-        // Transcode any format/pixel-format (.mov, HEVC, 10-bit H.264, yuv444p, .mkv, .avi, .webm, fragmented MP4, etc.)
-        // to universal 8-bit H.264 yuv420p + stereo 44.1kHz AAC MP4
+        // Transcode non-H.264 / HEVC / HDR / WebM / fragmented streams using RAM-safe x264 settings
         const baseVideoArgs = [
           '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
           '-i',
           rawPath,
           '-map',
           '0:v:0',
           '-vf',
-          'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+          uploadScaleFilter,
           '-c:v',
           'libx264',
           '-profile:v',
@@ -2017,11 +2124,12 @@ async function startServer() {
           '-level',
           '4.1',
           '-preset',
-          'veryfast',
+          SERVER_RESOURCE_PROFILE.x264Preset,
           '-crf',
-          '21',
+          SERVER_RESOURCE_PROFILE.isLowResource ? '23' : '21',
           '-pix_fmt',
           'yuv420p',
+          ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
         ];
         try {
           await execFileAsync(
@@ -2042,14 +2150,14 @@ async function startServer() {
               '+faststart',
               finalPath,
             ],
-            { timeout: 180000 }
+            { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs }
           );
         } catch {
           // Retry video-only if an unusual or empty mobile audio track caused audio encoder failure
           await execFileAsync(
             'ffmpeg',
             [...baseVideoArgs, '-an', '-movflags', '+faststart', finalPath],
-            { timeout: 180000 }
+            { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs }
           );
         }
         if (rawPath !== finalPath && fs.existsSync(rawPath)) {
@@ -2087,10 +2195,17 @@ async function startServer() {
     mediaFileRegistry.set(id, finalPath);
     mediaFileRegistry.set(finalFileName, finalPath);
 
-    const [duration, thumbnailUrl] = await Promise.all([
-      probeDuration(finalPath),
-      generatePosterFrame(finalPath, id),
-    ]);
+    let duration: number;
+    let thumbnailUrl: string | undefined;
+    if (SERVER_RESOURCE_PROFILE.sequentialProbing) {
+      duration = await probeDuration(finalPath);
+      thumbnailUrl = await generatePosterFrame(finalPath, id);
+    } else {
+      [duration, thumbnailUrl] = await Promise.all([
+        probeDuration(finalPath),
+        generatePosterFrame(finalPath, id),
+      ]);
+    }
 
     return {
       id,
@@ -2147,7 +2262,22 @@ async function startServer() {
           res.status(400).json({ error: 'Empty file chunk.' });
           return;
         }
-        fs.appendFileSync(rawPath, buf);
+        const offsetRaw = req.query.offset;
+        const offset =
+          typeof offsetRaw === 'string' && /^\d+$/.test(offsetRaw)
+            ? Number.parseInt(offsetRaw, 10)
+            : null;
+        if (offset !== null && Number.isSafeInteger(offset) && offset >= 0 && offset <= 500 * 1024 * 1024) {
+          // Idempotent positional write: retrying a dropped mobile chunk never duplicates bytes
+          const fd = fs.openSync(rawPath, 'r+');
+          try {
+            fs.writeSync(fd, buf, 0, buf.length, offset);
+          } finally {
+            fs.closeSync(fd);
+          }
+        } else {
+          fs.appendFileSync(rawPath, buf);
+        }
         res.json({ ok: true, bytes: buf.length });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to upload file chunk.' });
@@ -2158,6 +2288,7 @@ async function startServer() {
   app.post('/api/upload/complete', async (req, res) => {
     const uploadId = path.basename(String(req.body?.uploadId ?? ''));
     const origName = String(req.body?.filename ?? 'video.mp4');
+    const isAsync = req.query.async === '1' || req.body?.async === true;
     const youtubeAudio =
       req.body?.youtubeAudio && typeof req.body.youtubeAudio === 'object'
         ? {
@@ -2174,9 +2305,63 @@ async function startServer() {
       res.status(404).json({ error: 'Uploaded file was not found on the server.' });
       return;
     }
+
+    if (isAsync) {
+      const jobId = `ujob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const ahead = ffmpegQueue.activeCount + ffmpegQueue.pendingCount;
+      const now = Date.now();
+      const job: UploadJobRecord = {
+        id: jobId,
+        status: ahead > 0 ? 'queued' : 'processing',
+        progressPct: 86,
+        message:
+          ahead > 0
+            ? `Waiting in queue (${ahead} ahead)...`
+            : 'Optimizing video format on server...',
+        createdAt: now,
+        updatedAt: now,
+      };
+      uploadJobs.set(jobId, job);
+
+      void ffmpegQueue.enqueue(async () => {
+        job.status = 'processing';
+        job.progressPct = 90;
+        job.message = 'Optimizing video & audio on server...';
+        job.updatedAt = Date.now();
+        try {
+          const id = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const source = await finalizeUploadedMedia(rawPath, origName, id, youtubeAudio);
+          mediaFileRegistry.delete(`raw-${uploadId}`);
+          job.status = 'ready';
+          job.progressPct = 100;
+          job.message = 'Ready';
+          job.source = source;
+          job.updatedAt = Date.now();
+        } catch (err) {
+          if (fs.existsSync(rawPath)) {
+            try {
+              fs.unlinkSync(rawPath);
+            } catch {
+              // Ignore cleanup error
+            }
+          }
+          mediaFileRegistry.delete(`raw-${uploadId}`);
+          job.status = 'error';
+          job.error =
+            err instanceof Error ? err.message : 'Unable to process this video format.';
+          job.updatedAt = Date.now();
+        }
+      });
+
+      res.status(202).json({ jobId, status: job.status });
+      return;
+    }
+
     try {
       const id = `upload-${Date.now()}`;
-      const source = await finalizeUploadedMedia(rawPath, origName, id, youtubeAudio);
+      const source = await ffmpegQueue.enqueue(() =>
+        finalizeUploadedMedia(rawPath, origName, id, youtubeAudio)
+      );
       mediaFileRegistry.delete(`raw-${uploadId}`);
       res.json({ source });
     } catch (err) {
@@ -2184,6 +2369,27 @@ async function startServer() {
       mediaFileRegistry.delete(`raw-${uploadId}`);
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to process this video format.' });
     }
+  });
+
+  app.get('/api/upload/status/:jobId', (req, res) => {
+    const jobId = sanitizeJobId(req.params.jobId);
+    if (!jobId) {
+      res.status(400).json({ error: 'Invalid upload job ID.' });
+      return;
+    }
+    const job = uploadJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Upload processing job expired or not found.' });
+      return;
+    }
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      progressPct: job.progressPct,
+      message: job.message,
+      ...(job.source ? { source: job.source } : {}),
+      ...(job.error ? { error: job.error } : {}),
+    });
   });
 
   app.post(
@@ -3233,6 +3439,165 @@ async function startServer() {
     }
   });
 
+  async function executeCanvasExport(params: {
+    inPath: string;
+    outPath: string;
+    safeExt: 'mp4' | 'webm' | 'mov';
+    quality: ExportQuality;
+    platform: ExportPlatform;
+    fps: number;
+    audioPlan: ReturnType<typeof parseExportAudioPlanHeader>;
+  }): Promise<{ audioStatus: 'included' | 'missing'; mime: string }> {
+    const { inPath, outPath, safeExt, quality, platform, fps, audioPlan } = params;
+    const dims = computeExportDimensions(platform, quality);
+    const scaleFilter = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`;
+
+    let externalAudioPath: string | null = null;
+    let externalBaseOffsetSec = 0;
+
+    const mediaPath = resolveMediaPath(audioPlan?.videoId);
+    if (audioPlan && audioPlan.clips.length > 0) {
+      if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
+        externalAudioPath = mediaPath;
+        externalBaseOffsetSec = 0;
+      } else if (audioPlan.youtubeId) {
+        const minSrc = Math.min(...audioPlan.clips.map((c) => c.sourceStart));
+        const maxSrc = Math.max(...audioPlan.clips.map((c) => c.sourceEnd));
+        const ytSliceStart = Math.max(0, audioPlan.clipStartOffset + minSrc);
+        const ytSliceDur = Math.min(240, Math.max(1, maxSrc - minSrc) + 2);
+        const extractedYt = await extractYouTubeAudioSlice(
+          audioPlan.youtubeId,
+          ytSliceStart,
+          ytSliceDur
+        );
+        if (extractedYt) {
+          externalAudioPath = extractedYt;
+          externalBaseOffsetSec = minSrc;
+        }
+      }
+    }
+
+    const audioGraph =
+      externalAudioPath && audioPlan && audioPlan.clips.length > 0
+        ? buildTimelineAudioFilterGraph({
+            clips: audioPlan.clips,
+            masterSpeed: audioPlan.masterSpeed,
+            masterVolume: audioPlan.masterVolume,
+            inputIndex: 1,
+            baseOffsetSec: externalBaseOffsetSec,
+            padTail: true,
+          })
+        : null;
+
+    const webmHasAudibleAudio = !audioGraph ? await probeHasAudibleAudio(inPath) : false;
+    const audioStatus: 'included' | 'missing' =
+      audioGraph || webmHasAudibleAudio ? 'included' : 'missing';
+
+    const videoCodecArgs =
+      safeExt === 'webm'
+        ? [
+            '-r',
+            String(fps),
+            '-c:v',
+            'libvpx',
+            '-b:v',
+            dims.bitrate,
+            '-deadline',
+            'realtime',
+            '-cpu-used',
+            SERVER_RESOURCE_PROFILE.isLowResource ? '8' : '4',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+          ]
+        : [
+            '-r',
+            String(fps),
+            '-c:v',
+            'libx264',
+            '-preset',
+            SERVER_RESOURCE_PROFILE.x264Preset,
+            '-crf',
+            quality === '2160p' ? '18' : quality === '1080p' ? '21' : '23',
+            '-pix_fmt',
+            'yuv420p',
+            ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+          ];
+
+    const audioCodecArgs =
+      safeExt === 'webm'
+        ? ['-c:a', 'libvorbis', '-ar', '44100', '-ac', '2']
+        : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '160k'];
+
+    let args: string[];
+    if (externalAudioPath && audioGraph) {
+      args = [
+        '-y',
+        '-threads',
+        String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+        '-i',
+        inPath,
+        '-i',
+        externalAudioPath,
+        '-filter_complex',
+        `[0:v]${scaleFilter}[vout];${audioGraph.filterComplex}`,
+        '-map',
+        '[vout]',
+        '-map',
+        audioGraph.outputLabel,
+        ...videoCodecArgs,
+        ...audioCodecArgs,
+        '-shortest',
+        ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+        outPath,
+      ];
+    } else if (webmHasAudibleAudio) {
+      args = [
+        '-y',
+        '-threads',
+        String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+        '-i',
+        inPath,
+        '-vf',
+        scaleFilter,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0',
+        ...videoCodecArgs,
+        ...audioCodecArgs,
+        ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+        outPath,
+      ];
+    } else {
+      args = [
+        '-y',
+        '-threads',
+        String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+        '-i',
+        inPath,
+        '-vf',
+        scaleFilter,
+        '-map',
+        '0:v:0',
+        ...videoCodecArgs,
+        '-an',
+        ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+        outPath,
+      ];
+    }
+
+    await execFileAsync('ffmpeg', args, { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs });
+
+    const mime =
+      safeExt === 'webm'
+        ? 'video/webm'
+        : safeExt === 'mov'
+        ? 'video/quicktime'
+        : 'video/mp4';
+
+    return { audioStatus, mime };
+  }
+
   // Transcode canvas-rendered WebM stream from client into MP4 / WebM / MOV via FFmpeg
   // and mux authoritative synchronized audio from the server source file or YouTube audio slice
   app.post(
@@ -3243,18 +3608,20 @@ async function startServer() {
       const quality = (String(req.query.quality ?? '1080p') as ExportQuality) || '1080p';
       const platform = (String(req.query.platform ?? 'tiktok') as ExportPlatform) || 'tiktok';
       const fps = Number(req.query.fps) === 60 ? 60 : 30;
+      const isAsync = req.query.async === '1';
       const uploadId = typeof req.query.uploadId === 'string' ? path.basename(req.query.uploadId) : '';
-      const dims = computeExportDimensions(platform, quality);
       const audioPlan = parseExportAudioPlanHeader(
         typeof req.headers['x-export-audio-plan'] === 'string'
           ? req.headers['x-export-audio-plan']
           : undefined
       );
 
-      const stamp = Date.now();
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const inPath = path.join(EXPORT_DIR, `in-${stamp}.webm`);
-      const safeExt = format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
+      const safeExt: 'mp4' | 'webm' | 'mov' =
+        format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
       const outPath = path.join(EXPORT_DIR, `klipstudio-${stamp}.${safeExt}`);
+      const downloadName = `klipstudio-${platform}-${quality}.${safeExt}`;
 
       const uploadedRawPath = uploadId ? resolveUploadRawPath(uploadId) : null;
       const inputBuf = req.body as Buffer;
@@ -3269,154 +3636,77 @@ async function startServer() {
         return;
       }
 
-      try {
+      if (isAsync) {
+        const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const ahead = ffmpegQueue.activeCount + ffmpegQueue.pendingCount;
+        const now = Date.now();
+        const job: ExportJobRecord = {
+          id: jobId,
+          status: ahead > 0 ? 'queued' : 'processing',
+          progressPct: 84,
+          message:
+            ahead > 0
+              ? `Queued for export (${ahead} ahead)...`
+              : `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`,
+          createdAt: now,
+          updatedAt: now,
+        };
+        exportJobs.set(jobId, job);
 
-        const scaleFilter = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`;
-
-        // Resolve authoritative audio track:
-        // 1. Pristine original media file on disk (bypasses suspended mobile AudioContext / silent WebM Opus)
-        // 2. Server-extracted YouTube audio slice (fixes clips playing via YouTube IFrame Audio Companion)
-        // 3. Audible audio track inside the uploaded WebM (e.g. browser-captured YouTube tab audio)
-        let externalAudioPath: string | null = null;
-        let externalBaseOffsetSec = 0;
-
-        const mediaPath = resolveMediaPath(audioPlan?.videoId);
-        if (audioPlan && audioPlan.clips.length > 0) {
-          if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
-            externalAudioPath = mediaPath;
-            externalBaseOffsetSec = 0;
-          } else if (audioPlan.youtubeId) {
-            const minSrc = Math.min(...audioPlan.clips.map((c) => c.sourceStart));
-            const maxSrc = Math.max(...audioPlan.clips.map((c) => c.sourceEnd));
-            const ytSliceStart = Math.max(0, audioPlan.clipStartOffset + minSrc);
-            const ytSliceDur = Math.min(240, Math.max(1, maxSrc - minSrc) + 2);
-            const extractedYt = await extractYouTubeAudioSlice(
-              audioPlan.youtubeId,
-              ytSliceStart,
-              ytSliceDur
-            );
-            if (extractedYt) {
-              externalAudioPath = extractedYt;
-              externalBaseOffsetSec = minSrc;
-            }
+        void ffmpegQueue.enqueue(async () => {
+          job.status = 'processing';
+          job.progressPct = 88;
+          job.message = `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`;
+          job.updatedAt = Date.now();
+          try {
+            const { audioStatus, mime } = await executeCanvasExport({
+              inPath,
+              outPath,
+              safeExt,
+              quality,
+              platform,
+              fps,
+              audioPlan,
+            });
+            if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
+            job.status = 'ready';
+            job.progressPct = 98;
+            job.message = 'Downloading rendered video...';
+            job.outPath = outPath;
+            job.mimeType = mime;
+            job.filename = downloadName;
+            job.audioStatus = audioStatus;
+            job.updatedAt = Date.now();
+          } catch (err) {
+            if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
+            if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+            job.status = 'error';
+            job.error = extractCleanErrorMessage(err);
+            job.updatedAt = Date.now();
           }
-        }
+        });
 
-        const audioGraph =
-          externalAudioPath && audioPlan && audioPlan.clips.length > 0
-            ? buildTimelineAudioFilterGraph({
-                clips: audioPlan.clips,
-                masterSpeed: audioPlan.masterSpeed,
-                masterVolume: audioPlan.masterVolume,
-                inputIndex: 1,
-                baseOffsetSec: externalBaseOffsetSec,
-                padTail: true,
-              })
-            : null;
+        res.status(202).json({ jobId, status: job.status });
+        return;
+      }
 
-        const webmHasAudibleAudio = !audioGraph ? await probeHasAudibleAudio(inPath) : false;
-        const audioStatus = audioGraph || webmHasAudibleAudio ? 'included' : 'missing';
-
-        const videoCodecArgs =
-          safeExt === 'webm'
-            ? [
-                '-r',
-                String(fps),
-                '-c:v',
-                'libvpx',
-                '-b:v',
-                dims.bitrate,
-                '-deadline',
-                'realtime',
-                '-cpu-used',
-                '4',
-              ]
-            : [
-                '-r',
-                String(fps),
-                '-c:v',
-                'libx264',
-                '-preset',
-                'veryfast',
-                '-crf',
-                quality === '2160p' ? '18' : quality === '1080p' ? '20' : '23',
-                '-pix_fmt',
-                'yuv420p',
-              ];
-
-        const audioCodecArgs =
-          safeExt === 'webm'
-            ? ['-c:a', 'libvorbis', '-ar', '44100', '-ac', '2']
-            : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '160k'];
-
-        let args: string[];
-        if (externalAudioPath && audioGraph) {
-          args = [
-            '-y',
-            '-i',
+      try {
+        const { audioStatus, mime } = await ffmpegQueue.enqueue(() =>
+          executeCanvasExport({
             inPath,
-            '-i',
-            externalAudioPath,
-            '-filter_complex',
-            `[0:v]${scaleFilter}[vout];${audioGraph.filterComplex}`,
-            '-map',
-            '[vout]',
-            '-map',
-            audioGraph.outputLabel,
-            ...videoCodecArgs,
-            ...audioCodecArgs,
-            '-shortest',
-            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
             outPath,
-          ];
-        } else if (webmHasAudibleAudio) {
-          args = [
-            '-y',
-            '-i',
-            inPath,
-            '-vf',
-            scaleFilter,
-            '-map',
-            '0:v:0',
-            '-map',
-            '0:a:0',
-            ...videoCodecArgs,
-            ...audioCodecArgs,
-            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
-            outPath,
-          ];
-        } else {
-          args = [
-            '-y',
-            '-i',
-            inPath,
-            '-vf',
-            scaleFilter,
-            '-map',
-            '0:v:0',
-            ...videoCodecArgs,
-            '-an',
-            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
-            outPath,
-          ];
-        }
-
-        await execFileAsync('ffmpeg', args, { timeout: 180000 });
-
-        const mime =
-          safeExt === 'webm'
-            ? 'video/webm'
-            : safeExt === 'mov'
-            ? 'video/quicktime'
-            : 'video/mp4';
+            safeExt,
+            quality,
+            platform,
+            fps,
+            audioPlan,
+          })
+        );
 
         res.setHeader('Content-Type', mime);
         res.setHeader('X-Export-Audio-Status', audioStatus);
         res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="klipstudio-${platform}-${quality}.${safeExt}"`
-        );
+        res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
         const stream = fs.createReadStream(outPath);
         stream.on('close', () => {
           if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
@@ -3433,71 +3723,130 @@ async function startServer() {
     }
   );
 
+  app.get('/api/export/status/:jobId', (req, res) => {
+    const jobId = sanitizeJobId(req.params.jobId);
+    if (!jobId) {
+      res.status(400).json({ error: 'Invalid export job ID.' });
+      return;
+    }
+    const job = exportJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Export job expired or not found.' });
+      return;
+    }
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      progressPct: job.progressPct,
+      message: job.message,
+      ...(job.filename ? { filename: job.filename } : {}),
+      ...(job.audioStatus ? { audioStatus: job.audioStatus } : {}),
+      ...(job.error ? { error: job.error } : {}),
+    });
+  });
+
+  app.get('/api/export/download/:jobId', (req, res) => {
+    const jobId = sanitizeJobId(req.params.jobId);
+    if (!jobId) {
+      res.status(400).json({ error: 'Invalid export job ID.' });
+      return;
+    }
+    const job = exportJobs.get(jobId);
+    if (!job || job.status !== 'ready' || !job.outPath) {
+      res.status(404).json({ error: 'Exported video is not ready or has expired.' });
+      return;
+    }
+    const resolvedExportDir = path.resolve(EXPORT_DIR);
+    const resolvedOutPath = path.resolve(job.outPath);
+    if (
+      !resolvedOutPath.startsWith(resolvedExportDir + path.sep) ||
+      !fs.existsSync(resolvedOutPath)
+    ) {
+      res.status(404).json({ error: 'Exported file not found on server.' });
+      return;
+    }
+
+    const stat = fs.statSync(resolvedOutPath);
+    res.setHeader('Content-Type', job.mimeType || 'video/mp4');
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('X-Export-Audio-Status', job.audioStatus || 'included');
+    res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${job.filename || 'klipstudio-export.mp4'}"`
+    );
+    fs.createReadStream(resolvedOutPath).pipe(res);
+  });
+
   // Server-side direct FFmpeg trim + crop + ASS subtitle burn-in export (reliable fallback)
   app.post('/api/export-server', async (req, res) => {
-    const stamp = Date.now();
+    const isAsync = req.query.async === '1' || req.body?.async === true;
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const assPath = path.join(EXPORT_DIR, `subs-${stamp}.ass`);
-    let outPath = '';
 
-    try {
-      const {
-        videoId,
-        youtubeId,
-        clipStartOffset = 0,
-        startTime,
-        endTime,
-        timelineClips,
-        masterSpeed = 1,
-        masterVolume = 100,
-        platform = 'tiktok',
-        quality = '1080p',
-        format = 'mp4',
-        fps = 30,
-        burnSubtitles = true,
-        segments = [],
-        textColor = '#FFFFFF',
-        highlightColor = '#FFE600',
-        bgColor = '#000000',
-        bgOpacity = 0.6,
-        positionOffsetY = 78,
-      } = req.body as {
-        videoId: string;
-        youtubeId?: string;
-        clipStartOffset?: number;
-        startTime: number;
-        endTime: number;
-        timelineClips?: ExportAudioClipSpec[];
-        masterSpeed?: number;
-        masterVolume?: number;
-        platform: ExportPlatform;
-        quality: ExportQuality;
-        format: ExportFormat;
-        fps: 30 | 60;
-        burnSubtitles: boolean;
-        segments: CaptionSegment[];
-        textColor?: string;
-        highlightColor?: string;
-        bgColor?: string;
-        bgOpacity?: number;
-        positionOffsetY?: number;
-      };
+    const {
+      videoId,
+      youtubeId,
+      clipStartOffset = 0,
+      startTime,
+      endTime,
+      timelineClips,
+      masterSpeed = 1,
+      masterVolume = 100,
+      platform = 'tiktok',
+      quality = '1080p',
+      format = 'mp4',
+      fps = 30,
+      burnSubtitles = true,
+      segments = [],
+      textColor = '#FFFFFF',
+      highlightColor = '#FFE600',
+      bgColor = '#000000',
+      bgOpacity = 0.6,
+      positionOffsetY = 78,
+    } = req.body as {
+      videoId: string;
+      youtubeId?: string;
+      clipStartOffset?: number;
+      startTime: number;
+      endTime: number;
+      timelineClips?: ExportAudioClipSpec[];
+      masterSpeed?: number;
+      masterVolume?: number;
+      platform: ExportPlatform;
+      quality: ExportQuality;
+      format: ExportFormat;
+      fps: 30 | 60;
+      burnSubtitles: boolean;
+      segments: CaptionSegment[];
+      textColor?: string;
+      highlightColor?: string;
+      bgColor?: string;
+      bgOpacity?: number;
+      positionOffsetY?: number;
+    };
 
-      const mediaPath = resolveMediaPath(videoId);
+    const mediaPath = resolveMediaPath(videoId);
+    if (!mediaPath) {
+      res.status(400).json({
+        error: 'Source video file is not available on the server for direct export.',
+      });
+      return;
+    }
 
-      if (!mediaPath) {
-        res.status(400).json({
-          error: 'Source video file is not available on the server for direct export.',
-        });
-        return;
-      }
+    const safeExt: 'mp4' | 'webm' | 'mov' =
+      format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
+    const outPath = path.join(EXPORT_DIR, `server-${stamp}.${safeExt}`);
+    const downloadName = `klipstudio-${platform}-${quality}.${safeExt}`;
 
+    const runDirectServerExport = async (): Promise<{
+      audioStatus: 'included' | 'missing';
+      mime: string;
+    }> => {
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 0.5, Number(endTime) || start + 5);
       const dims = computeExportDimensions(platform, quality);
-      const safeExt = format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
-      outPath = path.join(EXPORT_DIR, `server-${stamp}.${safeExt}`);
 
-      // Build ASS subtitle file when burning subtitles
       let vf = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,crop=${dims.width}:${dims.height},format=yuv420p`;
 
       if (burnSubtitles && Array.isArray(segments) && segments.length > 0) {
@@ -3569,19 +3918,34 @@ ${lines}
         ytAudioPath = await extractYouTubeAudioSlice(validYoutubeId, ytStart, ytDur);
       }
 
-      const audioStatus = mediaHasAudio || ytAudioPath ? 'included' : 'missing';
+      const audioStatus: 'included' | 'missing' =
+        mediaHasAudio || ytAudioPath ? 'included' : 'missing';
       const codecArgs =
         safeExt === 'webm'
-          ? ['-c:v', 'libvpx', '-b:v', dims.bitrate, '-c:a', 'libvorbis']
+          ? [
+              '-c:v',
+              'libvpx',
+              '-b:v',
+              dims.bitrate,
+              '-deadline',
+              'realtime',
+              '-cpu-used',
+              SERVER_RESOURCE_PROFILE.isLowResource ? '8' : '4',
+              '-threads',
+              String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+              '-c:a',
+              'libvorbis',
+            ]
           : [
               '-c:v',
               'libx264',
               '-preset',
-              'veryfast',
+              SERVER_RESOURCE_PROFILE.x264Preset,
               '-crf',
-              '20',
+              SERVER_RESOURCE_PROFILE.isLowResource ? '22' : '20',
               '-pix_fmt',
               'yuv420p',
+              ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
               '-c:a',
               'aac',
               '-ar',
@@ -3605,6 +3969,8 @@ ${lines}
         });
         args = [
           '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
           '-ss',
           String(start),
           '-to',
@@ -3647,6 +4013,8 @@ ${lines}
         if (mediaGraph) {
           args = [
             '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
             '-ss',
             String(start),
             '-to',
@@ -3668,6 +4036,8 @@ ${lines}
         } else {
           args = [
             '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
             '-ss',
             String(start),
             '-to',
@@ -3685,6 +4055,8 @@ ${lines}
       } else {
         args = [
           '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
           '-ss',
           String(start),
           '-to',
@@ -3701,21 +4073,69 @@ ${lines}
         ];
       }
 
-      await execFileAsync('ffmpeg', args, { timeout: 180000 });
+      await execFileAsync('ffmpeg', args, { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs });
+      if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
       const mime =
         safeExt === 'webm'
           ? 'video/webm'
           : safeExt === 'mov'
           ? 'video/quicktime'
           : 'video/mp4';
+      return { audioStatus, mime };
+    };
+
+    if (isAsync) {
+      const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const ahead = ffmpegQueue.activeCount + ffmpegQueue.pendingCount;
+      const now = Date.now();
+      const job: ExportJobRecord = {
+        id: jobId,
+        status: ahead > 0 ? 'queued' : 'processing',
+        progressPct: 55,
+        message:
+          ahead > 0
+            ? `Queued for server render (${ahead} ahead)...`
+            : `Rendering ${safeExt.toUpperCase()} (${quality}) on server...`,
+        createdAt: now,
+        updatedAt: now,
+      };
+      exportJobs.set(jobId, job);
+
+      void ffmpegQueue.enqueue(async () => {
+        job.status = 'processing';
+        job.progressPct = 70;
+        job.message = `Rendering ${safeExt.toUpperCase()} (${quality}) on server...`;
+        job.updatedAt = Date.now();
+        try {
+          const { audioStatus, mime } = await runDirectServerExport();
+          job.status = 'ready';
+          job.progressPct = 98;
+          job.message = 'Downloading rendered video...';
+          job.outPath = outPath;
+          job.mimeType = mime;
+          job.filename = downloadName;
+          job.audioStatus = audioStatus;
+          job.updatedAt = Date.now();
+        } catch (err) {
+          if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
+          if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+          job.status = 'error';
+          job.error = extractCleanErrorMessage(err);
+          job.updatedAt = Date.now();
+        }
+      });
+
+      res.status(202).json({ jobId, status: job.status });
+      return;
+    }
+
+    try {
+      const { audioStatus, mime } = await ffmpegQueue.enqueue(runDirectServerExport);
 
       res.setHeader('Content-Type', mime);
       res.setHeader('X-Export-Audio-Status', audioStatus);
       res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="klipstudio-${platform}-${quality}.${safeExt}"`
-      );
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
       const stream = fs.createReadStream(outPath);
       stream.on('close', () => {
         if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
@@ -3724,7 +4144,7 @@ ${lines}
       stream.pipe(res);
     } catch (err) {
       if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
-      if (outPath && fs.existsSync(outPath)) fs.unlinkSync(outPath);
+      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
       res.status(500).json({ error: extractCleanErrorMessage(err) });
     }
   });

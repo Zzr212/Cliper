@@ -978,18 +978,36 @@ export async function exportClipWithSubtitles(params: {
       const chunkSize = 512 * 1024;
       const totalChunks = Math.max(1, Math.ceil(webmBlob.size / chunkSize));
       for (let i = 0; i < totalChunks; i++) {
-        const slice = webmBlob.slice(i * chunkSize, Math.min(webmBlob.size, (i + 1) * chunkSize));
+        const start = i * chunkSize;
+        const slice = webmBlob.slice(start, Math.min(webmBlob.size, start + chunkSize));
         const chunkBuf = await slice.arrayBuffer();
-        const chunkRes = await fetch(
-          `/api/upload/chunk?uploadId=${encodeURIComponent(initData.uploadId)}&index=${i}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: chunkBuf,
+        let sent = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const chunkRes = await fetch(
+              `/api/upload/chunk?uploadId=${encodeURIComponent(
+                initData.uploadId
+              )}&index=${i}&offset=${start}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: chunkBuf,
+              }
+            );
+            if (chunkRes.ok) {
+              sent = true;
+              break;
+            }
+            if (chunkRes.status !== 502 && chunkRes.status !== 503 && chunkRes.status !== 504) {
+              throw new Error(`Export chunk upload failed (${chunkRes.status}).`);
+            }
+          } catch (err) {
+            if (attempt === 2) throw err;
           }
-        );
-        if (!chunkRes.ok) {
-          throw new Error(`Export chunk upload failed (${chunkRes.status}).`);
+          await new Promise((r) => window.setTimeout(r, 700 * (attempt + 1)));
+        }
+        if (!sent) {
+          throw new Error('Export chunk upload failed.');
         }
       }
 
@@ -999,12 +1017,86 @@ export async function exportClipWithSubtitles(params: {
         message: `Encoding ${settings.format.toUpperCase()} (${settings.quality}) with audio...`,
       });
 
+      const pollAndDownloadExportJob = async (
+        jobId: string,
+        startPct: number
+      ): Promise<{ blob: Blob; audioStatus: 'included' | 'missing' }> => {
+        const startedAt = Date.now();
+        let netErrors = 0;
+        let pct = startPct;
+
+        while (true) {
+          if (Date.now() - startedAt > 11 * 60 * 1000) {
+            throw new Error('Server export timed out.');
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
+
+          let stRes: Response;
+          try {
+            stRes = await fetch(`/api/export/status/${encodeURIComponent(jobId)}`, {
+              cache: 'no-store',
+            });
+            netErrors = 0;
+          } catch {
+            netErrors += 1;
+            if (netErrors >= 8) throw new Error('Connection lost while encoding export.');
+            continue;
+          }
+
+          if (stRes.status === 502 || stRes.status === 503 || stRes.status === 504) {
+            netErrors += 1;
+            if (netErrors >= 8) throw new Error(`Server busy (${stRes.status}).`);
+            continue;
+          }
+
+          const stData = (await stRes.json().catch(() => ({}))) as {
+            status?: 'queued' | 'processing' | 'ready' | 'error';
+            progressPct?: number;
+            message?: string;
+            audioStatus?: 'included' | 'missing';
+            error?: string;
+          };
+
+          if (!stRes.ok || stData.status === 'error') {
+            throw new Error(stData.error || 'Server encoding error.');
+          }
+
+          if (stData.status === 'ready') {
+            onProgress({
+              phase: 'encoding',
+              progressPct: 98,
+              message: 'Downloading rendered video...',
+            });
+            const dlRes = await fetch(`/api/export/download/${encodeURIComponent(jobId)}`);
+            if (!dlRes.ok) {
+              throw new Error('Failed to download exported video.');
+            }
+            const audioStatus: 'included' | 'missing' =
+              dlRes.headers.get('X-Export-Audio-Status') === 'missing' ||
+              stData.audioStatus === 'missing'
+                ? 'missing'
+                : 'included';
+            const outBlob = await dlRes.blob();
+            return { blob: outBlob, audioStatus };
+          }
+
+          pct = Math.min(96, Math.max(pct + 1, stData.progressPct ?? pct));
+          onProgress({
+            phase: 'encoding',
+            progressPct: pct,
+            message:
+              stData.message ||
+              `Encoding ${settings.format.toUpperCase()} (${settings.quality}) with audio...`,
+          });
+        }
+      };
+
       const res = await fetch(
         `/api/export?format=${encodeURIComponent(settings.format)}&quality=${encodeURIComponent(
           settings.quality
         )}&platform=${encodeURIComponent(settings.platform)}&fps=${
           settings.fps
-        }&uploadId=${encodeURIComponent(initData.uploadId)}`,
+        }&uploadId=${encodeURIComponent(initData.uploadId)}&async=1`,
         {
           method: 'POST',
           headers: {
@@ -1018,6 +1110,16 @@ export async function exportClipWithSubtitles(params: {
       if (!res.ok) {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errData.error || 'Server encoding error.');
+      }
+
+      if (res.status === 202) {
+        const jobData = (await res.json().catch(() => ({}))) as { jobId?: string };
+        if (!jobData.jobId) {
+          throw new Error('Server did not return an export job ID.');
+        }
+        const { blob: outBlob, audioStatus } = await pollAndDownloadExportJob(jobData.jobId, 84);
+        onProgress({ phase: 'done', progressPct: 100, message: 'Your video is ready to download!' });
+        return { blob: outBlob, filename, audioStatus };
       }
 
       const audioStatus: 'included' | 'missing' =
@@ -1043,10 +1145,11 @@ export async function exportClipWithSubtitles(params: {
     message: `Server FFmpeg render (${settings.format.toUpperCase()} · ${settings.quality})...`,
   });
 
-  const serverRes = await fetch('/api/export-server', {
+  const serverRes = await fetch('/api/export-server?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      async: true,
       videoId,
       youtubeId,
       clipStartOffset: Math.max(0, clipStartOffset || 0),
@@ -1072,6 +1175,68 @@ export async function exportClipWithSubtitles(params: {
   if (!serverRes.ok) {
     const errData = (await serverRes.json().catch(() => ({}))) as { error?: string };
     throw new Error(errData.error || 'Video export failed.');
+  }
+
+  if (serverRes.status === 202) {
+    const jobData = (await serverRes.json().catch(() => ({}))) as { jobId?: string };
+    if (!jobData.jobId) {
+      throw new Error('Server did not return an export job ID.');
+    }
+    const startedAt = Date.now();
+    let netErrors = 0;
+    let pct = 55;
+    while (true) {
+      if (Date.now() - startedAt > 11 * 60 * 1000) {
+        throw new Error('Video export timed out on the server.');
+      }
+      await new Promise((r) => window.setTimeout(r, 1500));
+      let stRes: Response;
+      try {
+        stRes = await fetch(`/api/export/status/${encodeURIComponent(jobData.jobId)}`, {
+          cache: 'no-store',
+        });
+        netErrors = 0;
+      } catch {
+        netErrors += 1;
+        if (netErrors >= 8) throw new Error('Connection lost during server export.');
+        continue;
+      }
+      if (stRes.status === 502 || stRes.status === 503 || stRes.status === 504) {
+        netErrors += 1;
+        if (netErrors >= 8) throw new Error(`Server temporarily busy (${stRes.status}).`);
+        continue;
+      }
+      const stData = (await stRes.json().catch(() => ({}))) as {
+        status?: 'queued' | 'processing' | 'ready' | 'error';
+        progressPct?: number;
+        message?: string;
+        audioStatus?: 'included' | 'missing';
+        error?: string;
+      };
+      if (!stRes.ok || stData.status === 'error') {
+        throw new Error(stData.error || 'Video export failed.');
+      }
+      if (stData.status === 'ready') {
+        const dlRes = await fetch(`/api/export/download/${encodeURIComponent(jobData.jobId)}`);
+        if (!dlRes.ok) {
+          throw new Error('Failed to download exported video.');
+        }
+        const audioStatus: 'included' | 'missing' =
+          dlRes.headers.get('X-Export-Audio-Status') === 'missing' ||
+          stData.audioStatus === 'missing'
+            ? 'missing'
+            : 'included';
+        const outBlob = await dlRes.blob();
+        onProgress({ phase: 'done', progressPct: 100, message: 'Your video is ready to download!' });
+        return { blob: outBlob, filename, audioStatus };
+      }
+      pct = Math.min(96, Math.max(pct + 2, stData.progressPct ?? pct));
+      onProgress({
+        phase: 'encoding',
+        progressPct: pct,
+        message: stData.message || `Server FFmpeg render (${settings.format.toUpperCase()} · ${settings.quality})...`,
+      });
+    }
   }
 
   const audioStatus: 'included' | 'missing' =
