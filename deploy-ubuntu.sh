@@ -69,7 +69,7 @@ if ! command -v pm2 >/dev/null 2>&1; then
 fi
 
 pm2 delete clipstudio >/dev/null 2>&1 || true
-NODE_ENV=production NODE_OPTIONS="--max-old-space-size=384" PORT=${PORT} KLIPSTUDIO_WORK_DIR="${WORK_DIR}" pm2 start npm --name "clipstudio" -- start
+NODE_ENV=production NODE_OPTIONS="--max-old-space-size=384 --max-http-header-size=524288" PORT=${PORT} KLIPSTUDIO_WORK_DIR="${WORK_DIR}" pm2 start npm --name "clipstudio" -- start
 pm2 save
 pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
 

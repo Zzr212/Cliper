@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import test from 'node:test';
+import zlib from 'node:zlib';
+import {
+  formatFetchError,
+  ipv4NodeFetch,
+  resilientServerFetch,
+} from './resilientFetch';
+
+test('resilientServerFetch handles >32KB response headers that trigger UND_ERR_HEADERS_OVERFLOW in default fetch', async () => {
+  const server = http.createServer((req, res) => {
+    const hugeHeaders: Record<string, string | string[]> = {
+      'Content-Type': 'application/json',
+      'Set-Cookie': Array.from({ length: 12 }, (_, i) => `yt_eu_${i}=${'a'.repeat(2800)}; Path=/`),
+    };
+    res.writeHead(200, hugeHeaders);
+    res.end(JSON.stringify({ ok: true, method: req.method }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const url = `http://127.0.0.1:${address.port}/tv`;
+
+  try {
+    // Confirm native undici fetch fails with UND_ERR_HEADERS_OVERFLOW on >32KB headers
+    await assert.rejects(() => globalThis.fetch(url));
+
+    // Confirm resilientServerFetch succeeds effortlessly with full response body & headers
+    const res = await resilientServerFetch(url);
+    assert.equal(res.status, 200);
+    assert.equal(res.url, url);
+    const data = (await res.json()) as { ok: boolean; method: string };
+    assert.deepEqual(data, { ok: true, method: 'GET' });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('ipv4NodeFetch handles POST JSON bodies, gzip responses, and 307 redirects', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redirect') {
+      res.writeHead(307, { Location: '/target' });
+      res.end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.stringify({
+        path: req.url,
+        method: req.method,
+        received: Buffer.concat(chunks).toString('utf8'),
+      });
+      const gz = zlib.gzipSync(payload);
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+      });
+      res.end(gz);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const req = new Request(`${baseUrl}/redirect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client: 'TV' }),
+    });
+    const res = await ipv4NodeFetch(req);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { path: string; method: string; received: string };
+    assert.equal(data.path, '/target');
+    assert.equal(data.method, 'POST');
+    assert.equal(data.received, JSON.stringify({ client: 'TV' }));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('formatFetchError unwraps cause code and message cleanly', () => {
+  const err = new TypeError('fetch failed');
+  (err as unknown as { cause: { code: string; message: string } }).cause = {
+    code: 'UND_ERR_HEADERS_OVERFLOW',
+    message: 'Headers Overflow Error',
+  };
+  assert.equal(
+    formatFetchError(err),
+    'fetch failed (UND_ERR_HEADERS_OVERFLOW): Headers Overflow Error'
+  );
+});

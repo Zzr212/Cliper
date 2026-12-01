@@ -1,0 +1,256 @@
+import http from 'http';
+import https from 'https';
+import zlib from 'zlib';
+
+export const DEFAULT_MAX_HEADER_SIZE = 512 * 1024; // 512 KB (Node default is only 16 KB, which YouTube EU consent/CSP headers often exceed)
+export const DEFAULT_FETCH_TIMEOUT_MS = 20000;
+
+export function formatFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err ?? 'Network request failed.');
+  const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+  const causeCode = cause?.code ? ` (${cause.code})` : '';
+  const causeMsg =
+    cause?.message && cause.message !== err.message ? `: ${cause.message}` : '';
+  return `${err.message}${causeCode}${causeMsg}`;
+}
+
+export interface Ipv4NodeFetchOptions {
+  maxHeaderSize?: number;
+  timeoutMs?: number;
+  maxRedirects?: number;
+}
+
+export async function ipv4NodeFetch(
+  input: string | URL | Request,
+  init?: RequestInit,
+  options?: Ipv4NodeFetchOptions,
+  redirectCount = 0
+): Promise<Response> {
+  const maxHeaderSize = options?.maxHeaderSize ?? DEFAULT_MAX_HEADER_SIZE;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const maxRedirects = options?.maxRedirects ?? 5;
+
+  const rawUrl =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+      ? input.toString()
+      : input.url;
+  const parsedUrl = new URL(rawUrl);
+  const method = (
+    init?.method ||
+    (input instanceof Request ? input.method : 'GET')
+  ).toUpperCase();
+  const redirectMode =
+    init?.redirect || (input instanceof Request ? input.redirect : 'follow');
+
+  const headers: Record<string, string> = {};
+  const appendHeaders = (src?: HeadersInit) => {
+    if (!src) return;
+    if (src instanceof Headers) {
+      src.forEach((v, k) => {
+        headers[k] = v;
+      });
+    } else if (Array.isArray(src)) {
+      for (const [k, v] of src) headers[k] = v;
+    } else {
+      for (const [k, v] of Object.entries(src)) {
+        if (v !== undefined) headers[k] = String(v);
+      }
+    }
+  };
+  if (input instanceof Request) appendHeaders(input.headers);
+  appendHeaders(init?.headers);
+
+  let bodyBuf: Buffer | undefined;
+  const rawBody = init?.body;
+  if (rawBody !== undefined && rawBody !== null) {
+    if (typeof rawBody === 'string') {
+      bodyBuf = Buffer.from(rawBody, 'utf8');
+    } else if (rawBody instanceof URLSearchParams) {
+      bodyBuf = Buffer.from(rawBody.toString(), 'utf8');
+    } else if (Buffer.isBuffer(rawBody)) {
+      bodyBuf = rawBody;
+    } else if (rawBody instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(rawBody);
+    } else if (ArrayBuffer.isView(rawBody)) {
+      bodyBuf = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+    } else if (typeof Blob !== 'undefined' && rawBody instanceof Blob) {
+      bodyBuf = Buffer.from(await rawBody.arrayBuffer());
+    }
+  } else if (input instanceof Request && method !== 'GET' && method !== 'HEAD') {
+    const ab = await input.clone().arrayBuffer();
+    if (ab.byteLength > 0) bodyBuf = Buffer.from(ab);
+  }
+
+  if (
+    bodyBuf &&
+    !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
+  ) {
+    headers['Content-Length'] = String(bodyBuf.length);
+  }
+  if (
+    !Object.keys(headers).some((k) => k.toLowerCase() === 'accept-encoding')
+  ) {
+    headers['Accept-Encoding'] = 'gzip, deflate, br';
+  }
+
+  return await new Promise<Response>((resolve, reject) => {
+    const transport = parsedUrl.protocol === 'http:' ? http : https;
+    const req = transport.request(
+      parsedUrl,
+      {
+        method,
+        headers,
+        family: 4,
+        timeout: timeoutMs,
+        maxHeaderSize,
+      },
+      (res) => {
+        const status = res.statusCode || 500;
+        const location = res.headers.location;
+        if (
+          redirectMode !== 'manual' &&
+          location &&
+          redirectCount < maxRedirects &&
+          (status === 301 ||
+            status === 302 ||
+            status === 303 ||
+            status === 307 ||
+            status === 308)
+        ) {
+          res.resume();
+          const nextUrl = new URL(location, parsedUrl).toString();
+          const switchToGet =
+            status === 303 || ((status === 301 || status === 302) && method === 'POST');
+          const nextMethod = switchToGet ? 'GET' : method;
+          const nextHeaders: Record<string, string> = { ...headers };
+          if (switchToGet) {
+            for (const key of Object.keys(nextHeaders)) {
+              const lower = key.toLowerCase();
+              if (lower === 'content-length' || lower === 'content-type') {
+                delete nextHeaders[key];
+              }
+            }
+          }
+          const nextInit: RequestInit = {
+            ...init,
+            method: nextMethod,
+            headers: nextHeaders,
+            body: switchToGet || !bodyBuf ? undefined : new Uint8Array(bodyBuf),
+          };
+          ipv4NodeFetch(nextUrl, nextInit, options, redirectCount + 1).then(
+            resolve,
+            reject
+          );
+          return;
+        }
+
+        const nullBodyStatus =
+          status === 204 || status === 205 || status === 304 || method === 'HEAD';
+        const chunks: Buffer[] = [];
+        const encoding = String(res.headers['content-encoding'] || '')
+          .trim()
+          .toLowerCase();
+        let stream: NodeJS.ReadableStream = res;
+        if (!nullBodyStatus) {
+          if (encoding === 'gzip') {
+            stream = res.pipe(zlib.createGunzip());
+          } else if (encoding === 'deflate') {
+            stream = res.pipe(zlib.createInflate());
+          } else if (encoding === 'br') {
+            stream = res.pipe(zlib.createBrotliDecompress());
+          }
+        }
+
+        stream.on('data', (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        stream.on('error', reject);
+        stream.on('end', () => {
+          const outHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue;
+            const lower = k.toLowerCase();
+            if (
+              lower === 'content-encoding' ||
+              lower === 'content-length' ||
+              lower === 'transfer-encoding'
+            ) {
+              continue;
+            }
+            if (Array.isArray(v)) {
+              for (const item of v) outHeaders.append(k, item);
+            } else {
+              outHeaders.set(k, v);
+            }
+          }
+          const bodyData = Buffer.concat(chunks);
+          const response = new Response(
+            status === 204 || status === 205 || status === 304 ? null : bodyData,
+            {
+              status,
+              statusText: res.statusMessage || '',
+              headers: outHeaders,
+            }
+          );
+          try {
+            Object.defineProperty(response, 'url', {
+              value: parsedUrl.toString(),
+              configurable: true,
+            });
+          } catch {
+            // Ignore if runtime freezes response.url
+          }
+          resolve(response);
+        });
+      }
+    );
+
+    const signal = init?.signal || (input instanceof Request ? input.signal : undefined);
+    if (signal) {
+      if (signal.aborted) {
+        req.destroy(new Error('Request aborted'));
+        return;
+      }
+      signal.addEventListener(
+        'abort',
+        () => {
+          req.destroy(new Error('Request aborted'));
+        },
+        { once: true }
+      );
+    }
+
+    req.on('timeout', () => {
+      req.destroy(new Error('IPv4 HTTPS request timed out'));
+    });
+    req.on('error', reject);
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+/**
+ * Resilient server-side fetch:
+ * 1. Uses native Node IPv4 HTTP/HTTPS with 512 KB maxHeaderSize first (avoids Node undici's
+ *    16 KB UND_ERR_HEADERS_OVERFLOW on YouTube EU responses and avoids broken IPv6 routes on VPS).
+ * 2. Falls back to globalThis.fetch if IPv4 fails (e.g., IPv6-only networks).
+ */
+export async function resilientServerFetch(
+  input: string | URL | Request,
+  init?: RequestInit
+): Promise<Response> {
+  const fallbackInput = input instanceof Request ? input.clone() : input;
+  try {
+    return await ipv4NodeFetch(input, init);
+  } catch (firstErr) {
+    try {
+      return await globalThis.fetch(fallbackInput, init);
+    } catch (secondErr) {
+      throw new Error(
+        `IPv4 fetch: ${formatFetchError(firstErr)} | fallback: ${formatFetchError(secondErr)}`
+      );
+    }
+  }
+}
