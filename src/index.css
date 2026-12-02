@@ -3,8 +3,8 @@
 
 @layer base {
   :root {
-    --font-ui: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-    --font-body: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-ui: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-body: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   }
 
@@ -474,8 +474,94 @@
   animation: studioIntroText 2.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+/* Smooth, substantial Text Overlay animations (honors --text-anim-dur, default 1200ms) */
+@keyframes textFadeSmooth {
+  0% { opacity: 0; transform: translateY(6px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes textPopSmooth {
+  0% { opacity: 0; transform: scale(0.55); }
+  55% { opacity: 1; transform: scale(1.09); }
+  78% { transform: scale(0.97); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes textSlideUpSmooth {
+  0% { opacity: 0; transform: translateY(42px); }
+  65% { opacity: 1; transform: translateY(-4px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes textSlideDownSmooth {
+  0% { opacity: 0; transform: translateY(-42px); }
+  65% { opacity: 1; transform: translateY(4px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes textZoomInSmooth {
+  0% { opacity: 0; transform: scale(1.55); filter: blur(4px); }
+  65% { opacity: 1; transform: scale(0.97); filter: blur(0); }
+  100% { opacity: 1; transform: scale(1); filter: blur(0); }
+}
+@keyframes textBounceSmooth {
+  0% { opacity: 0; transform: translateY(34px) scale(0.84); }
+  42% { opacity: 1; transform: translateY(-12px) scale(1.05); }
+  66% { transform: translateY(5px) scale(0.98); }
+  84% { transform: translateY(-3px) scale(1.01); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes textBlurRevealSmooth {
+  0% { opacity: 0; filter: blur(16px); transform: scale(1.08); letter-spacing: 0.12em; }
+  100% { opacity: 1; filter: blur(0); transform: scale(1); }
+}
+@keyframes textGlitchSmooth {
+  0% { opacity: 0; transform: translateX(-10px) skewX(-8deg); }
+  22% { opacity: 1; transform: translateX(8px) skewX(6deg); }
+  45% { opacity: 0.65; transform: translateX(-5px) skewX(-3deg); }
+  68% { opacity: 1; transform: translateX(3px) skewX(2deg); }
+  100% { opacity: 1; transform: translateX(0) skewX(0); }
+}
+@keyframes textGlowSmooth {
+  0% { opacity: 0; transform: scale(0.92); filter: drop-shadow(0 0 0px rgba(255,255,255,0)); }
+  55% { opacity: 1; transform: scale(1.04); filter: drop-shadow(0 0 22px rgba(255,255,255,0.9)); }
+  100% { opacity: 1; transform: scale(1); filter: drop-shadow(0 0 12px rgba(255,255,255,0.55)); }
+}
+
+/* Continuous gentle ambient motion loops when animationLoop is active */
+@keyframes textLoopFloat {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-5px) scale(1.025); }
+}
+@keyframes textLoopPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+@keyframes textLoopGlow {
+  0%, 100% { filter: drop-shadow(0 0 6px rgba(255,255,255,0.45)); transform: scale(1); }
+  50% { filter: drop-shadow(0 0 22px rgba(255,255,255,0.92)); transform: scale(1.035); }
+}
+@keyframes textLoopGlitch {
+  0%, 84%, 100% { transform: translateX(0) skewX(0); opacity: 1; }
+  88% { transform: translateX(-3px) skewX(-4deg); opacity: 0.85; }
+  92% { transform: translateX(3px) skewX(3deg); opacity: 1; }
+  96% { transform: translateX(-1px) skewX(-2deg); opacity: 0.92; }
+}
+
+.text-anim-fade { animation: textFadeSmooth var(--text-anim-dur, 1200ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.text-anim-pop { animation: textPopSmooth var(--text-anim-dur, 1200ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.text-anim-slide-up { animation: textSlideUpSmooth var(--text-anim-dur, 1200ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.text-anim-slide-down { animation: textSlideDownSmooth var(--text-anim-dur, 1200ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.text-anim-zoom-in { animation: textZoomInSmooth var(--text-anim-dur, 1200ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.text-anim-bounce { animation: textBounceSmooth var(--text-anim-dur, 1200ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.text-anim-blur-reveal { animation: textBlurRevealSmooth var(--text-anim-dur, 1200ms) cubic-bezier(0.22, 1, 0.36, 1) both; }
+.text-anim-glitch { animation: textGlitchSmooth var(--text-anim-dur, 1200ms) ease-out both; }
+.text-anim-glow { animation: textGlowSmooth var(--text-anim-dur, 1200ms) ease-out both; }
+
+.text-anim-loop-float { animation: textLoopFloat calc(var(--text-anim-dur, 1200ms) * 1.9) ease-in-out var(--text-anim-dur, 1200ms) infinite; }
+.text-anim-loop-pulse { animation: textLoopPulse calc(var(--text-anim-dur, 1200ms) * 1.7) ease-in-out var(--text-anim-dur, 1200ms) infinite; }
+.text-anim-loop-glow { animation: textLoopGlow calc(var(--text-anim-dur, 1200ms) * 1.8) ease-in-out var(--text-anim-dur, 1200ms) infinite; }
+.text-anim-loop-glitch { animation: textLoopGlitch calc(var(--text-anim-dur, 1200ms) * 2.1) linear var(--text-anim-dur, 1200ms) infinite; }
+
 @media (prefers-reduced-motion: reduce) {
   [class*="anim-"],
+  [class*="text-anim-"],
   .studio-logo-enter,
   .studio-logo-line,
   .studio-eq-bar,

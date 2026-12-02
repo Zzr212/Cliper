@@ -20,6 +20,7 @@ import type {
   CaptionSegment,
   CaptionStylePreset,
   ExportPlatform,
+  OverlayMediaClip,
   PlayerHeightMode,
   TextOverlayItem,
   TimeRange,
@@ -28,6 +29,7 @@ import type {
   VideoFitMode,
   VideoSource,
   VideoTimelineClip,
+  WatermarkSettings,
 } from '../types/studio';
 import { PLATFORM_SPECS } from '../utils/captionTiming';
 import { nextPlayerHeightMode } from '../utils/localCaptions';
@@ -40,6 +42,56 @@ import {
 import { formatTimecode } from '../utils/youtube';
 import { CaptionOverlay } from './CaptionOverlay';
 import { TextOverlayLayer } from './TextOverlayLayer';
+import { WatermarkOverlay } from './WatermarkOverlay';
+
+interface OverlayVideoItemProps {
+  clip: OverlayMediaClip;
+  currentTime: number;
+  isPlaying: boolean;
+  globalMuted: boolean;
+}
+
+const OverlayVideoElement: React.FC<OverlayVideoItemProps> = ({
+  clip,
+  currentTime,
+  isPlaying,
+  globalMuted,
+}) => {
+  const vidRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    const v = vidRef.current;
+    if (!v) return;
+    v.muted = globalMuted || clip.muted;
+    const desired = Math.max(0, clip.sourceOffset + (currentTime - clip.start));
+    if (Math.abs(v.currentTime - desired) > (isPlaying ? 0.35 : 0.08)) {
+      try {
+        v.currentTime = desired;
+      } catch {
+        // Ignore seek before metadata loaded
+      }
+    }
+    if (isPlaying) {
+      if (v.paused && v.readyState >= 2) {
+        void v.play().catch(() => {});
+      }
+    } else if (!v.paused) {
+      v.pause();
+    }
+  }, [clip.muted, clip.sourceOffset, clip.start, currentTime, isPlaying, globalMuted]);
+
+  return (
+    <video
+      ref={vidRef}
+      src={clip.url}
+      crossOrigin="anonymous"
+      playsInline
+      muted={globalMuted || clip.muted}
+      preload="auto"
+      className="h-full w-full object-cover pointer-events-none select-none"
+    />
+  );
+};
 
 interface PlayerStageProps {
   source: VideoSource;
@@ -69,6 +121,19 @@ interface PlayerStageProps {
   onDeleteText: (id: string) => void;
   syncingYtAudio?: boolean;
   onSyncYouTubeAudio?: () => void;
+  overlayMediaClips?: OverlayMediaClip[];
+  selectedOverlayMediaId?: string | null;
+  onSelectOverlayMedia?: (id: string | null) => void;
+  onUpdateOverlayMedia?: (id: string, patch: Partial<OverlayMediaClip>) => void;
+  watermark?: WatermarkSettings;
+  watermarkSelected?: boolean;
+  onSelectWatermark?: (selected: boolean) => void;
+  onChangeWatermark?: (patch: Partial<WatermarkSettings>) => void;
+  onDeleteWatermark?: () => void;
+  captionSelected?: boolean;
+  onSelectCaption?: (selected: boolean) => void;
+  onChangeCaptionPosition?: (next: CaptionPosition) => void;
+  onChangeCaptionFontScale?: (nextScale: number) => void;
 }
 
 export const PlayerStage: React.FC<PlayerStageProps> = ({
@@ -99,6 +164,19 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   onDeleteText,
   syncingYtAudio = false,
   onSyncYouTubeAudio,
+  overlayMediaClips = [],
+  selectedOverlayMediaId = null,
+  onSelectOverlayMedia,
+  onUpdateOverlayMedia,
+  watermark,
+  watermarkSelected = false,
+  onSelectWatermark,
+  onChangeWatermark,
+  onDeleteWatermark,
+  captionSelected = false,
+  onSelectCaption,
+  onChangeCaptionPosition,
+  onChangeCaptionFontScale,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const blurVideoRef = useRef<HTMLVideoElement>(null);
@@ -509,11 +587,18 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
 
   const handleFramePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (source.embedOnly) return;
-    if ((e.target as HTMLElement).closest('button')) return;
-    if ((e.target as HTMLElement).closest('[data-testid^="text-overlay-item-"]')) return;
+    const targetEl = e.target as HTMLElement;
+    if (targetEl.closest('button')) return;
+    if (targetEl.closest('[data-testid^="text-overlay-item-"]')) return;
+    if (targetEl.closest('[data-testid="live-caption-overlay"]')) return;
+    if (targetEl.closest('[data-testid="frame-watermark"]')) return;
+    if (targetEl.closest('[data-testid^="overlay-media-frame-"]')) return;
 
     e.stopPropagation();
     onSelectText(null);
+    onSelectCaption?.(false);
+    onSelectWatermark?.(false);
+    onSelectOverlayMedia?.(null);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -870,12 +955,106 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             </button>
           )}
 
+          {/* Overlay Media Layer (Additional Videos / Images below main clip) */}
+          {overlayMediaClips
+            .filter((clip) => currentTime >= clip.start - 0.02 && currentTime <= clip.end + 0.02)
+            .map((clip) => {
+              const isSelected = clip.id === selectedOverlayMediaId;
+              const isCover = clip.fitMode === 'cover';
+              return (
+                <div
+                  key={clip.id}
+                  data-testid={`overlay-media-frame-${clip.id}`}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    onSelectOverlayMedia?.(clip.id);
+                    onSelectText(null);
+                    onSelectCaption?.(false);
+                    onSelectWatermark?.(false);
+                    if (isCover || !onUpdateOverlayMedia) return;
+                    const parent = frameElRef.current;
+                    if (!parent) return;
+                    const rect = parent.getBoundingClientRect();
+                    const startClientX = e.clientX;
+                    const startClientY = e.clientY;
+                    const origX = clip.x;
+                    const origY = clip.y;
+
+                    const onMove = (ev: PointerEvent) => {
+                      const nextX = Math.max(
+                        10,
+                        Math.min(90, origX + ((ev.clientX - startClientX) / Math.max(1, rect.width)) * 100)
+                      );
+                      const nextY = Math.max(
+                        10,
+                        Math.min(90, origY + ((ev.clientY - startClientY) / Math.max(1, rect.height)) * 100)
+                      );
+                      onUpdateOverlayMedia(clip.id, {
+                        x: Math.round(nextX * 10) / 10,
+                        y: Math.round(nextY * 10) / 10,
+                      });
+                    };
+                    const onUp = () => {
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', onUp);
+                      window.removeEventListener('pointercancel', onUp);
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', onUp);
+                    window.addEventListener('pointercancel', onUp);
+                  }}
+                  style={
+                    isCover
+                      ? {
+                          inset: 0,
+                          opacity: clip.opacity,
+                        }
+                      : {
+                          left: `${clip.x}%`,
+                          top: `${clip.y}%`,
+                          width: `${Math.max(18, Math.min(100, clip.widthPct))}%`,
+                          aspectRatio: '16 / 10',
+                          transform: 'translate(-50%, -50%)',
+                          opacity: clip.opacity,
+                          borderRadius: `${clip.borderRadius}px`,
+                        }
+                  }
+                  className={`absolute z-[18] overflow-hidden select-none touch-none ${
+                    isCover ? '' : 'shadow-xl cursor-grab active:cursor-grabbing'
+                  } ${isSelected && !isCover ? 'ring-2 ring-[#0A84FF]' : ''}`}
+                >
+                  {clip.kind === 'image' ? (
+                    <img
+                      src={clip.url}
+                      alt={clip.title}
+                      draggable={false}
+                      className="h-full w-full object-cover pointer-events-none select-none"
+                    />
+                  ) : (
+                    <OverlayVideoElement
+                      clip={clip}
+                      currentTime={currentTime}
+                      isPlaying={isPlaying}
+                      globalMuted={isMuted}
+                    />
+                  )}
+                </div>
+              );
+            })}
+
           {/* Interactive Draggable/Pinchable/Resizable Text Overlays */}
           <TextOverlayLayer
             items={textOverlays}
             currentTime={currentTime}
             selectedId={selectedTextId}
-            onSelect={onSelectText}
+            onSelect={(id) => {
+              onSelectText(id);
+              if (id) {
+                onSelectCaption?.(false);
+                onSelectWatermark?.(false);
+                onSelectOverlayMedia?.(null);
+              }
+            }}
             onUpdateItem={onUpdateText}
             onDeleteItem={onDeleteText}
             previewWidthPx={frameSize.width}
@@ -890,7 +1069,34 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             overrides={overrides}
             previewWidthPx={frameSize.width}
             previewHeightPx={frameSize.height}
+            interactive={Boolean(onChangeCaptionPosition)}
+            selected={captionSelected}
+            onSelect={() => {
+              onSelectCaption?.(true);
+              onSelectText(null);
+              onSelectWatermark?.(false);
+              onSelectOverlayMedia?.(null);
+            }}
+            onChangePosition={onChangeCaptionPosition}
+            onChangeFontScale={onChangeCaptionFontScale}
           />
+
+          {/* Automatic Interactive ClipStudio Watermark (movable, resizable, deletable) */}
+          {watermark && onChangeWatermark && onDeleteWatermark && (
+            <WatermarkOverlay
+              watermark={watermark}
+              stageWidth={frameSize.width}
+              selected={watermarkSelected}
+              onSelect={() => {
+                onSelectWatermark?.(true);
+                onSelectText(null);
+                onSelectCaption?.(false);
+                onSelectOverlayMedia?.(null);
+              }}
+              onChange={onChangeWatermark}
+              onDelete={onDeleteWatermark}
+            />
+          )}
 
           {showSafeZones && (
             <div className="pointer-events-none absolute inset-0 z-30 border-2 border-dashed border-amber-400/70">

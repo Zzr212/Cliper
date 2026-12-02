@@ -3,20 +3,16 @@ import {
   Aperture,
   Captions,
   Crop,
-  Palette,
-  SlidersHorizontal,
-  Sparkles,
+  FolderPlus,
   SquareSplitHorizontal,
   Type,
 } from 'lucide-react';
 
 export type DockTab =
   | 'timeline'
+  | 'media'
   | 'captions'
   | 'text'
-  | 'styles'
-  | 'animations'
-  | 'appearance'
   | 'video-edit'
   | 'filters';
 
@@ -27,12 +23,10 @@ interface IconDockBarProps {
 
 const DOCK_ITEMS: { id: DockTab; label: string; Icon: React.FC<{ className?: string }> }[] = [
   { id: 'timeline', label: 'Timeline', Icon: SquareSplitHorizontal },
+  { id: 'media', label: 'Media', Icon: FolderPlus },
   { id: 'captions', label: 'Captions', Icon: Captions },
-  { id: 'text', label: 'Text Overlay', Icon: Type },
-  { id: 'styles', label: 'Styles & Frames', Icon: Palette },
-  { id: 'animations', label: 'Animations', Icon: Sparkles },
-  { id: 'appearance', label: 'Appearance', Icon: SlidersHorizontal },
-  { id: 'video-edit', label: 'Video Edit', Icon: Crop },
+  { id: 'text', label: 'Text', Icon: Type },
+  { id: 'video-edit', label: 'Edit', Icon: Crop },
   { id: 'filters', label: 'Filters', Icon: Aperture },
 ];
 
@@ -54,13 +48,14 @@ export const IconDockBar: React.FC<IconDockBarProps> = ({ activeTab, onSelectTab
             aria-pressed={active}
             title={label}
             onClick={() => onSelectTab(id)}
-            className={`relative flex h-9 w-10 items-center justify-center rounded-xl transition-all duration-150 sm:w-11 cursor-pointer ${
+            className={`relative flex h-9 items-center justify-center gap-1.5 rounded-xl px-2.5 transition-all duration-150 sm:px-3.5 cursor-pointer ${
               active
                 ? 'bg-[#0071E3] text-white shadow-sm shadow-[#0071E3]/30'
                 : 'text-[#6E6E73] hover:bg-black/[0.05] hover:text-[#1D1D1F]'
             }`}
           >
-            <Icon className="h-[18px] w-[18px]" />
+            <Icon className="h-[17px] w-[17px] shrink-0" />
+            <span className="hidden text-[11.5px] font-semibold sm:inline">{label}</span>
           </button>
         );
       })}

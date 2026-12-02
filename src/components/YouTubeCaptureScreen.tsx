@@ -33,6 +33,9 @@ interface YouTubePlayerInstance {
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   getCurrentTime?: () => number;
   getPlayerState: () => number;
+  setPlaybackQuality?: (suggestedQuality: string) => void;
+  setPlaybackQualityRange?: (minQuality: string, maxQuality: string) => void;
+  getAvailableQualityLevels?: () => string[];
   destroy: () => void;
 }
 
@@ -238,6 +241,31 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     }
   }, []);
 
+  // Automatically pick crisp HD quality (preferring hd720/hd1080 — sharp without heavy 4K buffering)
+  const enforceCrispHdQuality = useCallback(
+    (player?: YouTubePlayerInstance | null) => {
+      const targetPlayer = player ?? ytPlayerRef.current;
+      let preferred = 'hd720';
+      try {
+        const levels = targetPlayer?.getAvailableQualityLevels?.() ?? [];
+        if (levels.includes('hd1080')) {
+          preferred = 'hd1080';
+        } else if (levels.includes('hd720')) {
+          preferred = 'hd720';
+        } else if (levels.includes('large')) {
+          preferred = 'large';
+        }
+        targetPlayer?.setPlaybackQualityRange?.('hd720', 'hd1080');
+        targetPlayer?.setPlaybackQuality?.(preferred);
+      } catch {
+        // Ignore player API quality errors
+      }
+      sendIframeCommand('setPlaybackQualityRange', ['hd720', 'hd1080']);
+      sendIframeCommand('setPlaybackQuality', [preferred]);
+    },
+    [sendIframeCommand]
+  );
+
   const cleanupRecordingHandles = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
@@ -276,6 +304,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           height: '100%',
           playerVars: {
             start: Math.floor(target.startSec),
+            vq: 'hd720',
             controls: 0,
             modestbranding: 1,
             rel: 0,
@@ -286,12 +315,20 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             origin: window.location.origin,
           },
           events: {
-            onReady: () => {
+            onReady: (ev) => {
               if (!active) return;
               ytReadyRef.current = true;
+              enforceCrispHdQuality(ev.target);
               setPlayerReady(true);
             },
             onStateChange: (ev) => {
+              if (
+                ev.data === YT.PlayerState.PLAYING ||
+                ev.data === YT.PlayerState.BUFFERING ||
+                ev.data === YT.PlayerState.CUED
+              ) {
+                enforceCrispHdQuality(ev.target);
+              }
               if (ev.data === YT.PlayerState.PLAYING && ytPlayingResolverRef.current) {
                 ytPlayingResolverRef.current();
                 ytPlayingResolverRef.current = null;
@@ -315,7 +352,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       }
       ytPlayerRef.current = null;
     };
-  }, [target.videoId, target.startSec, cleanupRecordingHandles]);
+  }, [target.videoId, target.startSec, cleanupRecordingHandles, enforceCrispHdQuality]);
 
   const probeServerAudio = useCallback(async () => {
     setServerAudioReady(null);
@@ -370,6 +407,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
    * gesture so mobile Chrome/Safari keeps YouTube sound audible (never muted) during capture.
    */
   const primeYouTubeGestureSync = useCallback(() => {
+    enforceCrispHdQuality();
     try {
       ytPlayerRef.current?.unMute?.();
       ytPlayerRef.current?.setVolume?.(100);
@@ -382,7 +420,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     sendIframeCommand('setVolume', [100]);
     sendIframeCommand('seekTo', [target.startSec, true]);
     sendIframeCommand('playVideo');
-  }, [target.startSec, sendIframeCommand]);
+  }, [target.startSec, sendIframeCommand, enforceCrispHdQuality]);
 
   const handleTakeClip = useCallback(
     async (opts?: { isAutoAttempt?: boolean; tapPoint?: { xPct: number; yPct: number } }) => {
@@ -545,10 +583,21 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           };
 
           const initialCrop = getLiveCrop();
+          // Ensure crisp HD output canvas even if browser window is compact (avoid blurry upscale later)
+          const minShortSide = 720;
+          const shortSide = Math.min(initialCrop.outWidth, initialCrop.outHeight);
+          const qualityScale =
+            shortSide > 0 && shortSide < minShortSide
+              ? Math.min(2, minShortSide / shortSide)
+              : 1;
           const canvas = document.createElement('canvas');
-          canvas.width = initialCrop.outWidth;
-          canvas.height = initialCrop.outHeight;
+          canvas.width = Math.max(2, Math.round((initialCrop.outWidth * qualityScale) / 2) * 2);
+          canvas.height = Math.max(2, Math.round((initialCrop.outHeight * qualityScale) / 2) * 2);
           const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+          }
 
           if (ctx) {
             const drawSingleFrame = () => {
@@ -700,7 +749,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           try {
             recorder = new MediaRecorder(recordStream, {
               mimeType: supportedMime,
-              videoBitsPerSecond: 4_500_000,
+              videoBitsPerSecond: 6_500_000,
               ...(capturedAudioTracks.length > 0 ? { audioBitsPerSecond: 128_000 } : {}),
             });
           } catch {

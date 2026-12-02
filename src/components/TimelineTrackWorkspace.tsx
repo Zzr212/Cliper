@@ -8,6 +8,8 @@ import {
   Copy,
   Film,
   Gauge,
+  Image as ImageIcon,
+  Layers,
   Plus,
   Scissors,
   Sparkles,
@@ -20,6 +22,7 @@ import {
 import { getVideoFilterById } from '../data/videoFilters';
 import type {
   CaptionSegment,
+  OverlayMediaClip,
   TextOverlayItem,
   TimelineClipEffect,
   TimelineClipTransition,
@@ -61,6 +64,11 @@ interface TimelineTrackWorkspaceProps {
   onJumpToTab: (tab: DockTab) => void;
   onQuickGenerateCaptions: () => void;
   generatingCaptions: boolean;
+  overlayMediaClips: OverlayMediaClip[];
+  selectedOverlayMediaId: string | null;
+  onSelectOverlayMedia: (id: string) => void;
+  onUpdateOverlayMedia: (id: string, patch: Partial<OverlayMediaClip>) => void;
+  onDeleteOverlayMedia: (id: string) => void;
 }
 
 type ClipSubDrawer = 'none' | 'speed' | 'fx' | 'transition';
@@ -91,8 +99,14 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
   onJumpToTab,
   onQuickGenerateCaptions,
   generatingCaptions,
+  overlayMediaClips,
+  selectedOverlayMediaId,
+  onSelectOverlayMedia,
+  onUpdateOverlayMedia,
+  onDeleteOverlayMedia,
 }) => {
   const trackRef = useRef<HTMLDivElement>(null);
+  const overlayTrackRef = useRef<HTMLDivElement>(null);
   const textTrackRef = useRef<HTMLDivElement>(null);
   const [drawer, setDrawer] = useState<ClipSubDrawer>('none');
   const [draggingPlayhead, setDraggingPlayhead] = useState(false);
@@ -100,7 +114,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
   const [trimState, setTrimState] = useState<{
-    kind: 'clip' | 'text';
+    kind: 'clip' | 'text' | 'overlay';
     id: string;
     edge: 'start' | 'end' | 'move';
     startX: number;
@@ -134,11 +148,16 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
     };
   }, [draggingPlayhead, totalDuration, onSeekTo]);
 
-  // Clip trim & Text overlay timing drag/trim
+  // Clip trim, Overlay media drag/trim & Text overlay timing drag/trim
   useEffect(() => {
     if (!trimState) return;
     const onMove = (e: PointerEvent) => {
-      const host = trimState.kind === 'clip' ? trackRef.current : textTrackRef.current;
+      const host =
+        trimState.kind === 'clip'
+          ? trackRef.current
+          : trimState.kind === 'overlay'
+          ? overlayTrackRef.current
+          : textTrackRef.current;
       if (!host) return;
       const rect = host.getBoundingClientRect();
       const pxPerSec = Math.max(1, rect.width) / totalDuration;
@@ -152,25 +171,30 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         }
       } else {
         const totalDeltaSec = (e.clientX - trimState.startX) / pxPerSec;
+        const applyPatch =
+          trimState.kind === 'overlay'
+            ? (patch: { start?: number; end?: number }) => onUpdateOverlayMedia(trimState.id, patch)
+            : (patch: { start?: number; end?: number }) => onUpdateText(trimState.id, patch);
+
         if (trimState.edge === 'start') {
           const nextStart = Math.max(
             0,
             Math.min(trimState.origEnd - 0.25, trimState.origStart + totalDeltaSec)
           );
-          onUpdateText(trimState.id, { start: Math.round(nextStart * 100) / 100 });
+          applyPatch({ start: Math.round(nextStart * 100) / 100 });
         } else if (trimState.edge === 'end') {
           const nextEnd = Math.min(
             totalDuration,
             Math.max(trimState.origStart + 0.25, trimState.origEnd + totalDeltaSec)
           );
-          onUpdateText(trimState.id, { end: Math.round(nextEnd * 100) / 100 });
+          applyPatch({ end: Math.round(nextEnd * 100) / 100 });
         } else {
           const len = trimState.origEnd - trimState.origStart;
           const nextStart = Math.max(
             0,
             Math.min(Math.max(0, totalDuration - len), trimState.origStart + totalDeltaSec)
           );
-          onUpdateText(trimState.id, {
+          applyPatch({
             start: Math.round(nextStart * 100) / 100,
             end: Math.round((nextStart + len) * 100) / 100,
           });
@@ -184,7 +208,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [trimState, totalDuration, onTrimClipEdge, onUpdateText]);
+  }, [trimState, totalDuration, onTrimClipEdge, onUpdateText, onUpdateOverlayMedia]);
 
   const playheadPct = Math.max(0, Math.min(100, (currentTime / totalDuration) * 100));
 
@@ -599,12 +623,148 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
 
           {/* Continuous Red Playhead across all tracks */}
           <div
-            className="pointer-events-none absolute -top-1 bottom-[-118px] z-30 w-0.5 bg-[#FF3B30]"
+            className="pointer-events-none absolute -top-1 bottom-[-164px] z-30 w-0.5 bg-[#FF3B30]"
             style={{ left: `clamp(2px, ${playheadPct}%, calc(100% - 2px))` }}
           >
             <span className="absolute -top-1 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full bg-[#FF3B30]" />
           </div>
         </div>
+      </div>
+
+      {/* Track 1b: Additional Overlay Media Row (Videos & Images directly below main clip) */}
+      <div className="flex w-full items-center" data-testid="timeline-overlay-media-track">
+        <div
+          title="Additional media track (videos & images)"
+          aria-label="Additional media track"
+          className="flex w-10 shrink-0 items-center justify-center text-[#0A84FF]"
+        >
+          <Layers className="h-4 w-4" />
+        </div>
+
+        {overlayMediaClips.length === 0 ? (
+          <div className="flex h-10 flex-1 items-center justify-between gap-2 rounded-l-xl border-y border-l border-dashed border-black/[0.14] bg-black/[0.03] px-3">
+            <span className="truncate text-xs text-[#6E6E73]">
+              Extra video / image row
+            </span>
+            <button
+              type="button"
+              data-testid="timeline-quick-add-media-btn"
+              onClick={() => onJumpToTab('media')}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[#0A84FF] px-2.5 text-[11px] font-semibold text-white hover:brightness-110 cursor-pointer"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Add media</span>
+            </button>
+          </div>
+        ) : (
+          <div
+            ref={overlayTrackRef}
+            className="relative h-10 flex-1 touch-none select-none overflow-hidden rounded-l-xl bg-black/[0.05]"
+          >
+            {overlayMediaClips.map((item, idx) => {
+              const leftPct = Math.max(0, (item.start / totalDuration) * 100);
+              const widthPct = Math.max(4, ((item.end - item.start) / totalDuration) * 100);
+              const isSelected = selectedOverlayMediaId === item.id;
+              return (
+                <div
+                  key={item.id}
+                  data-testid={`timeline-overlay-media-bar-${idx}`}
+                  onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest('button[data-overlay-action="true"]')) {
+                      return;
+                    }
+                    onSelectOverlayMedia(item.id);
+                    setTrimState({
+                      kind: 'overlay',
+                      id: item.id,
+                      edge: 'move',
+                      startX: e.clientX,
+                      origStart: item.start,
+                      origEnd: item.end,
+                      lastClientX: e.clientX,
+                    });
+                  }}
+                  onDoubleClick={() => {
+                    onSelectOverlayMedia(item.id);
+                    onJumpToTab('media');
+                  }}
+                  style={{ left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%` }}
+                  className={`absolute inset-y-1 flex items-center gap-1 overflow-hidden rounded-lg px-3.5 text-[10px] font-semibold transition-colors cursor-grab active:cursor-grabbing ${
+                    isSelected
+                      ? 'bg-[#0A84FF] text-white ring-1 ring-white/60'
+                      : 'bg-[#0A84FF]/22 text-[#1D1D1F] hover:bg-[#0A84FF]/35'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    data-overlay-action="true"
+                    aria-label={`Trim overlay media ${idx + 1} start`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onSelectOverlayMedia(item.id);
+                      setTrimState({
+                        kind: 'overlay',
+                        id: item.id,
+                        edge: 'start',
+                        startX: e.clientX,
+                        origStart: item.start,
+                        origEnd: item.end,
+                        lastClientX: e.clientX,
+                      });
+                    }}
+                    className="absolute inset-y-0 left-0 flex w-2.5 items-center justify-center bg-black/25 cursor-ew-resize"
+                  >
+                    <span className="h-3 w-0.5 rounded-full bg-white/90" />
+                  </button>
+
+                  {item.kind === 'image' ? (
+                    <ImageIcon className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <Film className="h-3 w-3 shrink-0" />
+                  )}
+                  <span className="truncate">{item.title}</span>
+
+                  {isSelected && (
+                    <button
+                      type="button"
+                      data-overlay-action="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteOverlayMedia(item.id);
+                      }}
+                      aria-label={`Remove ${item.title}`}
+                      className="ml-auto mr-1.5 flex h-4 w-4 shrink-0 items-center justify-center rounded bg-black/25 text-white hover:bg-red-500 cursor-pointer"
+                    >
+                      <Trash2 className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    data-overlay-action="true"
+                    aria-label={`Trim overlay media ${idx + 1} end`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onSelectOverlayMedia(item.id);
+                      setTrimState({
+                        kind: 'overlay',
+                        id: item.id,
+                        edge: 'end',
+                        startX: e.clientX,
+                        origStart: item.start,
+                        origEnd: item.end,
+                        lastClientX: e.clientX,
+                      });
+                    }}
+                    className="absolute inset-y-0 right-0 flex w-2.5 items-center justify-center bg-black/25 cursor-ew-resize"
+                  >
+                    <span className="h-3 w-0.5 rounded-full bg-white/90" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Track 2: Text Overlays Track (Visual Timing & Trim Handles) */}

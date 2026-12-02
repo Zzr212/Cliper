@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
+import { Maximize2 } from 'lucide-react';
 import type {
   CaptionAnimation,
   CaptionFrameStyle,
@@ -17,6 +18,11 @@ interface CaptionOverlayProps {
   overrides: CaptionOverrides;
   previewWidthPx?: number;
   previewHeightPx?: number;
+  interactive?: boolean;
+  selected?: boolean;
+  onSelect?: () => void;
+  onChangePosition?: (next: CaptionPosition) => void;
+  onChangeFontScale?: (nextScale: number) => void;
 }
 
 export function hexToRgba(hex: string, alpha: number): string {
@@ -326,7 +332,24 @@ export const CaptionOverlay: React.FC<CaptionOverlayProps> = ({
   overrides,
   previewWidthPx = 320,
   previewHeightPx,
+  interactive = false,
+  selected = false,
+  onSelect,
+  onChangePosition,
+  onChangeFontScale,
 }) => {
+  const [snapGuide, setSnapGuide] = useState<{ x: boolean; y: boolean }>({ x: false, y: false });
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const gestureRef = useRef<{
+    mode: 'drag' | 'resize' | 'pinch';
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origScale: number;
+    startDist: number;
+  } | null>(null);
+
   const { segment, activeWordIndex, wordProgress } = getActiveCaptionState(segments, currentTime);
   if (!segment) return null;
 
@@ -413,45 +436,204 @@ export const CaptionOverlay: React.FC<CaptionOverlayProps> = ({
     overrides.animation === 'glow-beat' ||
     overrides.animation === 'punch-zoom';
 
+  const offsetX = position.offsetX ?? 50;
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!interactive) return;
+    if ((e.target as HTMLElement).closest('button[data-cap-handle="true"]')) return;
+    e.stopPropagation();
+    onSelect?.();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events
+    }
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      gestureRef.current = {
+        mode: 'pinch',
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: offsetX,
+        origY: position.offsetY,
+        origScale: overrides.fontSizeScale,
+        startDist: Math.max(12, dist),
+      };
+    } else {
+      gestureRef.current = {
+        mode: 'drag',
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: offsetX,
+        origY: position.offsetY,
+        origScale: overrides.fontSizeScale,
+        startDist: 0,
+      };
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (!interactive || !g) return;
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    e.stopPropagation();
+
+    if (g.mode === 'pinch' && pointersRef.current.size >= 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const nextScale = Math.max(
+        0.55,
+        Math.min(2.1, Math.round(g.origScale * (dist / g.startDist) * 100) / 100)
+      );
+      onChangeFontScale?.(nextScale);
+      return;
+    }
+
+    if (g.mode === 'resize') {
+      const delta = (e.clientX - g.startX + (e.clientY - g.startY)) / 140;
+      const nextScale = Math.max(
+        0.55,
+        Math.min(2.1, Math.round((g.origScale + delta) * 100) / 100)
+      );
+      onChangeFontScale?.(nextScale);
+      return;
+    }
+
+    if (g.mode === 'drag') {
+      const dxPct = ((e.clientX - g.startX) / Math.max(80, previewWidthPx)) * 100;
+      const dyPct =
+        ((e.clientY - g.startY) / Math.max(80, previewHeightPx ?? previewWidthPx)) * 100;
+      let nextX = Math.max(12, Math.min(88, g.origX + dxPct));
+      let nextY = Math.max(8, Math.min(92, g.origY + dyPct));
+
+      const snapX = Math.abs(nextX - 50) < 2.5;
+      const snapY = Math.abs(nextY - 50) < 2.5;
+      if (snapX) nextX = 50;
+      if (snapY) nextY = 50;
+      setSnapGuide({ x: snapX, y: snapY });
+
+      const preset = nextY < 34 ? 'top' : nextY > 66 ? 'bottom' : 'middle';
+      onChangePosition?.({
+        ...position,
+        preset,
+        offsetX: Math.round(nextX * 10) / 10,
+        offsetY: Math.round(nextY * 10) / 10,
+      });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size === 0) {
+      gestureRef.current = null;
+      setSnapGuide({ x: false, y: false });
+    }
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleResizeDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!interactive) return;
+    e.stopPropagation();
+    onSelect?.();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    gestureRef.current = {
+      mode: 'resize',
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: offsetX,
+      origY: position.offsetY,
+      origScale: overrides.fontSizeScale,
+      startDist: 0,
+    };
+  };
+
   return (
-    <div
-      className="pointer-events-none absolute inset-x-0 z-20 flex"
-      style={{
-        top: `${position.offsetY}%`,
-        transform: 'translateY(-50%)',
-        paddingInline: position.align === 'center' ? '0px' : '4%',
-        justifyContent:
-          position.align === 'left'
-            ? 'flex-start'
-            : position.align === 'right'
-            ? 'flex-end'
-            : 'center',
-      }}
-      data-testid="live-caption-overlay"
-      data-frame-style={frameStyle}
-      data-animation={overrides.animation}
-    >
+    <>
+      {snapGuide.x && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 left-1/2 z-30 w-px -translate-x-1/2 bg-[#0A84FF]/80"
+        />
+      )}
+      {snapGuide.y && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-1/2 z-30 h-px -translate-y-1/2 bg-[#0A84FF]/80"
+        />
+      )}
+
       <div
-        key={`${segment.id}-${overrides.animation}`}
-        className={`flex flex-wrap gap-x-[0.28em] gap-y-[0.14em] ${alignClass} ${animClass}`}
+        className="pointer-events-none absolute z-20 flex justify-center"
         style={{
-          ...frameCss,
-          maxWidth: `${position.maxWidthPct}%`,
-          fontFamily: stylePreset.fontFamily,
-          fontWeight: stylePreset.fontWeight,
-          fontStyle: stylePreset.italic ? 'italic' : 'normal',
-          fontSize: `${fontSize}px`,
-          letterSpacing: `${letterSpacing}em`,
-          lineHeight: stylePreset.lineHeight,
-          textShadow:
-            (overrides.shadowIntensity ?? 1) > 0.05 ? stylePreset.shadowCss : 'none',
-          WebkitTextStroke:
-            strokeWidth > 0
-              ? `${Math.max(0.5, strokeWidth * scale)}px ${stylePreset.strokeColor ?? '#000000'}`
-              : undefined,
-          paintOrder: 'stroke fill',
+          left: `${offsetX}%`,
+          top: `${position.offsetY}%`,
+          width: `${position.maxWidthPct}%`,
+          transform: 'translate(-50%, -50%)',
+          justifyContent:
+            position.align === 'left'
+              ? 'flex-start'
+              : position.align === 'right'
+              ? 'flex-end'
+              : 'center',
         }}
+        data-testid="live-caption-overlay"
+        data-frame-style={frameStyle}
+        data-animation={overrides.animation}
+        data-x={offsetX.toFixed(1)}
+        data-y={position.offsetY.toFixed(1)}
+        data-scale={overrides.fontSizeScale.toFixed(2)}
       >
+        <div
+          key={`${segment.id}-${overrides.animation}`}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onClick={(e) => {
+            if (!interactive) return;
+            e.stopPropagation();
+            onSelect?.();
+          }}
+          className={`flex flex-wrap gap-x-[0.28em] gap-y-[0.14em] ${alignClass} ${animClass} ${
+            interactive
+              ? `pointer-events-auto select-none touch-none ${
+                  selected
+                    ? 'ring-2 ring-[#0A84FF] ring-offset-2 ring-offset-black/25 cursor-grab active:cursor-grabbing'
+                    : 'hover:ring-1 hover:ring-white/45 cursor-grab'
+                }`
+              : ''
+          }`}
+          style={{
+            ...frameCss,
+            maxWidth: '100%',
+            fontFamily: stylePreset.fontFamily,
+            fontWeight: stylePreset.fontWeight,
+            fontStyle: stylePreset.italic ? 'italic' : 'normal',
+            fontSize: `${fontSize}px`,
+            letterSpacing: `${letterSpacing}em`,
+            lineHeight: stylePreset.lineHeight,
+            textShadow:
+              (overrides.shadowIntensity ?? 1) > 0.05 ? stylePreset.shadowCss : 'none',
+            WebkitTextStroke:
+              strokeWidth > 0
+                ? `${Math.max(0.5, strokeWidth * scale)}px ${stylePreset.strokeColor ?? '#000000'}`
+                : undefined,
+            paintOrder: 'stroke fill',
+          }}
+        >
         {frameStyle === 'corner-brackets' && (
           <>
             <span
@@ -539,14 +721,36 @@ export const CaptionOverlay: React.FC<CaptionOverlayProps> = ({
           );
         })}
 
-        {overrides.animation === 'typewriter-cursor' && (
-          <span
-            aria-hidden="true"
-            className="anim-cursor-blink inline-block w-[0.12em] self-stretch"
-            style={{ backgroundColor: highlightColor }}
-          />
-        )}
+          {overrides.animation === 'typewriter-cursor' && (
+            <span
+              aria-hidden="true"
+              className="anim-cursor-blink inline-block w-[0.12em] self-stretch"
+              style={{ backgroundColor: highlightColor }}
+            />
+          )}
+
+          {/* Direct On-Frame Resize Handle when captions are selected */}
+          {interactive && selected && (
+            <button
+              type="button"
+              data-cap-handle="true"
+              data-testid="caption-resize-handle"
+              aria-label="Drag to resize captions"
+              title="Drag to resize captions"
+              onPointerDown={handleResizeDown}
+              onPointerMove={(e) =>
+                handlePointerMove(e as unknown as React.PointerEvent<HTMLDivElement>)
+              }
+              onPointerUp={(e) =>
+                handlePointerUp(e as unknown as React.PointerEvent<HTMLDivElement>)
+              }
+              className="absolute -bottom-3 -right-3 z-30 flex h-6 w-6 items-center justify-center rounded-full bg-[#0A84FF] text-white shadow-md cursor-nwse-resize"
+            >
+              <Maximize2 className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       </div>
-    </div>
+    </>
   );
 };

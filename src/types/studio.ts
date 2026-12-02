@@ -94,6 +94,61 @@ export interface TextOverlayItem {
   align: 'left' | 'center' | 'right';
   uppercase: boolean;
   animation: TextOverlayAnimation;
+  animationDuration?: number; // seconds (0.5 to 3.0, default 1.2)
+  animationLoop?: boolean; // continuous gentle motion while visible
+  letterSpacing?: number; // em (-0.05 to 0.25)
+  borderRadius?: number; // px (0 to 40)
+  shadowIntensity?: number; // 0 to 2
+}
+
+export interface WatermarkSettings {
+  enabled: boolean;
+  x: number; // 5 to 95 (% from left)
+  y: number; // 5 to 95 (% from top)
+  scale: number; // 0.5 to 2.4
+}
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  createdAt: number;
+}
+
+export interface QueueStatusInfo {
+  waiting: boolean;
+  position: number;
+  total: number;
+}
+
+export interface ProjectMediaAsset {
+  id: string;
+  kind: 'video' | 'image';
+  title: string;
+  url: string;
+  duration?: number; // seconds (for videos; images default to 4s when placed)
+  thumbnailUrl?: string;
+  isPrimary?: boolean;
+  createdAt: number;
+}
+
+export interface OverlayMediaClip {
+  id: string;
+  assetId: string;
+  kind: 'video' | 'image';
+  title: string;
+  url: string;
+  start: number; // timeline seconds
+  end: number; // timeline seconds
+  sourceOffset: number; // start offset inside source video (for video overlays)
+  sourceDuration: number; // total available duration of source media
+  x: number; // 5 to 95 (% from left)
+  y: number; // 5 to 95 (% from top)
+  widthPct: number; // 18 to 100 (% of frame width)
+  fitMode: 'pip' | 'cover'; // pip = floating movable overlay, cover = full-frame B-roll cutout
+  opacity: number; // 0.1 to 1
+  muted: boolean;
+  borderRadius: number; // px
 }
 
 export type TimelineClipEffect =
@@ -260,6 +315,7 @@ export type CaptionAlign = 'left' | 'center' | 'right';
 export interface CaptionPosition {
   preset: CaptionPositionPreset;
   offsetY: number; // 8 to 92 percentage from top
+  offsetX?: number; // 10 to 90 percentage from left (default 50)
   align: CaptionAlign;
   maxWidthPct: number; // 55 to 94 percentage
 }
@@ -331,7 +387,7 @@ export type ExportPlatform =
   | 'youtube-shorts'
   | 'youtube-landscape';
 
-export type ExportQuality = '2160p' | '1080p' | '720p' | '480p';
+export type ExportQuality = '1080p' | '720p' | '480p';
 export type ExportFormat = 'mp4' | 'webm' | 'mov';
 export type VideoFitMode = 'cover' | 'contain-blur';
 

@@ -7,6 +7,7 @@ import {
   Copy,
   Palette,
   Plus,
+  Repeat,
   Sparkles,
   Trash2,
   Type,
@@ -16,6 +17,7 @@ import {
   TEXT_BG_SWATCHES,
   TEXT_COLOR_SWATCHES,
   TEXT_FONT_OPTIONS,
+  TEXT_STYLE_PRESETS,
 } from '../data/textOverlays';
 import type { TextOverlayItem } from '../types/studio';
 import { formatTimecode } from '../utils/youtube';
@@ -113,7 +115,7 @@ export const TextOverlayPanel: React.FC<TextOverlayPanelProps> = ({
 
       {!active ? (
         <div className="rounded-2xl border border-dashed border-black/[0.12] bg-white/80 px-4 py-6 text-center text-xs text-[#6E6E73]">
-          Click <strong className="text-[#1D1D1F]">Add text</strong> to place a title anywhere on your video. Drag with one finger to move, pinch or drag the corner to resize, and adjust its timing on the timeline.
+          Click <strong className="text-[#1D1D1F]">Add text</strong> to place a title anywhere on your video. Drag to move, drag the blue corner to resize, and pick smooth animations that stay alive.
         </div>
       ) : (
         <>
@@ -156,167 +158,270 @@ export const TextOverlayPanel: React.FC<TextOverlayPanelProps> = ({
                 ))}
               </div>
             </div>
-
-            <p className="mt-2 text-[10px] text-[#6E6E73]">
-              Tip: Drag directly on the video to reposition, pinch with two fingers or drag the blue corner handle to resize.
-            </p>
           </div>
 
-          {/* Sub-tab 1: Style (Color, Background, Size, Scale, Outline, Align) */}
+          {/* Sub-tab 1: Style (Quick Presets, Color, Background, Typography Sliders) */}
           {subTab === 'style' && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5">
-                <span className="text-xs font-semibold text-[#1D1D1F]">Text Color</span>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  {TEXT_COLOR_SWATCHES.map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      aria-label={`Color ${hex}`}
-                      onClick={() => onUpdate(active.id, { color: hex })}
-                      style={{ backgroundColor: hex }}
-                      className={`h-7 w-7 rounded-full border transition-transform hover:scale-110 cursor-pointer ${
-                        active.color.toLowerCase() === hex.toLowerCase()
-                          ? 'ring-2 ring-[#0071E3] ring-offset-2 border-black/20'
-                          : 'border-black/15'
-                      }`}
-                    />
-                  ))}
-                  <input
-                    type="color"
-                    aria-label="Custom text color"
-                    value={active.color}
-                    onChange={(e) => onUpdate(active.id, { color: e.target.value })}
-                    className="h-7 w-7 cursor-pointer rounded-full border border-black/15 bg-transparent p-0"
-                  />
-                </div>
-
-                <span className="mt-3.5 block text-xs font-semibold text-[#1D1D1F]">Background Box</span>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {TEXT_BG_SWATCHES.map((bg) => {
-                    const isMatch =
-                      (bg.opacity === 0 && active.bgOpacity === 0) ||
-                      (bg.opacity > 0 &&
-                        active.bgOpacity > 0 &&
-                        active.bgColor.toLowerCase() === bg.color.toLowerCase());
-                    return (
-                      <button
-                        key={bg.label}
-                        type="button"
-                        onClick={() =>
-                          onUpdate(active.id, { bgColor: bg.color, bgOpacity: bg.opacity })
-                        }
-                        className={`h-7 rounded-lg border px-2 text-[11px] font-medium transition-colors cursor-pointer ${
-                          isMatch
-                            ? 'border-[#0071E3] bg-[#0071E3] text-white'
-                            : 'border-black/[0.08] bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
-                        }`}
-                      >
-                        {bg.label}
-                      </button>
-                    );
-                  })}
-                </div>
+            <div className="flex flex-col gap-3">
+              {/* Instant Pro Look Presets */}
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 apple-scroll">
+                {TEXT_STYLE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`text-preset-${preset.id}`}
+                    onClick={() => onUpdate(active.id, preset.patch)}
+                    className="h-8 shrink-0 rounded-xl border border-black/[0.08] bg-white px-3 text-[11px] font-semibold text-[#1D1D1F] hover:border-[#0071E3] hover:text-[#0071E3] transition-colors cursor-pointer"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
 
-              <div className="flex flex-col gap-3 rounded-2xl border border-black/[0.08] bg-white p-3.5">
-                <label className="flex flex-col gap-1">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="font-medium text-[#6E6E73]">Font Size</span>
-                    <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
-                      {active.fontSize}px
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={20}
-                    max={110}
-                    value={active.fontSize}
-                    onChange={(e) => onUpdate(active.id, { fontSize: Number(e.target.value) })}
-                    className="w-full accent-[#0071E3]"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="font-medium text-[#6E6E73]">Touch Scale</span>
-                    <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
-                      {active.scale.toFixed(2)}×
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.4}
-                    max={3}
-                    step={0.05}
-                    value={active.scale}
-                    onChange={(e) => onUpdate(active.id, { scale: Number(e.target.value) })}
-                    className="w-full accent-[#0071E3]"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="font-medium text-[#6E6E73]">Outline Stroke</span>
-                    <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
-                      {active.strokeWidth}px
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={8}
-                    step={1}
-                    value={active.strokeWidth}
-                    onChange={(e) => onUpdate(active.id, { strokeWidth: Number(e.target.value) })}
-                    className="w-full accent-[#0071E3]"
-                  />
-                </label>
-
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <div className="inline-flex rounded-lg bg-[#F5F5F7] p-0.5">
-                    {(
-                      [
-                        { id: 'left', Icon: AlignLeft },
-                        { id: 'center', Icon: AlignCenter },
-                        { id: 'right', Icon: AlignRight },
-                      ] as const
-                    ).map(({ id, Icon }) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-label={`Align ${id}`}
-                        onClick={() => onUpdate(active.id, { align: id })}
-                        className={`flex h-7 w-8 items-center justify-center rounded-md cursor-pointer ${
-                          active.align === id
-                            ? 'bg-white text-[#0071E3] shadow-xs'
-                            : 'text-[#6E6E73] hover:text-[#1D1D1F]'
-                        }`}
-                      >
-                        <Icon className="h-3.5 w-3.5" />
-                      </button>
-                    ))}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5 space-y-3">
+                  <div>
+                    <span className="text-xs font-semibold text-[#1D1D1F]">Text Color</span>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {TEXT_COLOR_SWATCHES.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          aria-label={`Color ${hex}`}
+                          onClick={() => onUpdate(active.id, { color: hex })}
+                          style={{ backgroundColor: hex }}
+                          className={`h-7 w-7 rounded-full border transition-transform hover:scale-110 cursor-pointer ${
+                            active.color.toLowerCase() === hex.toLowerCase()
+                              ? 'ring-2 ring-[#0071E3] ring-offset-2 border-black/20'
+                              : 'border-black/15'
+                          }`}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        aria-label="Custom text color"
+                        value={active.color}
+                        onChange={(e) => onUpdate(active.id, { color: e.target.value })}
+                        className="h-7 w-7 cursor-pointer rounded-full border border-black/15 bg-transparent p-0"
+                      />
+                    </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onUpdate(active.id, { uppercase: !active.uppercase })}
-                    className={`h-7 rounded-lg px-2.5 text-[11px] font-semibold cursor-pointer ${
-                      active.uppercase
-                        ? 'bg-[#1D1D1F] text-white'
-                        : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
-                    }`}
-                  >
-                    AA Uppercase
-                  </button>
+                  <div>
+                    <span className="block text-xs font-semibold text-[#1D1D1F]">Background Box</span>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {TEXT_BG_SWATCHES.map((bg) => {
+                        const isMatch =
+                          (bg.opacity === 0 && active.bgOpacity === 0) ||
+                          (bg.opacity > 0 &&
+                            active.bgOpacity > 0 &&
+                            active.bgColor.toLowerCase() === bg.color.toLowerCase());
+                        return (
+                          <button
+                            key={bg.label}
+                            type="button"
+                            onClick={() =>
+                              onUpdate(active.id, { bgColor: bg.color, bgOpacity: bg.opacity })
+                            }
+                            className={`h-7 rounded-lg border px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                              isMatch
+                                ? 'border-[#0071E3] bg-[#0071E3] text-white'
+                                : 'border-black/[0.08] bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+                            }`}
+                          >
+                            {bg.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onUpdate(active.id, { x: 50, y: 50, rotation: 0 })}
-                    className="h-7 rounded-lg bg-[#F5F5F7] px-2.5 text-[11px] font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
-                  >
-                    Center
-                  </button>
+                  <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    <label className="flex flex-col gap-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="font-medium text-[#6E6E73]">Bg Opacity</span>
+                        <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                          {Math.round(active.bgOpacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={Math.round(active.bgOpacity * 100)}
+                        onChange={(e) =>
+                          onUpdate(active.id, { bgOpacity: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-[#0071E3]"
+                      />
+                    </label>
+
+                    <label className="flex flex-col gap-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="font-medium text-[#6E6E73]">Corners</span>
+                        <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                          {active.borderRadius ?? 12}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={36}
+                        value={active.borderRadius ?? 12}
+                        onChange={(e) =>
+                          onUpdate(active.id, { borderRadius: Number(e.target.value) })
+                        }
+                        className="w-full accent-[#0071E3]"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2.5 rounded-2xl border border-black/[0.08] bg-white p-3.5">
+                  <label className="flex flex-col gap-1">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="font-medium text-[#6E6E73]">Font Size</span>
+                      <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                        {active.fontSize}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={20}
+                      max={110}
+                      value={active.fontSize}
+                      onChange={(e) => onUpdate(active.id, { fontSize: Number(e.target.value) })}
+                      className="w-full accent-[#0071E3]"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="flex flex-col gap-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="font-medium text-[#6E6E73]">Scale</span>
+                        <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                          {active.scale.toFixed(2)}×
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={3}
+                        step={0.05}
+                        value={active.scale}
+                        onChange={(e) => onUpdate(active.id, { scale: Number(e.target.value) })}
+                        className="w-full accent-[#0071E3]"
+                      />
+                    </label>
+
+                    <label className="flex flex-col gap-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="font-medium text-[#6E6E73]">Tracking</span>
+                        <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                          {(active.letterSpacing ?? 0).toFixed(2)}em
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-0.05}
+                        max={0.22}
+                        step={0.01}
+                        value={active.letterSpacing ?? 0}
+                        onChange={(e) =>
+                          onUpdate(active.id, { letterSpacing: Number(e.target.value) })
+                        }
+                        className="w-full accent-[#0071E3]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="flex flex-col gap-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="font-medium text-[#6E6E73]">Outline</span>
+                        <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                          {active.strokeWidth}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={8}
+                        step={1}
+                        value={active.strokeWidth}
+                        onChange={(e) =>
+                          onUpdate(active.id, { strokeWidth: Number(e.target.value) })
+                        }
+                        className="w-full accent-[#0071E3]"
+                      />
+                    </label>
+
+                    <label className="flex flex-col gap-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="font-medium text-[#6E6E73]">Shadow</span>
+                        <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                          {Math.round((active.shadowIntensity ?? 1) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={200}
+                        step={10}
+                        value={Math.round((active.shadowIntensity ?? 1) * 100)}
+                        onChange={(e) =>
+                          onUpdate(active.id, { shadowIntensity: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-[#0071E3]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <div className="inline-flex rounded-lg bg-[#F5F5F7] p-0.5">
+                      {(
+                        [
+                          { id: 'left', Icon: AlignLeft },
+                          { id: 'center', Icon: AlignCenter },
+                          { id: 'right', Icon: AlignRight },
+                        ] as const
+                      ).map(({ id, Icon }) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-label={`Align ${id}`}
+                          onClick={() => onUpdate(active.id, { align: id })}
+                          className={`flex h-7 w-8 items-center justify-center rounded-md cursor-pointer ${
+                            active.align === id
+                              ? 'bg-white text-[#0071E3] shadow-xs'
+                              : 'text-[#6E6E73] hover:text-[#1D1D1F]'
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5" />
+                        </button>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onUpdate(active.id, { uppercase: !active.uppercase })}
+                      className={`h-7 rounded-lg px-2.5 text-[11px] font-semibold cursor-pointer ${
+                        active.uppercase
+                          ? 'bg-[#1D1D1F] text-white'
+                          : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+                      }`}
+                    >
+                      AA Uppercase
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onUpdate(active.id, { x: 50, y: 50, rotation: 0 })}
+                      className="h-7 rounded-lg bg-[#F5F5F7] px-2.5 text-[11px] font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
+                    >
+                      Center
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -359,45 +464,90 @@ export const TextOverlayPanel: React.FC<TextOverlayPanelProps> = ({
             </div>
           )}
 
-          {/* Sub-tab 3: Continuous Live Animated Preview Cards */}
+          {/* Sub-tab 3: Smooth Extended Animation Controls + Live Preview Cards */}
           {subTab === 'animation' && (
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-6">
-              {TEXT_ANIMATION_OPTIONS.map((opt) => {
-                const selected = active.animation === opt.id;
-                const animated = opt.id !== 'none';
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    data-testid={`text-anim-${opt.id}`}
-                    data-animated={animated ? 'true' : 'false'}
-                    onClick={() => onUpdate(active.id, { animation: opt.id })}
-                    className={`flex flex-col overflow-hidden rounded-2xl border text-left transition-all cursor-pointer ${
-                      selected
-                        ? 'border-[#0071E3] ring-2 ring-[#0071E3]/25'
-                        : 'border-black/[0.08] bg-white hover:border-black/25'
-                    }`}
-                  >
-                    <div className="preview-loop-host flex h-12 w-full items-center justify-center overflow-hidden bg-[#111114] px-2">
-                      <span
-                        className={`text-xs font-bold text-white ${opt.previewClass}`}
-                        style={{ fontFamily: active.fontFamily }}
-                      >
-                        Clip Text
-                      </span>
-                    </div>
-                    <div className="bg-white px-2.5 py-1.5">
-                      <span className="block truncate text-[11px] font-semibold text-[#1D1D1F]">
-                        {opt.label}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
+            <div className="flex flex-col gap-3">
+              {/* Duration & Continuous Motion Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/[0.08] bg-white p-3">
+                <label className="flex flex-1 min-w-[180px] flex-col gap-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="font-semibold text-[#1D1D1F]">Animation Duration</span>
+                    <span className="font-mono-tabular font-semibold text-[#0071E3]">
+                      {(active.animationDuration ?? 1.2).toFixed(1)}s
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    data-testid="text-anim-duration-slider"
+                    min={0.5}
+                    max={3.0}
+                    step={0.1}
+                    value={active.animationDuration ?? 1.2}
+                    onChange={(e) =>
+                      onUpdate(active.id, { animationDuration: Number(e.target.value) })
+                    }
+                    className="w-full accent-[#0071E3]"
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  data-testid="text-anim-loop-toggle"
+                  onClick={() =>
+                    onUpdate(active.id, { animationLoop: active.animationLoop === false })
+                  }
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                    active.animationLoop !== false
+                      ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
+                      : 'border-black/[0.08] bg-[#F5F5F7] text-[#6E6E73]'
+                  }`}
+                >
+                  <Repeat className="h-3.5 w-3.5" />
+                  <span>Continuous Motion: {active.animationLoop !== false ? 'ON' : 'OFF'}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-6">
+                {TEXT_ANIMATION_OPTIONS.map((opt) => {
+                  const selected = active.animation === opt.id;
+                  const animated = opt.id !== 'none';
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`text-anim-${opt.id}`}
+                      data-animated={animated ? 'true' : 'false'}
+                      onClick={() => onUpdate(active.id, { animation: opt.id })}
+                      className={`flex flex-col overflow-hidden rounded-2xl border text-left transition-all cursor-pointer ${
+                        selected
+                          ? 'border-[#0071E3] ring-2 ring-[#0071E3]/25'
+                          : 'border-black/[0.08] bg-white hover:border-black/25'
+                      }`}
+                    >
+                      <div className="preview-loop-host flex h-12 w-full items-center justify-center overflow-hidden bg-[#111114] px-2">
+                        <span
+                          className={`text-xs font-bold text-white ${opt.previewClass}`}
+                          style={{
+                            fontFamily: active.fontFamily,
+                            ['--text-anim-dur' as string]: '1400ms',
+                          }}
+                        >
+                          Clip Text
+                        </span>
+                      </div>
+                      <div className="bg-white px-2.5 py-1.5">
+                        <span className="block truncate text-[11px] font-semibold text-[#1D1D1F]">
+                          {opt.label}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
-          {/* Sub-tab 4: Timeline Visibility Window (default: full video) */}
+          {/* Sub-tab 4: Timeline Visibility Window */}
           {subTab === 'timing' && (
             <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5">
               <div className="flex items-center justify-between">

@@ -1,3 +1,5 @@
+import type { ExportQuality } from '../types/studio';
+
 export interface FfmpegResourceProfile {
   isLowResource: boolean;
   totalMemMb: number;
@@ -90,41 +92,75 @@ export function sanitizeJobId(raw: unknown): string | null {
   return trimmed;
 }
 
+export function sanitizeExportQuality(raw: unknown): ExportQuality {
+  if (raw === '720p' || raw === '480p' || raw === '1080p') {
+    return raw;
+  }
+  return '1080p';
+}
+
+export interface QueuePositionSnapshot {
+  waiting: boolean;
+  position: number;
+  total: number;
+}
+
 export class AsyncTaskQueue {
   private readonly maxConcurrency: number;
-  private running = 0;
-  private readonly waiting: Array<() => void> = [];
+  private readonly activeIds = new Set<string>();
+  private readonly waiting: Array<{ id: string; start: () => void }> = [];
+  private seq = 0;
 
   constructor(maxConcurrency = 1) {
     this.maxConcurrency = Math.max(1, Math.floor(maxConcurrency));
   }
 
   get activeCount(): number {
-    return this.running;
+    return this.activeIds.size;
   }
 
   get pendingCount(): number {
     return this.waiting.length;
   }
 
+  get totalCount(): number {
+    return this.activeIds.size + this.waiting.length;
+  }
+
+  getQueuePosition(taskId: string): QueuePositionSnapshot | null {
+    const total = this.totalCount;
+    if (this.activeIds.has(taskId)) {
+      return { waiting: false, position: 1, total: Math.max(1, total) };
+    }
+    const idx = this.waiting.findIndex((item) => item.id === taskId);
+    if (idx === -1) return null;
+    const position = this.activeIds.size + idx + 1;
+    return { waiting: true, position, total: Math.max(position, total) };
+  }
+
   enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const id = `task-${++this.seq}`;
+    return this.enqueueWithId(id, task);
+  }
+
+  enqueueWithId<T>(taskId: string, task: () => Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const start = () => {
-        this.running += 1;
+        this.activeIds.add(taskId);
         Promise.resolve()
           .then(task)
           .then(resolve, reject)
           .finally(() => {
-            this.running = Math.max(0, this.running - 1);
+            this.activeIds.delete(taskId);
             const next = this.waiting.shift();
-            if (next) next();
+            if (next) next.start();
           });
       };
 
-      if (this.running < this.maxConcurrency) {
+      if (this.activeIds.size < this.maxConcurrency) {
         start();
       } else {
-        this.waiting.push(start);
+        this.waiting.push({ id: taskId, start });
       }
     });
   }

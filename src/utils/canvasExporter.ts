@@ -10,10 +10,13 @@ import type {
   CaptionSegment,
   CaptionStylePreset,
   ExportSettings,
+  OverlayMediaClip,
+  QueueStatusInfo,
   TextOverlayItem,
   VideoEditSettings,
   VideoFilterPreset,
   VideoTimelineClip,
+  WatermarkSettings,
 } from '../types/studio';
 import { computeExportDimensions, getActiveCaptionState } from './captionTiming';
 import {
@@ -165,9 +168,11 @@ export function drawCaptionOnCanvas(
   const anchorY = (height * position.offsetY) / 100;
   const boxY = Math.max(24, Math.min(height - blockHeight - 24, anchorY - blockHeight / 2));
 
-  let boxX = (width - blockWidth) / 2;
-  if (position.align === 'left') boxX = width * 0.06;
-  if (position.align === 'right') boxX = width * 0.94 - blockWidth;
+  const anchorX = (width * (position.offsetX ?? 50)) / 100;
+  let boxX = anchorX - blockWidth / 2;
+  if (position.align === 'left' && (position.offsetX ?? 50) === 50) boxX = width * 0.06;
+  if (position.align === 'right' && (position.offsetX ?? 50) === 50) boxX = width * 0.94 - blockWidth;
+  boxX = Math.max(16, Math.min(width - blockWidth - 16, boxX));
 
   const bgColor = overrides.bgColorOverride ?? style.bgColor;
   const bgOpacity = overrides.bgOpacityOverride ?? style.bgOpacity;
@@ -474,9 +479,12 @@ export function drawTextOverlaysOnCanvas(
     if (timelineTime < item.start - 0.02 || timelineTime > item.end + 0.02) continue;
     const rawText = item.uppercase ? item.text.toUpperCase() : item.text;
     const elapsed = Math.max(0, timelineTime - item.start);
+    const animDur = Math.max(0.5, Math.min(3.5, item.animationDuration ?? 1.2));
+    const continuousLoop = item.animationLoop ?? true;
+
     let text = rawText;
     if (item.animation === 'typewriter') {
-      const revealDur = Math.min(1.6, Math.max(0.4, (item.end - item.start) * 0.6));
+      const revealDur = Math.max(animDur, Math.min(2.8, (item.end - item.start) * 0.65));
       const chars = Math.max(1, Math.ceil((elapsed / revealDur) * rawText.length));
       text = rawText.slice(0, chars);
     }
@@ -485,36 +493,79 @@ export function drawTextOverlaysOnCanvas(
     let animAlpha = 1;
     let animScale = 1;
     let animDy = 0;
+    let animDx = 0;
+    const easeOut = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
 
-    if (item.animation === 'fade' && elapsed < 0.25) {
-      animAlpha = elapsed / 0.25;
-    } else if (item.animation === 'pop' && elapsed < 0.25) {
-      const t = elapsed / 0.25;
-      animScale = t < 0.65 ? 0.72 + (t / 0.65) * 0.36 : 1.08 - ((t - 0.65) / 0.35) * 0.08;
-      animAlpha = Math.min(1, t * 1.3);
-    } else if (item.animation === 'slide-up' && elapsed < 0.25) {
-      const t = elapsed / 0.25;
-      animDy = (1 - t) * 26 * scaleFactor;
-      animAlpha = t;
-    } else if (item.animation === 'slide-down' && elapsed < 0.25) {
-      const t = elapsed / 0.25;
-      animDy = -(1 - t) * 26 * scaleFactor;
-      animAlpha = t;
-    } else if (item.animation === 'zoom-in' && elapsed < 0.22) {
-      const t = elapsed / 0.22;
-      animScale = 0.75 + 0.25 * t;
-      animAlpha = t;
-    } else if (item.animation === 'bounce' && elapsed < 0.3) {
-      const t = elapsed / 0.3;
-      animDy = -Math.abs(Math.sin(t * Math.PI * 2)) * 18 * scaleFactor * (1 - t);
-    } else if (item.animation === 'glitch' && elapsed < 0.3) {
-      animAlpha = elapsed < 0.08 ? 0.35 : elapsed < 0.16 ? 1 : elapsed < 0.22 ? 0.55 : 1;
+    if (item.animation === 'fade') {
+      if (elapsed < animDur) {
+        const t = easeOut(elapsed / animDur);
+        animAlpha = t;
+        animScale = 0.96 + 0.04 * t;
+      } else if (continuousLoop) {
+        animAlpha = 0.88 + 0.12 * Math.cos((elapsed - animDur) * 2.1);
+      }
+    } else if (item.animation === 'pop') {
+      if (elapsed < animDur) {
+        const t = elapsed / animDur;
+        animScale =
+          t < 0.55
+            ? 0.55 + (t / 0.55) * 0.55
+            : t < 0.82
+            ? 1.1 - ((t - 0.55) / 0.27) * 0.13
+            : 0.97 + ((t - 0.82) / 0.18) * 0.03;
+        animAlpha = Math.min(1, t * 2.2);
+      } else if (continuousLoop) {
+        animScale = 1 + Math.sin((elapsed - animDur) * 2.4) * 0.025;
+      }
+    } else if (item.animation === 'slide-up') {
+      if (elapsed < animDur) {
+        const t = easeOut(elapsed / animDur);
+        animDy = (1 - t) * 42 * scaleFactor;
+        animAlpha = Math.min(1, (elapsed / animDur) * 1.4);
+      } else if (continuousLoop) {
+        animDy = Math.sin((elapsed - animDur) * 2.1) * 5 * scaleFactor;
+      }
+    } else if (item.animation === 'slide-down') {
+      if (elapsed < animDur) {
+        const t = easeOut(elapsed / animDur);
+        animDy = -(1 - t) * 42 * scaleFactor;
+        animAlpha = Math.min(1, (elapsed / animDur) * 1.4);
+      } else if (continuousLoop) {
+        animDy = Math.sin((elapsed - animDur) * 2.1) * 5 * scaleFactor;
+      }
+    } else if (item.animation === 'zoom-in') {
+      if (elapsed < animDur) {
+        const t = easeOut(elapsed / animDur);
+        animScale = 0.65 + 0.35 * t;
+        animAlpha = Math.min(1, (elapsed / animDur) * 1.5);
+      } else if (continuousLoop) {
+        animScale = 1 + Math.sin((elapsed - animDur) * 1.9) * 0.03;
+      }
+    } else if (item.animation === 'bounce') {
+      if (elapsed < animDur) {
+        const t = elapsed / animDur;
+        animDy = -Math.abs(Math.sin(t * Math.PI * 2.5)) * 28 * scaleFactor * (1 - t * 0.75);
+        animAlpha = Math.min(1, t * 2.4);
+      } else if (continuousLoop) {
+        animDy = -Math.abs(Math.sin((elapsed - animDur) * 2.4)) * 7 * scaleFactor;
+      }
+    } else if (item.animation === 'glitch') {
+      if (elapsed < animDur) {
+        const phase = (elapsed / animDur) * 5;
+        animDx = Math.sin(phase * Math.PI * 2) * 8 * scaleFactor * (1 - elapsed / animDur);
+        animAlpha = Math.sin(phase * 9) > -0.4 ? 1 : 0.55;
+      } else if (continuousLoop) {
+        const cycle = (elapsed - animDur) % 3.2;
+        if (cycle > 2.95) {
+          animDx = (cycle > 3.07 ? -4 : 4) * scaleFactor;
+        }
+      }
     }
 
     const fontSize = Math.round(item.fontSize * scaleFactor);
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, item.opacity * animAlpha));
-    const cx = (item.x / 100) * width;
+    const cx = (item.x / 100) * width + animDx;
     const cy = (item.y / 100) * height + animDy;
     ctx.translate(cx, cy);
     if (item.rotation !== 0) ctx.rotate((item.rotation * Math.PI) / 180);
@@ -531,10 +582,12 @@ export function drawTextOverlaysOnCanvas(
     const padY = item.bgOpacity > 0.01 ? 10 * scaleFactor : 4 * scaleFactor;
     const boxW = maxW + padX * 2;
     const boxH = lines.length * lineH + padY * 2;
+    const boxRadius = (item.borderRadius ?? 12) * scaleFactor;
+    const shadowStrength = item.shadowIntensity ?? 1;
 
     if (item.bgOpacity > 0.01) {
       ctx.fillStyle = hexToRgba(item.bgColor, item.bgOpacity);
-      roundRectPath(ctx, -boxW / 2, -boxH / 2, boxW, boxH, 12 * scaleFactor);
+      roundRectPath(ctx, -boxW / 2, -boxH / 2, boxW, boxH, boxRadius);
       ctx.fill();
     }
 
@@ -542,10 +595,10 @@ export function drawTextOverlaysOnCanvas(
 
     lines.forEach((line, idx) => {
       const ly = -((lines.length - 1) * lineH) / 2 + idx * lineH;
-      if (item.bgOpacity <= 0.05) {
-        ctx.shadowColor = 'rgba(0,0,0,0.75)';
-        ctx.shadowBlur = 10 * scaleFactor;
-        ctx.shadowOffsetY = 2 * scaleFactor;
+      if (shadowStrength > 0.05) {
+        ctx.shadowColor = `rgba(0,0,0,${Math.min(0.85, 0.72 * shadowStrength)})`;
+        ctx.shadowBlur = 12 * shadowStrength * scaleFactor;
+        ctx.shadowOffsetY = 2.5 * shadowStrength * scaleFactor;
       }
       if (item.strokeWidth > 0) {
         ctx.strokeStyle = item.strokeColor;
@@ -561,10 +614,77 @@ export function drawTextOverlaysOnCanvas(
   }
 }
 
+export function drawWatermarkOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  watermark?: WatermarkSettings
+) {
+  if (!watermark || !watermark.enabled) return;
+  const scaleFactor = Math.min(width, height) / 1080;
+  const s = Math.max(0.5, Math.min(2.2, watermark.scale)) * scaleFactor;
+  const cx = (watermark.x / 100) * width;
+  const cy = (watermark.y / 100) * height;
+
+  const iconSize = 42 * s;
+  const fontSize = Math.round(28 * s);
+  const gap = 10 * s;
+
+  ctx.save();
+  ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, sans-serif`;
+  const textW = ctx.measureText('ClipStudio').width;
+  const totalW = iconSize + gap + textW;
+  const startX = cx - totalW / 2;
+
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+  ctx.shadowBlur = 14 * s;
+  ctx.shadowOffsetY = 2 * s;
+
+  // Draw folded ClipStudio play emblem matching ClipStudioLogo SVG
+  ctx.save();
+  ctx.translate(startX, cy - iconSize / 2);
+  const u = iconSize / 64;
+  ctx.scale(u, u);
+
+  // Back ribbon
+  const backGrad = ctx.createLinearGradient(12, 8, 56, 36);
+  backGrad.addColorStop(0, '#38BDF8');
+  backGrad.addColorStop(1, '#0284C7');
+  ctx.fillStyle = backGrad;
+  ctx.beginPath();
+  ctx.moveTo(14, 10);
+  ctx.lineTo(54, 32);
+  ctx.lineTo(28, 36);
+  ctx.lineTo(14, 24);
+  ctx.closePath();
+  ctx.fill();
+
+  // Front ribbon
+  const frontGrad = ctx.createLinearGradient(12, 24, 54, 56);
+  frontGrad.addColorStop(0, '#0071E3');
+  frontGrad.addColorStop(1, '#004BB5');
+  ctx.fillStyle = frontGrad;
+  ctx.beginPath();
+  ctx.moveTo(14, 24);
+  ctx.lineTo(54, 32);
+  ctx.lineTo(14, 54);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // Draw crisp white ClipStudio wordmark
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillText('ClipStudio', startX + iconSize + gap, cy + 1 * s);
+  ctx.restore();
+}
+
 export interface ExportProgressInfo {
   phase: 'preparing' | 'rendering' | 'encoding' | 'done';
   progressPct: number;
   message: string;
+  queue?: QueueStatusInfo | null;
 }
 
 export async function exportClipWithSubtitles(params: {
@@ -576,7 +696,9 @@ export async function exportClipWithSubtitles(params: {
   startTime: number;
   endTime: number;
   timelineClips?: VideoTimelineClip[];
+  overlayMediaClips?: OverlayMediaClip[];
   textOverlays?: TextOverlayItem[];
+  watermark?: WatermarkSettings;
   segments: CaptionSegment[];
   style: CaptionStylePreset;
   position: CaptionPosition;
@@ -596,7 +718,9 @@ export async function exportClipWithSubtitles(params: {
     startTime,
     endTime,
     timelineClips,
+    overlayMediaClips = [],
     textOverlays = [],
+    watermark,
     segments,
     style,
     position,
@@ -683,6 +807,53 @@ export async function exportClipWithSubtitles(params: {
       canvas.height = renderH;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas 2D unavailable');
+
+      // Preload overlay media elements (images / videos) for smooth frame compositing
+      const overlayElements = new Map<string, HTMLImageElement | HTMLVideoElement>();
+      await Promise.all(
+        overlayMediaClips.map(async (clip) => {
+          try {
+            if (clip.kind === 'image') {
+              const img = new Image();
+              img.crossOrigin = 'anonymous';
+              img.src = clip.url;
+              await new Promise<void>((res) => {
+                const t = setTimeout(res, 4000);
+                img.onload = () => {
+                  clearTimeout(t);
+                  res();
+                };
+                img.onerror = () => {
+                  clearTimeout(t);
+                  res();
+                };
+              });
+              if (img.naturalWidth > 0) overlayElements.set(clip.id, img);
+            } else {
+              const ov = document.createElement('video');
+              ov.crossOrigin = 'anonymous';
+              ov.src = clip.url;
+              ov.muted = true;
+              ov.playsInline = true;
+              ov.preload = 'auto';
+              await new Promise<void>((res) => {
+                const t = setTimeout(res, 5000);
+                ov.onloadeddata = () => {
+                  clearTimeout(t);
+                  res();
+                };
+                ov.onerror = () => {
+                  clearTimeout(t);
+                  res();
+                };
+              });
+              if (ov.readyState >= 2) overlayElements.set(clip.id, ov);
+            }
+          } catch {
+            // Ignore failed overlay asset preload
+          }
+        })
+      );
 
       const canvasStream = canvas.captureStream(settings.fps);
 
@@ -912,6 +1083,49 @@ export async function exportClipWithSubtitles(params: {
 
             ctx.restore();
 
+            // Render Overlay Media Clips (Images / Secondary Videos)
+            for (const oClip of overlayMediaClips) {
+              if (timelineT < oClip.start - 0.02 || timelineT > oClip.end + 0.02) continue;
+              const el = overlayElements.get(oClip.id);
+              if (!el) continue;
+              if (el instanceof HTMLVideoElement) {
+                const targetSrcT = Math.max(0, oClip.sourceOffset + (timelineT - oClip.start));
+                if (Math.abs(el.currentTime - targetSrcT) > 0.3) {
+                  try {
+                    el.currentTime = targetSrcT;
+                  } catch {
+                    // Ignore seek errors
+                  }
+                }
+                if (el.paused && el.readyState >= 2) {
+                  void el.play().catch(() => {});
+                }
+              }
+              const ew = el instanceof HTMLVideoElement ? el.videoWidth || 640 : el.naturalWidth || 640;
+              const eh = el instanceof HTMLVideoElement ? el.videoHeight || 360 : el.naturalHeight || 360;
+              ctx.save();
+              ctx.globalAlpha = Math.max(0, Math.min(1, oClip.opacity));
+              if (oClip.fitMode === 'cover') {
+                const s = Math.max(renderW / ew, renderH / eh);
+                const dw = ew * s;
+                const dh = eh * s;
+                ctx.drawImage(el, (renderW - dw) / 2, (renderH - dh) / 2, dw, dh);
+              } else {
+                const boxW = renderW * Math.max(0.18, Math.min(1, oClip.widthPct / 100));
+                const boxH = boxW * (10 / 16);
+                const bx = (oClip.x / 100) * renderW - boxW / 2;
+                const by = (oClip.y / 100) * renderH - boxH / 2;
+                const r = (oClip.borderRadius ?? 12) * (Math.min(renderW, renderH) / 1080);
+                roundRectPath(ctx, bx, by, boxW, boxH, r);
+                ctx.clip();
+                const s = Math.max(boxW / ew, boxH / eh);
+                const dw = ew * s;
+                const dh = eh * s;
+                ctx.drawImage(el, bx + (boxW - dw) / 2, by + (boxH - dh) / 2, dw, dh);
+              }
+              ctx.restore();
+            }
+
             // Render custom Text Overlays
             drawTextOverlaysOnCanvas(ctx, renderW, renderH, textOverlays, timelineT);
 
@@ -928,6 +1142,9 @@ export async function exportClipWithSubtitles(params: {
                 overrides
               );
             }
+
+            // Render ClipStudio Watermark (when enabled)
+            drawWatermarkOnCanvas(ctx, renderW, renderH, watermark);
 
             const pct = Math.min(68, Math.round(10 + (timelineT / totalTimelineDuration) * 58));
             onProgress({
@@ -1054,6 +1271,9 @@ export async function exportClipWithSubtitles(params: {
             progressPct?: number;
             message?: string;
             audioStatus?: 'included' | 'missing';
+            queueWaiting?: boolean;
+            queuePosition?: number;
+            queueTotal?: number;
             error?: string;
           };
 
@@ -1066,6 +1286,7 @@ export async function exportClipWithSubtitles(params: {
               phase: 'encoding',
               progressPct: 98,
               message: 'Downloading rendered video...',
+              queue: null,
             });
             const dlRes = await fetch(`/api/export/download/${encodeURIComponent(jobId)}`);
             if (!dlRes.ok) {
@@ -1080,13 +1301,21 @@ export async function exportClipWithSubtitles(params: {
             return { blob: outBlob, audioStatus };
           }
 
-          pct = Math.min(96, Math.max(pct + 1, stData.progressPct ?? pct));
+          const queueInfo: QueueStatusInfo | null = stData.queueWaiting
+            ? {
+                waiting: true,
+                position: Math.max(1, stData.queuePosition ?? 1),
+                total: Math.max(1, stData.queueTotal ?? 1),
+              }
+            : null;
+          pct = queueInfo ? pct : Math.min(96, Math.max(pct + 1, stData.progressPct ?? pct));
           onProgress({
             phase: 'encoding',
             progressPct: pct,
             message:
               stData.message ||
               `Encoding ${settings.format.toUpperCase()} (${settings.quality}) with audio...`,
+            queue: queueInfo,
           });
         }
       };
@@ -1113,12 +1342,34 @@ export async function exportClipWithSubtitles(params: {
       }
 
       if (res.status === 202) {
-        const jobData = (await res.json().catch(() => ({}))) as { jobId?: string };
+        const jobData = (await res.json().catch(() => ({}))) as {
+          jobId?: string;
+          queueWaiting?: boolean;
+          queuePosition?: number;
+          queueTotal?: number;
+        };
         if (!jobData.jobId) {
           throw new Error('Server did not return an export job ID.');
         }
+        if (jobData.queueWaiting) {
+          onProgress({
+            phase: 'encoding',
+            progressPct: 84,
+            message: 'Waiting in queue...',
+            queue: {
+              waiting: true,
+              position: Math.max(1, jobData.queuePosition ?? 1),
+              total: Math.max(1, jobData.queueTotal ?? 1),
+            },
+          });
+        }
         const { blob: outBlob, audioStatus } = await pollAndDownloadExportJob(jobData.jobId, 84);
-        onProgress({ phase: 'done', progressPct: 100, message: 'Your video is ready to download!' });
+        onProgress({
+          phase: 'done',
+          progressPct: 100,
+          message: 'Your video is ready to download!',
+          queue: null,
+        });
         return { blob: outBlob, filename, audioStatus };
       }
 
@@ -1178,9 +1429,26 @@ export async function exportClipWithSubtitles(params: {
   }
 
   if (serverRes.status === 202) {
-    const jobData = (await serverRes.json().catch(() => ({}))) as { jobId?: string };
+    const jobData = (await serverRes.json().catch(() => ({}))) as {
+      jobId?: string;
+      queueWaiting?: boolean;
+      queuePosition?: number;
+      queueTotal?: number;
+    };
     if (!jobData.jobId) {
       throw new Error('Server did not return an export job ID.');
+    }
+    if (jobData.queueWaiting) {
+      onProgress({
+        phase: 'encoding',
+        progressPct: 55,
+        message: 'Waiting in queue...',
+        queue: {
+          waiting: true,
+          position: Math.max(1, jobData.queuePosition ?? 1),
+          total: Math.max(1, jobData.queueTotal ?? 1),
+        },
+      });
     }
     const startedAt = Date.now();
     let netErrors = 0;
@@ -1211,6 +1479,9 @@ export async function exportClipWithSubtitles(params: {
         progressPct?: number;
         message?: string;
         audioStatus?: 'included' | 'missing';
+        queueWaiting?: boolean;
+        queuePosition?: number;
+        queueTotal?: number;
         error?: string;
       };
       if (!stRes.ok || stData.status === 'error') {
@@ -1227,14 +1498,27 @@ export async function exportClipWithSubtitles(params: {
             ? 'missing'
             : 'included';
         const outBlob = await dlRes.blob();
-        onProgress({ phase: 'done', progressPct: 100, message: 'Your video is ready to download!' });
+        onProgress({
+          phase: 'done',
+          progressPct: 100,
+          message: 'Your video is ready to download!',
+          queue: null,
+        });
         return { blob: outBlob, filename, audioStatus };
       }
-      pct = Math.min(96, Math.max(pct + 2, stData.progressPct ?? pct));
+      const queueInfo: QueueStatusInfo | null = stData.queueWaiting
+        ? {
+            waiting: true,
+            position: Math.max(1, stData.queuePosition ?? 1),
+            total: Math.max(1, stData.queueTotal ?? 1),
+          }
+        : null;
+      pct = queueInfo ? pct : Math.min(96, Math.max(pct + 2, stData.progressPct ?? pct));
       onProgress({
         phase: 'encoding',
         progressPct: pct,
         message: stData.message || `Server FFmpeg render (${settings.format.toUpperCase()} · ${settings.quality})...`,
+        queue: queueInfo,
       });
     }
   }

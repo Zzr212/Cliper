@@ -31,7 +31,6 @@ interface FullscreenExportModalProps {
 }
 
 const QUALITIES: { id: ExportQuality; label: string; desc: string }[] = [
-  { id: '2160p', label: '4K Ultra HD', desc: 'Maximum clarity (2160p)' },
   { id: '1080p', label: 'Full HD', desc: 'Recommended for social (1080p)' },
   { id: '720p', label: 'HD Ready', desc: 'Faster export & smaller file (720p)' },
   { id: '480p', label: 'Compact', desc: 'Fastest preview export (480p)' },
@@ -64,10 +63,13 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
   if (!isOpen) return null;
 
   const dims = computeExportDimensions(settings.platform, settings.quality);
+  const isQueued = Boolean(progress?.queue?.waiting);
   const pct = progress?.progressPct ?? 8;
   const ringRadius = 48;
   const ringCircumference = 2 * Math.PI * ringRadius;
-  const strokeOffset = ringCircumference * (1 - pct / 100);
+  const strokeOffset = isQueued
+    ? ringCircumference * 0.72
+    : ringCircumference * (1 - pct / 100);
 
   return (
     <div
@@ -102,44 +104,73 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
         {exporting ? (
           <div
             data-testid="export-loading-animation"
-            className="mx-auto flex min-h-[65vh] max-w-md flex-col items-center justify-center text-center"
+            className="mx-auto flex min-h-[calc(100dvh-7rem)] max-w-md flex-col items-center justify-between text-center"
           >
-            <div className="relative flex h-36 w-36 items-center justify-center">
-              <svg className="h-36 w-36 -rotate-90" viewBox="0 0 108 108" aria-hidden="true">
-                <circle
-                  cx="54"
-                  cy="54"
-                  r={ringRadius}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="4"
-                  className="text-black/[0.08]"
-                />
-                <circle
-                  cx="54"
-                  cy="54"
-                  r={ringRadius}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="5"
-                  strokeLinecap="round"
-                  strokeDasharray={ringCircumference}
-                  strokeDashoffset={strokeOffset}
-                  className="text-[#0071E3] transition-all duration-300"
-                />
-              </svg>
+            <div />
+            <div className="flex flex-col items-center">
+              <div className="relative flex h-36 w-36 items-center justify-center">
+                <svg
+                  className={`h-36 w-36 ${isQueued ? 'animate-spin' : '-rotate-90'}`}
+                  style={isQueued ? { animationDuration: '2.4s' } : undefined}
+                  viewBox="0 0 108 108"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="54"
+                    cy="54"
+                    r={ringRadius}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="4"
+                    className="text-black/[0.08]"
+                  />
+                  <circle
+                    cx="54"
+                    cy="54"
+                    r={ringRadius}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="5"
+                    strokeLinecap="round"
+                    strokeDasharray={ringCircumference}
+                    strokeDashoffset={strokeOffset}
+                    className="text-[#0071E3] transition-all duration-300"
+                  />
+                </svg>
 
-              <div className="absolute inset-0 flex items-center justify-center">
-                <ClipStudioLogo size={60} />
+                <div className="absolute inset-0 flex items-center justify-center">
+                  <ClipStudioLogo size={60} />
+                </div>
               </div>
+
+              {isQueued && progress?.queue ? (
+                <div data-testid="export-queue-indicator" className="mt-6 flex flex-col items-center">
+                  <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#6E6E73]">
+                    Queue
+                  </p>
+                  <p className="mt-1.5 font-mono-tabular text-3xl font-bold tracking-tight text-[#1D1D1F]">
+                    {progress.queue.position}/{progress.queue.total}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <p className="mt-6 font-mono-tabular text-3xl font-bold">{pct}%</p>
+                  <p className="mt-2 font-ui text-base font-semibold">
+                    {progress?.message || 'Rendering and encoding your clip...'}
+                  </p>
+                  <p className="mt-1 text-xs text-[#6E6E73]">
+                    {dims.width} × {dims.height} px · {settings.format.toUpperCase()} · {settings.fps} fps
+                  </p>
+                </>
+              )}
             </div>
 
-            <p className="mt-6 font-mono-tabular text-3xl font-bold">{pct}%</p>
-            <p className="mt-2 font-ui text-base font-semibold">
-              {progress?.message || 'Rendering and encoding your clip...'}
-            </p>
-            <p className="mt-1 text-xs text-[#6E6E73]">
-              {dims.width} × {dims.height} px · {settings.format.toUpperCase()} · {settings.fps} fps
+            <p
+              data-testid="export-wait-disclaimer"
+              className="pb-2 text-[11px] text-[#86868B]"
+            >
+              This process may take some time depending on video length and server load. Please keep
+              this page open.
             </p>
           </div>
         ) : (
@@ -274,7 +305,7 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
               <div className="rounded-3xl border border-black/[0.08] bg-white p-5">
                 <h3 className="font-ui text-sm font-semibold">Quality, Format &amp; Framing</h3>
 
-                <div className="mt-3 grid grid-cols-2 gap-2">
+                <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {QUALITIES.map((q) => (
                     <button
                       key={q.id}

@@ -5,6 +5,7 @@ import {
   buildUploadScaleFilter,
   canStreamCopyUploadedVideo,
   computeFfmpegResourceProfile,
+  sanitizeExportQuality,
   sanitizeJobId,
 } from './serverQueue';
 
@@ -69,8 +70,8 @@ test('canStreamCopyUploadedVideo allows zero-CPU remux for standard H.264 MP4/MO
 
 test('buildUploadScaleFilter caps large resolutions cleanly and preserves even dimensions', () => {
   const f = buildUploadScaleFilter(1280);
-  assert.ok(f.includes("min(1280,iw)"));
-  assert.ok(f.includes("min(1280,ih)"));
+  assert.ok(f.includes('min(1280,iw)'));
+  assert.ok(f.includes('min(1280,ih)'));
   assert.ok(f.includes('force_original_aspect_ratio=decrease'));
   assert.ok(f.includes('format=yuv420p'));
 });
@@ -83,26 +84,62 @@ test('sanitizeJobId rejects path traversal and invalid characters', () => {
   assert.equal(sanitizeJobId(12345), null);
 });
 
-test('AsyncTaskQueue enforces maxConcurrency=1 strictly in FIFO order', async () => {
+test('sanitizeExportQuality removes 4K 2160p and normalizes to supported qualities', () => {
+  assert.equal(sanitizeExportQuality('2160p'), '1080p');
+  assert.equal(sanitizeExportQuality('1080p'), '1080p');
+  assert.equal(sanitizeExportQuality('720p'), '720p');
+  assert.equal(sanitizeExportQuality('480p'), '480p');
+  assert.equal(sanitizeExportQuality('unknown'), '1080p');
+});
+
+test('AsyncTaskQueue enforces maxConcurrency=1 strictly in FIFO order and reports live queue positions', async () => {
   const queue = new AsyncTaskQueue(1);
   let active = 0;
   let maxActive = 0;
   const order: number[] = [];
 
-  const makeTask = (id: number, delayMs: number) =>
-    queue.enqueue(async () => {
-      active += 1;
-      maxActive = Math.max(maxActive, active);
-      await new Promise((r) => setTimeout(r, delayMs));
-      order.push(id);
-      active -= 1;
-      return id * 10;
-    });
+  let releaseFirst!: () => void;
+  const firstDone = new Promise<void>((r) => {
+    releaseFirst = r;
+  });
 
-  const [r1, r2, r3] = await Promise.all([makeTask(1, 25), makeTask(2, 10), makeTask(3, 5)]);
+  const p1 = queue.enqueueWithId('job-1', async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await firstDone;
+    order.push(1);
+    active -= 1;
+    return 10;
+  });
+
+  const p2 = queue.enqueueWithId('job-2', async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((r) => setTimeout(r, 10));
+    order.push(2);
+    active -= 1;
+    return 20;
+  });
+
+  const p3 = queue.enqueueWithId('job-3', async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((r) => setTimeout(r, 5));
+    order.push(3);
+    active -= 1;
+    return 30;
+  });
+
+  assert.deepEqual(queue.getQueuePosition('job-1'), { waiting: false, position: 1, total: 3 });
+  assert.deepEqual(queue.getQueuePosition('job-2'), { waiting: true, position: 2, total: 3 });
+  assert.deepEqual(queue.getQueuePosition('job-3'), { waiting: true, position: 3, total: 3 });
+
+  releaseFirst();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
   assert.equal(maxActive, 1);
   assert.deepEqual(order, [1, 2, 3]);
   assert.deepEqual([r1, r2, r3], [10, 20, 30]);
   assert.equal(queue.activeCount, 0);
   assert.equal(queue.pendingCount, 0);
+  assert.equal(queue.getQueuePosition('job-1'), null);
 });

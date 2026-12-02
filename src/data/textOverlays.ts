@@ -7,6 +7,12 @@ export interface TextFontOption {
   defaultWeight: number;
 }
 
+export interface TextStylePreset {
+  id: string;
+  label: string;
+  patch: Partial<TextOverlayItem>;
+}
+
 export const TEXT_FONT_OPTIONS: TextFontOption[] = [
   { id: 'inter', label: 'Inter Clean', fontFamily: '"Inter", system-ui, sans-serif', defaultWeight: 700 },
   { id: 'montserrat', label: 'Montserrat', fontFamily: '"Montserrat", sans-serif', defaultWeight: 800 },
@@ -18,6 +24,107 @@ export const TEXT_FONT_OPTIONS: TextFontOption[] = [
   { id: 'jakarta', label: 'Jakarta Bold', fontFamily: '"Plus Jakarta Sans", sans-serif', defaultWeight: 800 },
   { id: 'mono', label: 'JetBrains Mono', fontFamily: '"JetBrains Mono", monospace', defaultWeight: 700 },
   { id: 'georgia', label: 'Classic Serif', fontFamily: 'Georgia, serif', defaultWeight: 700 },
+];
+
+export const TEXT_STYLE_PRESETS: TextStylePreset[] = [
+  {
+    id: 'clean-glass',
+    label: 'Clean Glass',
+    patch: {
+      fontFamily: '"Plus Jakarta Sans", sans-serif',
+      fontWeight: 800,
+      color: '#FFFFFF',
+      bgColor: '#09090B',
+      bgOpacity: 0.62,
+      strokeWidth: 0,
+      borderRadius: 14,
+      letterSpacing: -0.01,
+      shadowIntensity: 1,
+      uppercase: false,
+    },
+  },
+  {
+    id: 'viral-punch',
+    label: 'Viral Yellow',
+    patch: {
+      fontFamily: '"Montserrat", sans-serif',
+      fontWeight: 800,
+      color: '#09090B',
+      bgColor: '#FFE600',
+      bgOpacity: 0.96,
+      strokeWidth: 0,
+      borderRadius: 12,
+      letterSpacing: 0.02,
+      shadowIntensity: 1.2,
+      uppercase: true,
+    },
+  },
+  {
+    id: 'cinema-outline',
+    label: 'Bold Outline',
+    patch: {
+      fontFamily: '"Bebas Neue", Impact, sans-serif',
+      fontWeight: 400,
+      color: '#FFFFFF',
+      bgColor: '#000000',
+      bgOpacity: 0,
+      strokeColor: '#000000',
+      strokeWidth: 4,
+      borderRadius: 0,
+      letterSpacing: 0.06,
+      shadowIntensity: 1.5,
+      uppercase: true,
+    },
+  },
+  {
+    id: 'editorial-serif',
+    label: 'Editorial',
+    patch: {
+      fontFamily: '"Playfair Display", Georgia, serif',
+      fontWeight: 700,
+      color: '#FFFFFF',
+      bgColor: '#09090B',
+      bgOpacity: 0.45,
+      strokeWidth: 0,
+      borderRadius: 6,
+      letterSpacing: 0.02,
+      shadowIntensity: 1.2,
+      uppercase: false,
+    },
+  },
+  {
+    id: 'apple-badge',
+    label: 'Studio Blue',
+    patch: {
+      fontFamily: '"Inter", system-ui, sans-serif',
+      fontWeight: 700,
+      color: '#FFFFFF',
+      bgColor: '#0071E3',
+      bgOpacity: 0.92,
+      strokeWidth: 0,
+      borderRadius: 24,
+      letterSpacing: 0,
+      shadowIntensity: 1.1,
+      uppercase: false,
+    },
+  },
+  {
+    id: 'neon-cyber',
+    label: 'Neon Glow',
+    patch: {
+      fontFamily: '"Space Grotesk", sans-serif',
+      fontWeight: 700,
+      color: '#64D2FF',
+      bgColor: '#09090B',
+      bgOpacity: 0.72,
+      strokeColor: '#0A84FF',
+      strokeWidth: 1,
+      borderRadius: 12,
+      letterSpacing: 0.08,
+      shadowIntensity: 1.8,
+      uppercase: true,
+    },
+  },
 ];
 
 export const TEXT_COLOR_SWATCHES = [
@@ -38,7 +145,7 @@ export const TEXT_BG_SWATCHES = [
   { label: 'Dark Glass', color: '#09090B', opacity: 0.72 },
   { label: 'Pure Black', color: '#000000', opacity: 0.92 },
   { label: 'White Pill', color: '#FFFFFF', opacity: 0.92 },
-  { label: 'Apple Blue', color: '#0071E3', opacity: 0.9 },
+  { label: 'Studio Blue', color: '#0071E3', opacity: 0.9 },
   { label: 'Viral Yellow', color: '#FFE600', opacity: 0.94 },
   { label: 'Neon Red', color: '#FF3B30', opacity: 0.9 },
   { label: 'Purple', color: '#AF52DE', opacity: 0.88 },
@@ -50,16 +157,16 @@ export const TEXT_ANIMATION_OPTIONS: {
   previewClass: string;
 }[] = [
   { id: 'none', label: 'None', previewClass: '' },
-  { id: 'fade', label: 'Fade In', previewClass: 'anim-fade' },
-  { id: 'pop', label: 'Pop Elastic', previewClass: 'anim-pop-elastic' },
-  { id: 'slide-up', label: 'Slide Up', previewClass: 'anim-slide-up' },
-  { id: 'slide-down', label: 'Slide Down', previewClass: 'anim-slide-down' },
-  { id: 'zoom-in', label: 'Punch Zoom', previewClass: 'anim-punch-zoom' },
-  { id: 'bounce', label: 'Bounce', previewClass: 'anim-bounce' },
+  { id: 'fade', label: 'Fade In', previewClass: 'text-anim-fade' },
+  { id: 'pop', label: 'Pop Elastic', previewClass: 'text-anim-pop' },
+  { id: 'slide-up', label: 'Slide Up', previewClass: 'text-anim-slide-up' },
+  { id: 'slide-down', label: 'Slide Down', previewClass: 'text-anim-slide-down' },
+  { id: 'zoom-in', label: 'Punch Zoom', previewClass: 'text-anim-zoom-in' },
+  { id: 'bounce', label: 'Bounce', previewClass: 'text-anim-bounce' },
   { id: 'typewriter', label: 'Typewriter', previewClass: 'preview-loop-type' },
-  { id: 'blur-reveal', label: 'Blur Reveal', previewClass: 'anim-blur-reveal' },
-  { id: 'glitch', label: 'Neon Flicker', previewClass: 'anim-neon-flicker' },
-  { id: 'glow', label: 'Glow Beat', previewClass: 'anim-glow-beat' },
+  { id: 'blur-reveal', label: 'Blur Reveal', previewClass: 'text-anim-blur-reveal' },
+  { id: 'glitch', label: 'Neon Flicker', previewClass: 'text-anim-glitch' },
+  { id: 'glow', label: 'Glow Beat', previewClass: 'text-anim-glow' },
 ];
 
 export function createDefaultTextOverlay(
@@ -90,5 +197,10 @@ export function createDefaultTextOverlay(
     align: 'center',
     uppercase: false,
     animation: 'pop',
+    animationDuration: 1.2,
+    animationLoop: true,
+    letterSpacing: 0,
+    borderRadius: 12,
+    shadowIntensity: 1,
   };
 }

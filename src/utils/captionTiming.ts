@@ -150,14 +150,12 @@ export function computeExportDimensions(
   const spec = PLATFORM_SPECS.find((p) => p.id === platform) ?? PLATFORM_SPECS[0];
 
   const shortSideByQuality: Record<ExportQuality, number> = {
-    '2160p': 2160,
     '1080p': 1080,
     '720p': 720,
     '480p': 480,
   };
 
   const bitrateByQuality: Record<ExportQuality, string> = {
-    '2160p': '24M',
     '1080p': '8M',
     '720p': '4.5M',
     '480p': '2M',

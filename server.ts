@@ -68,12 +68,17 @@ import {
   buildUploadScaleFilter,
   canStreamCopyUploadedVideo,
   computeFfmpegResourceProfile,
+  sanitizeExportQuality,
   sanitizeJobId,
 } from './src/utils/serverQueue';
 import {
   formatFetchError,
   resilientServerFetch,
 } from './src/utils/resilientFetch';
+import {
+  EncryptedUserStore,
+  SlidingWindowRateLimiter,
+} from './src/utils/userDb';
 
 const rawExecFileAsync = promisify(execFile);
 
@@ -83,9 +88,10 @@ const SERVER_RESOURCE_PROFILE = computeFfmpegResourceProfile({
   forceLowResource: process.env.KLIPSTUDIO_LOW_RESOURCE === '1',
   maxConcurrencyOverride: process.env.KLIPSTUDIO_MAX_CONCURRENT_JOBS
     ? Number(process.env.KLIPSTUDIO_MAX_CONCURRENT_JOBS)
-    : undefined,
+    : 1,
 });
 
+// Strictly one upload/export job processed at a time to protect low-spec VPS stability
 const ffmpegQueue = new AsyncTaskQueue(SERVER_RESOURCE_PROFILE.maxConcurrency);
 
 function resolveMediaBinary(
@@ -166,6 +172,12 @@ const YT_COOKIE_FILE = path.join(WORK_DIR, 'yt-cookie.txt');
 for (const dir of [WORK_DIR, MEDIA_DIR, SAMPLE_DIR, EXPORT_DIR, MODEL_DIR, YT_CACHE_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
+
+const userStore = new EncryptedUserStore({
+  workDir: WORK_DIR,
+  secretKey: process.env.KLIPSTUDIO_DB_KEY,
+});
+const authRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
 
 interface LocalAsrPipeline {
   (
@@ -1074,6 +1086,64 @@ async function startServer() {
   };
   setInterval(cleanupStaleWorkFiles, 15 * 60 * 1000).unref();
 
+  const extractBearerToken = (req: express.Request): string | null => {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice(7).trim();
+    return token.length > 0 ? token : null;
+  };
+
+  app.post('/api/auth/register', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!authRateLimiter.check(`reg:${clientIp}`)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a minute and try again.' });
+      return;
+    }
+    const result = userStore.register({
+      name: req.body?.name,
+      email: req.body?.email,
+      password: req.body?.password,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ user: result.user, token: result.token });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!authRateLimiter.check(`login:${clientIp}`)) {
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait a minute and try again.' });
+      return;
+    }
+    const result = userStore.login({
+      email: req.body?.email,
+      password: req.body?.password,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ user: result.user, token: result.token });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const token = extractBearerToken(req);
+    const user = userStore.verifySession(token);
+    if (!user) {
+      res.status(401).json({ error: 'Not signed in.' });
+      return;
+    }
+    res.json({ user });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) userStore.revokeSession(token);
+    res.json({ ok: true });
+  });
+
   app.get('/api/health', (_req, res) => {
     const hasGroqKey = Boolean(process.env.GROQ_API_KEY?.trim());
     res.json({
@@ -1082,6 +1152,8 @@ async function startServer() {
       hasAiCaptions: hasGroqKey,
       lowResourceMode: SERVER_RESOURCE_PROFILE.isLowResource,
       maxConcurrency: SERVER_RESOURCE_PROFILE.maxConcurrency,
+      queueActive: ffmpegQueue.activeCount,
+      queuePending: ffmpegQueue.pendingCount,
     });
   });
 
@@ -1115,19 +1187,65 @@ async function startServer() {
   app.get('/api/media/:id', (req, res) => {
     const safeId = path.basename(req.params.id);
     const registered = mediaFileRegistry.get(safeId) ?? path.join(MEDIA_DIR, safeId);
-    const ext = path.extname(registered).toLowerCase();
+    const resolvedMediaDir = path.resolve(MEDIA_DIR);
+    const resolvedTarget = path.resolve(registered);
+    if (!resolvedTarget.startsWith(resolvedMediaDir + path.sep)) {
+      res.status(403).json({ error: 'Forbidden media path.' });
+      return;
+    }
+    const ext = path.extname(resolvedTarget).toLowerCase();
     const mime =
       ext === '.jpg' || ext === '.jpeg'
         ? 'image/jpeg'
         : ext === '.png'
         ? 'image/png'
+        : ext === '.webp'
+        ? 'image/webp'
+        : ext === '.gif'
+        ? 'image/gif'
         : ext === '.webm'
         ? 'video/webm'
         : ext === '.mov'
         ? 'video/quicktime'
         : 'video/mp4';
-    streamFileWithRange(req, res, registered, mime);
+    streamFileWithRange(req, res, resolvedTarget, mime);
   });
+
+  app.post(
+    '/api/upload-image',
+    express.raw({ type: '*/*', limit: '25mb' }),
+    (req, res) => {
+      try {
+        const buffer = req.body as Buffer;
+        if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+          res.status(400).json({ error: 'No image file uploaded.' });
+          return;
+        }
+        const origName = String(req.headers['x-filename'] ?? 'image.png');
+        const rawExt = path.extname(origName).toLowerCase();
+        const safeExt = ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(rawExt)
+          ? rawExt
+          : '.png';
+        const id = `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const filename = `${id}${safeExt}`;
+        const outPath = path.join(MEDIA_DIR, filename);
+        fs.writeFileSync(outPath, buffer);
+        mediaFileRegistry.set(filename, outPath);
+        res.json({
+          asset: {
+            id,
+            kind: 'image',
+            title: path.basename(origName, path.extname(origName)) || 'Image',
+            url: `/api/media/${filename}`,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to upload image.',
+        });
+      }
+    }
+  );
 
   async function generatePosterFrame(videoPath: string, id: string): Promise<string | undefined> {
     const posterFileName = `${id}-poster.jpg`;
@@ -2323,7 +2441,7 @@ async function startServer() {
 
     if (isAsync) {
       const jobId = `ujob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const ahead = ffmpegQueue.activeCount + ffmpegQueue.pendingCount;
+      const ahead = ffmpegQueue.totalCount;
       const now = Date.now();
       const job: UploadJobRecord = {
         id: jobId,
@@ -2331,14 +2449,14 @@ async function startServer() {
         progressPct: 86,
         message:
           ahead > 0
-            ? `Waiting in queue (${ahead} ahead)...`
+            ? `Waiting in queue...`
             : 'Optimizing video format on server...',
         createdAt: now,
         updatedAt: now,
       };
       uploadJobs.set(jobId, job);
 
-      void ffmpegQueue.enqueue(async () => {
+      void ffmpegQueue.enqueueWithId(jobId, async () => {
         job.status = 'processing';
         job.progressPct = 90;
         job.message = 'Optimizing video & audio on server...';
@@ -2368,7 +2486,14 @@ async function startServer() {
         }
       });
 
-      res.status(202).json({ jobId, status: job.status });
+      const qPos = ffmpegQueue.getQueuePosition(jobId);
+      res.status(202).json({
+        jobId,
+        status: job.status,
+        queueWaiting: qPos?.waiting ?? false,
+        queuePosition: qPos?.position ?? 1,
+        queueTotal: qPos?.total ?? 1,
+      });
       return;
     }
 
@@ -2397,11 +2522,15 @@ async function startServer() {
       res.status(404).json({ error: 'Upload processing job expired or not found.' });
       return;
     }
+    const qPos = ffmpegQueue.getQueuePosition(jobId);
     res.json({
       jobId: job.id,
       status: job.status,
       progressPct: job.progressPct,
       message: job.message,
+      queueWaiting: job.status === 'queued' && Boolean(qPos?.waiting),
+      queuePosition: qPos?.position ?? (job.status === 'queued' ? 2 : 1),
+      queueTotal: qPos?.total ?? Math.max(1, ffmpegQueue.totalCount),
       ...(job.source ? { source: job.source } : {}),
       ...(job.error ? { error: job.error } : {}),
     });
@@ -3550,7 +3679,7 @@ async function startServer() {
             '-preset',
             SERVER_RESOURCE_PROFILE.x264Preset,
             '-crf',
-            quality === '2160p' ? '18' : quality === '1080p' ? '21' : '23',
+            quality === '1080p' ? '20' : '23',
             '-pix_fmt',
             'yuv420p',
             ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
@@ -3638,7 +3767,7 @@ async function startServer() {
     express.raw({ type: '*/*', limit: '300mb' }),
     async (req, res) => {
       const format = (String(req.query.format ?? 'mp4').toLowerCase() as ExportFormat) || 'mp4';
-      const quality = (String(req.query.quality ?? '1080p') as ExportQuality) || '1080p';
+      const quality = sanitizeExportQuality(req.query.quality);
       const platform = (String(req.query.platform ?? 'tiktok') as ExportPlatform) || 'tiktok';
       const fps = Number(req.query.fps) === 60 ? 60 : 30;
       const isAsync = req.query.async === '1';
@@ -3671,7 +3800,7 @@ async function startServer() {
 
       if (isAsync) {
         const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const ahead = ffmpegQueue.activeCount + ffmpegQueue.pendingCount;
+        const ahead = ffmpegQueue.totalCount;
         const now = Date.now();
         const job: ExportJobRecord = {
           id: jobId,
@@ -3679,14 +3808,14 @@ async function startServer() {
           progressPct: 84,
           message:
             ahead > 0
-              ? `Queued for export (${ahead} ahead)...`
+              ? 'Queued for export...'
               : `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`,
           createdAt: now,
           updatedAt: now,
         };
         exportJobs.set(jobId, job);
 
-        void ffmpegQueue.enqueue(async () => {
+        void ffmpegQueue.enqueueWithId(jobId, async () => {
           job.status = 'processing';
           job.progressPct = 88;
           job.message = `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`;
@@ -3719,7 +3848,14 @@ async function startServer() {
           }
         });
 
-        res.status(202).json({ jobId, status: job.status });
+        const qPos = ffmpegQueue.getQueuePosition(jobId);
+        res.status(202).json({
+          jobId,
+          status: job.status,
+          queueWaiting: qPos?.waiting ?? false,
+          queuePosition: qPos?.position ?? 1,
+          queueTotal: qPos?.total ?? 1,
+        });
         return;
       }
 
@@ -3767,11 +3903,15 @@ async function startServer() {
       res.status(404).json({ error: 'Export job expired or not found.' });
       return;
     }
+    const qPos = ffmpegQueue.getQueuePosition(jobId);
     res.json({
       jobId: job.id,
       status: job.status,
       progressPct: job.progressPct,
       message: job.message,
+      queueWaiting: job.status === 'queued' && Boolean(qPos?.waiting),
+      queuePosition: qPos?.position ?? (job.status === 'queued' ? 2 : 1),
+      queueTotal: qPos?.total ?? Math.max(1, ffmpegQueue.totalCount),
       ...(job.filename ? { filename: job.filename } : {}),
       ...(job.audioStatus ? { audioStatus: job.audioStatus } : {}),
       ...(job.error ? { error: job.error } : {}),
@@ -3867,10 +4007,11 @@ async function startServer() {
       return;
     }
 
+    const safeQuality = sanitizeExportQuality(quality);
     const safeExt: 'mp4' | 'webm' | 'mov' =
       format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
     const outPath = path.join(EXPORT_DIR, `server-${stamp}.${safeExt}`);
-    const downloadName = `klipstudio-${platform}-${quality}.${safeExt}`;
+    const downloadName = `klipstudio-${platform}-${safeQuality}.${safeExt}`;
 
     const runDirectServerExport = async (): Promise<{
       audioStatus: 'included' | 'missing';
@@ -3878,7 +4019,7 @@ async function startServer() {
     }> => {
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 0.5, Number(endTime) || start + 5);
-      const dims = computeExportDimensions(platform, quality);
+      const dims = computeExportDimensions(platform, safeQuality);
 
       let vf = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,crop=${dims.width}:${dims.height},format=yuv420p`;
 
@@ -4119,7 +4260,7 @@ ${lines}
 
     if (isAsync) {
       const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const ahead = ffmpegQueue.activeCount + ffmpegQueue.pendingCount;
+      const ahead = ffmpegQueue.totalCount;
       const now = Date.now();
       const job: ExportJobRecord = {
         id: jobId,
@@ -4127,17 +4268,17 @@ ${lines}
         progressPct: 55,
         message:
           ahead > 0
-            ? `Queued for server render (${ahead} ahead)...`
-            : `Rendering ${safeExt.toUpperCase()} (${quality}) on server...`,
+            ? 'Queued for server render...'
+            : `Rendering ${safeExt.toUpperCase()} (${safeQuality}) on server...`,
         createdAt: now,
         updatedAt: now,
       };
       exportJobs.set(jobId, job);
 
-      void ffmpegQueue.enqueue(async () => {
+      void ffmpegQueue.enqueueWithId(jobId, async () => {
         job.status = 'processing';
         job.progressPct = 70;
-        job.message = `Rendering ${safeExt.toUpperCase()} (${quality}) on server...`;
+        job.message = `Rendering ${safeExt.toUpperCase()} (${safeQuality}) on server...`;
         job.updatedAt = Date.now();
         try {
           const { audioStatus, mime } = await runDirectServerExport();
@@ -4158,7 +4299,14 @@ ${lines}
         }
       });
 
-      res.status(202).json({ jobId, status: job.status });
+      const qPos = ffmpegQueue.getQueuePosition(jobId);
+      res.status(202).json({
+        jobId,
+        status: job.status,
+        queueWaiting: qPos?.waiting ?? false,
+        queuePosition: qPos?.position ?? 1,
+        queueTotal: qPos?.total ?? 1,
+      });
       return;
     }
 

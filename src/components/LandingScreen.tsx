@@ -1,6 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Check, Link2, Upload, X } from 'lucide-react';
-import type { SampleClip, VideoSource } from '../types/studio';
+import { ArrowLeft, Check, Link2, LogOut, Upload, X } from 'lucide-react';
+import type { AuthUser, QueueStatusInfo, SampleClip, VideoSource } from '../types/studio';
 import {
   MAX_YT_CLIP_SECONDS,
   formatTimecode,
@@ -9,9 +9,14 @@ import {
 } from '../utils/youtube';
 import { ClipStudioLogo } from './ClipStudioLogo';
 
+export type PendingAuthAction =
+  | { kind: 'upload-click' }
+  | { kind: 'upload-file'; file: File }
+  | { kind: 'youtube-clip'; url: string; startSec: number; endSec: number };
+
 interface LandingScreenProps {
   phase: 'idle' | 'uploading' | 'ready';
-  uploadStatus: { pct: number; label: string } | null;
+  uploadStatus: { pct: number; label: string; queue?: QueueStatusInfo | null } | null;
   uploadingFileName: string | null;
   readySource: VideoSource | null;
   error: string | null;
@@ -23,6 +28,11 @@ interface LandingScreenProps {
   onLoadSample: (sample: SampleClip) => Promise<void>;
   syncingYtAudio?: boolean;
   onSyncYouTubeAudio?: () => void;
+  authUser?: AuthUser | null;
+  onRequireAuth?: (action: PendingAuthAction) => boolean;
+  onBackHome?: () => void;
+  onSignOut?: () => void;
+  autoOpenFilePickerSignal?: number;
 }
 
 const ACCEPTED_VIDEO_TYPES =
@@ -42,14 +52,34 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   onLoadSample,
   syncingYtAudio = false,
   onSyncYouTubeAudio,
+  authUser = null,
+  onRequireAuth,
+  onBackHome,
+  onSignOut,
+  autoOpenFilePickerSignal = 0,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastPickerSignalRef = useRef(0);
   const [showUrlDrawer, setShowUrlDrawer] = useState(false);
   const [urlDraft, setUrlDraft] = useState('');
   const [ytStartInput, setYtStartInput] = useState('00:00');
   const [ytEndInput, setYtEndInput] = useState('01:30');
   const [ytValidationError, setYtValidationError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+
+  // If user just completed authentication after clicking "Upload video", re-open file picker cleanly
+  React.useEffect(() => {
+    if (
+      autoOpenFilePickerSignal > 0 &&
+      autoOpenFilePickerSignal !== lastPickerSignalRef.current &&
+      phase === 'idle'
+    ) {
+      lastPickerSignalRef.current = autoOpenFilePickerSignal;
+      window.setTimeout(() => {
+        fileInputRef.current?.click();
+      }, 120);
+    }
+  }, [autoOpenFilePickerSignal, phase]);
 
   const ytRangeSummary = useMemo(() => {
     const s = parseTimecode(ytStartInput);
@@ -65,11 +95,21 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
     };
   }, [ytStartInput, ytEndInput]);
 
+  const handleUploadButtonClick = () => {
+    if (onRequireAuth && !onRequireAuth({ kind: 'upload-click' })) {
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      void onUploadFile(file);
       e.target.value = '';
+      if (onRequireAuth && !onRequireAuth({ kind: 'upload-file', file })) {
+        return;
+      }
+      void onUploadFile(file);
     }
   };
 
@@ -79,6 +119,9 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
     if (phase !== 'idle') return;
     const file = e.dataTransfer.files?.[0];
     if (file) {
+      if (onRequireAuth && !onRequireAuth({ kind: 'upload-file', file })) {
+        return;
+      }
       void onUploadFile(file);
     }
   };
@@ -93,13 +136,29 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       return;
     }
 
-    void onClipYouTube(urlDraft.trim(), check.startSec, check.endSec);
+    const cleanUrl = urlDraft.trim();
+    if (
+      onRequireAuth &&
+      !onRequireAuth({
+        kind: 'youtube-clip',
+        url: cleanUrl,
+        startSec: check.startSec,
+        endSec: check.endSec,
+      })
+    ) {
+      return;
+    }
+
+    void onClipYouTube(cleanUrl, check.startSec, check.endSec);
   };
 
+  const isQueued = Boolean(uploadStatus?.queue?.waiting);
   const pct = uploadStatus?.pct ?? 12;
   const ringRadius = 46;
   const ringCircumference = 2 * Math.PI * ringRadius;
-  const strokeOffset = ringCircumference * (1 - pct / 100);
+  const strokeOffset = isQueued
+    ? ringCircumference * 0.72
+    : ringCircumference * (1 - pct / 100);
 
   return (
     <div
@@ -113,6 +172,42 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
         isDragging ? 'ring-2 ring-inset ring-[#0071E3]' : ''
       }`}
     >
+      {/* Subtle Top Bar on Idle Screen */}
+      {phase === 'idle' && (onBackHome || authUser) && (
+        <div className="absolute top-0 inset-x-0 h-14 px-5 sm:px-8 flex items-center justify-between">
+          {onBackHome ? (
+            <button
+              type="button"
+              onClick={onBackHome}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#6E6E73] hover:text-[#1D1D1F] transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Home</span>
+            </button>
+          ) : (
+            <span />
+          )}
+
+          {authUser && (
+            <div className="flex items-center gap-2.5 text-xs text-[#6E6E73]">
+              <span className="font-medium text-[#1D1D1F] max-w-[150px] truncate">
+                {authUser.name}
+              </span>
+              {onSignOut && (
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="inline-flex items-center gap-1 text-[#6E6E73] hover:text-[#1D1D1F] transition-colors cursor-pointer"
+                  title="Sign out"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Phase 1: Idle Zero-Scroll Landing */}
       {phase === 'idle' && (
         <div className="flex w-full max-w-md flex-col items-center text-center">
@@ -130,7 +225,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
           <div className="mt-9 flex w-full flex-col items-center">
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              data-testid="landing-upload-btn"
+              onClick={handleUploadButtonClick}
               className="inline-flex h-13 min-w-[220px] items-center justify-center gap-2.5 rounded-full bg-[#0071E3] px-8 text-sm font-semibold text-white shadow-lg shadow-[#0071E3]/20 transition-all hover:bg-[#0077ED] active:scale-[0.97] cursor-pointer"
             >
               <Upload className="h-4 w-4" />
@@ -148,6 +244,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
 
             <button
               type="button"
+              data-testid="landing-url-toggle-btn"
               onClick={() => {
                 setYtValidationError(null);
                 setShowUrlDrawer((v) => !v);
@@ -275,54 +372,82 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
         </div>
       )}
 
-      {/* Phase 2: Animated Upload & Clip Processing Screen with Animated Logo */}
+      {/* Phase 2: Animated Upload & Clip Processing Screen with Animated Logo & Queue Mode */}
       {phase === 'uploading' && (
-        <div
-          data-testid="upload-loading-screen"
-          className="flex w-full max-w-sm flex-col items-center text-center"
-        >
-          <div className="relative flex h-32 w-32 items-center justify-center">
-            <svg className="h-32 w-32 -rotate-90" viewBox="0 0 104 104" aria-hidden="true">
-              <circle
-                cx="52"
-                cy="52"
-                r={ringRadius}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="4"
-                className="text-black/[0.08]"
-              />
-              <circle
-                cx="52"
-                cy="52"
-                r={ringRadius}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="4.5"
-                strokeLinecap="round"
-                strokeDasharray={ringCircumference}
-                strokeDashoffset={strokeOffset}
-                className="text-[#0071E3] transition-all duration-300"
-              />
-            </svg>
+        <>
+          <div
+            data-testid="upload-loading-screen"
+            className="flex w-full max-w-sm flex-col items-center text-center"
+          >
+            <div className="relative flex h-32 w-32 items-center justify-center">
+              <svg
+                className={`h-32 w-32 ${isQueued ? 'animate-spin' : '-rotate-90'}`}
+                style={isQueued ? { animationDuration: '2.4s' } : undefined}
+                viewBox="0 0 104 104"
+                aria-hidden="true"
+              >
+                <circle
+                  cx="52"
+                  cy="52"
+                  r={ringRadius}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="4"
+                  className="text-black/[0.08]"
+                />
+                <circle
+                  cx="52"
+                  cy="52"
+                  r={ringRadius}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="4.5"
+                  strokeLinecap="round"
+                  strokeDasharray={ringCircumference}
+                  strokeDashoffset={strokeOffset}
+                  className="text-[#0071E3] transition-all duration-300"
+                />
+              </svg>
 
-            <div className="absolute inset-0 flex items-center justify-center">
-              <ClipStudioLogo size={54} />
+              <div className="absolute inset-0 flex items-center justify-center">
+                <ClipStudioLogo size={54} />
+              </div>
             </div>
+
+            {isQueued && uploadStatus?.queue ? (
+              <div data-testid="upload-queue-indicator" className="mt-6 flex flex-col items-center">
+                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#6E6E73]">
+                  Queue
+                </p>
+                <p className="mt-1.5 font-mono-tabular text-3xl font-bold tracking-tight text-[#1D1D1F]">
+                  {uploadStatus.queue.position}/{uploadStatus.queue.total}
+                </p>
+              </div>
+            ) : (
+              <>
+                <p className="mt-5 font-mono-tabular text-2xl font-bold text-[#1D1D1F]">
+                  {pct}%
+                </p>
+                <p className="mt-1.5 font-ui text-sm font-semibold text-[#1D1D1F]">
+                  {uploadStatus?.label || 'Processing video...'}
+                </p>
+                {uploadingFileName && (
+                  <p className="mt-1 max-w-[260px] truncate text-xs text-[#6E6E73]">
+                    {uploadingFileName}
+                  </p>
+                )}
+              </>
+            )}
           </div>
 
-          <p className="mt-5 font-mono-tabular text-2xl font-bold text-[#1D1D1F]">
-            {pct}%
+          <p
+            data-testid="upload-wait-disclaimer"
+            className="absolute bottom-6 inset-x-6 text-center text-[11px] text-[#86868B]"
+          >
+            This process may take some time depending on video length and server load. Please keep
+            this page open.
           </p>
-          <p className="mt-1.5 font-ui text-sm font-semibold text-[#1D1D1F]">
-            {uploadStatus?.label || 'Processing video...'}
-          </p>
-          {uploadingFileName && (
-            <p className="mt-1 max-w-[260px] truncate text-xs text-[#6E6E73]">
-              {uploadingFileName}
-            </p>
-          )}
-        </div>
+        </>
       )}
 
       {/* Phase 3: Ready -> Done Button */}

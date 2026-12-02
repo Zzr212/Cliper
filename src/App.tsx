@@ -1,17 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
-import { AppearancePanel } from './components/AppearancePanel';
+import { AuthScreen } from './components/AuthScreen';
+import { CaptionsHubPanel, type CaptionsSubTab } from './components/CaptionsHubPanel';
 import { ClipStudioLogo } from './components/ClipStudioLogo';
 import { FullscreenExportModal } from './components/FullscreenExportModal';
 import { GroqApiKeyModal } from './components/GroqApiKeyModal';
+import { HomeLandingPage } from './components/HomeLandingPage';
 import { IconDockBar, type DockTab } from './components/IconDockBar';
-import { LandingScreen } from './components/LandingScreen';
+import { LandingScreen, type PendingAuthAction } from './components/LandingScreen';
+import { MediaLibraryPanel } from './components/MediaLibraryPanel';
 import { PlayerFramePicker } from './components/PlayerFramePicker';
 import { PlayerStage } from './components/PlayerStage';
-import { StyleGallery } from './components/StyleGallery';
 import { TextOverlayPanel } from './components/TextOverlayPanel';
 import { TimelineTrackWorkspace } from './components/TimelineTrackWorkspace';
-import { TranscriptPanel } from './components/TranscriptPanel';
 import { VideoEditPanel } from './components/VideoEditPanel';
 import { VideoFiltersPanel } from './components/VideoFiltersPanel';
 import {
@@ -24,18 +25,23 @@ import { CAPTION_STYLES, getStylePresetById } from './data/captionStyles';
 import { createDefaultTextOverlay } from './data/textOverlays';
 import { DEFAULT_VIDEO_EDIT, getVideoFilterById } from './data/videoFilters';
 import type {
+  AuthUser,
   CaptionOverrides,
   CaptionPosition,
   CaptionSegment,
   CaptionStylePreset,
   ExportSettings,
+  OverlayMediaClip,
   PlayerHeightMode,
+  ProjectMediaAsset,
+  QueueStatusInfo,
   SampleClip,
   TextOverlayItem,
   TimeRange,
   VideoEditSettings,
   VideoSource,
   VideoTimelineClip,
+  WatermarkSettings,
 } from './types/studio';
 import { generateSrt } from './utils/captionTiming';
 import {
@@ -59,7 +65,7 @@ import {
   extractYouTubeId,
 } from './utils/youtube';
 
-type StudioPhase = 'landing' | 'yt-capture' | 'uploading' | 'ready' | 'studio';
+type StudioPhase = 'home' | 'auth' | 'landing' | 'yt-capture' | 'uploading' | 'ready' | 'studio';
 
 const GROQ_KEY_STORAGE_KEY = 'klipstudio_groq_api_key';
 
@@ -74,8 +80,16 @@ function readStoredGroqKey(): string {
 const DEFAULT_POSITION: CaptionPosition = {
   preset: 'bottom',
   offsetY: 78,
+  offsetX: 50,
   align: 'center',
   maxWidthPct: 86,
+};
+
+const DEFAULT_WATERMARK: WatermarkSettings = {
+  enabled: true,
+  x: 26,
+  y: 10.5,
+  scale: 1,
 };
 
 function makeDefaultOverrides(preset: CaptionStylePreset): CaptionOverrides {
@@ -97,13 +111,25 @@ function makeDefaultOverrides(preset: CaptionStylePreset): CaptionOverrides {
 }
 
 export default function App() {
-  const [studioPhase, setStudioPhase] = useState<StudioPhase>('landing');
+  const [studioPhase, setStudioPhase] = useState<StudioPhase>('home');
+  // In-memory auth session only (never stored in localStorage / sessionStorage)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
+  const [authReturnPhase, setAuthReturnPhase] = useState<'home' | 'landing'>('home');
+  const [pendingAuthAction, setPendingAuthAction] = useState<PendingAuthAction | null>(null);
+  const [autoOpenFilePickerSignal, setAutoOpenFilePickerSignal] = useState(0);
+
   const [samples, setSamples] = useState<SampleClip[]>([]);
   const [source, setSource] = useState<VideoSource | null>(null);
   const [readySource, setReadySource] = useState<VideoSource | null>(null);
   const [ytCaptureTarget, setYtCaptureTarget] = useState<YouTubeCaptureTarget | null>(null);
   const [uploadingFileName, setUploadingFileName] = useState<string | null>(null);
-  const [uploadStatus, setUploadStatus] = useState<{ pct: number; label: string } | null>(null);
+  const [uploadStatus, setUploadStatus] = useState<{
+    pct: number;
+    label: string;
+    queue?: QueueStatusInfo | null;
+  } | null>(null);
   const [sourceError, setSourceError] = useState<string | null>(null);
 
   const [timeRange, setTimeRange] = useState<TimeRange>({ start: 0, end: 15 });
@@ -112,6 +138,22 @@ export default function App() {
   );
   const [timelineHistory, setTimelineHistory] = useState<VideoTimelineClip[][]>([]);
   const [selectedClipId, setSelectedClipId] = useState<string>('clip-1');
+
+  // Project Media Library & Additional Overlay Media Track Row (below main clip)
+  const [projectMedia, setProjectMedia] = useState<ProjectMediaAsset[]>([]);
+  const [overlayMediaClips, setOverlayMediaClips] = useState<OverlayMediaClip[]>([]);
+  const [selectedOverlayMediaId, setSelectedOverlayMediaId] = useState<string | null>(null);
+  const [mediaUploading, setMediaUploading] = useState(false);
+  const [mediaUploadLabel, setMediaUploadLabel] = useState<string | null>(null);
+  const [mediaUploadError, setMediaUploadError] = useState<string | null>(null);
+
+  // Automatic Movable/Resizable/Deletable ClipStudio Watermark
+  const [watermark, setWatermark] = useState<WatermarkSettings>(DEFAULT_WATERMARK);
+  const [watermarkSelected, setWatermarkSelected] = useState(false);
+
+  // Interactive Frame Caption Selection & Unified Captions Sub-Nav
+  const [captionSelected, setCaptionSelected] = useState(false);
+  const [captionsSubTab, setCaptionsSubTab] = useState<CaptionsSubTab>('transcript');
 
   const [currentTime, setCurrentTime] = useState(0);
   const [seekRequest, setSeekRequest] = useState<{ time: number; seq: number } | null>(null);
@@ -205,6 +247,25 @@ export default function App() {
     setTimelineClips(initialClips);
     setTimelineHistory([]);
     setSelectedClipId(initialClips[0].id);
+    setProjectMedia([
+      {
+        id: loaded.id,
+        kind: 'video',
+        title: loaded.title,
+        url: loaded.streamUrl ?? '',
+        thumbnailUrl: loaded.thumbnailUrl,
+        duration: loaded.duration,
+        isPrimary: true,
+        createdAt: Date.now(),
+      },
+    ]);
+    setOverlayMediaClips([]);
+    setSelectedOverlayMediaId(null);
+    setMediaUploadError(null);
+    setWatermark(DEFAULT_WATERMARK);
+    setWatermarkSelected(false);
+    setCaptionSelected(false);
+    setCaptionsSubTab('transcript');
     setCurrentTime(0);
     setSegments([]);
     setLastDetectedLanguage(null);
@@ -471,10 +532,25 @@ export default function App() {
         source?: VideoSource;
         jobId?: string;
         status?: string;
+        queueWaiting?: boolean;
+        queuePosition?: number;
+        queueTotal?: number;
         error?: string;
       }>(completeRes);
       if (!completeRes.ok || (!completeData.source && !completeData.jobId)) {
         throw new Error(completeData.error || 'Video format processing failed.');
+      }
+
+      if (completeData.queueWaiting) {
+        setUploadStatus({
+          pct: 86,
+          label: 'Waiting in queue...',
+          queue: {
+            waiting: true,
+            position: Math.max(1, completeData.queuePosition ?? 1),
+            total: Math.max(1, completeData.queueTotal ?? 1),
+          },
+        });
       }
 
       let resolvedSource: VideoSource | undefined = completeData.source;
@@ -518,6 +594,9 @@ export default function App() {
             status?: 'queued' | 'processing' | 'ready' | 'error';
             progressPct?: number;
             message?: string;
+            queueWaiting?: boolean;
+            queuePosition?: number;
+            queueTotal?: number;
             source?: VideoSource;
             error?: string;
           }>(statusRes);
@@ -534,10 +613,21 @@ export default function App() {
             throw new Error(statusData.error || 'Video format processing failed.');
           }
 
-          visualPct = Math.min(97, Math.max(visualPct + 1, statusData.progressPct ?? visualPct));
+          const queueInfo: QueueStatusInfo | null = statusData.queueWaiting
+            ? {
+                waiting: true,
+                position: Math.max(1, statusData.queuePosition ?? 1),
+                total: Math.max(1, statusData.queueTotal ?? 1),
+              }
+            : null;
+
+          visualPct = queueInfo
+            ? visualPct
+            : Math.min(97, Math.max(visualPct + 1, statusData.progressPct ?? visualPct));
           setUploadStatus({
             pct: visualPct,
             label: statusData.message || defaultOptimizeLabel,
+            queue: queueInfo,
           });
         }
       }
@@ -577,6 +667,256 @@ export default function App() {
     setSourceError(null);
     setStudioPhase('landing');
   };
+
+  // Auth gate helpers (Full-screen cardless register/login before upload or YouTube capture)
+  const handleSignOut = useCallback(() => {
+    if (authToken) {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      }).catch(() => {});
+    }
+    setAuthUser(null);
+    setAuthToken(null);
+  }, [authToken]);
+
+  const handleRequireAuthForAction = useCallback(
+    (action: PendingAuthAction): boolean => {
+      if (authUser && authToken) return false;
+      setPendingAuthAction(action);
+      setAuthMode('register');
+      setAuthReturnPhase('landing');
+      setStudioPhase('auth');
+      return true;
+    },
+    [authUser, authToken]
+  );
+
+  const handleAuthSuccess = useCallback(
+    (user: AuthUser, token: string) => {
+      setAuthUser(user);
+      setAuthToken(token);
+      const pending = pendingAuthAction;
+      setPendingAuthAction(null);
+
+      if (!pending) {
+        setStudioPhase(authReturnPhase);
+        return;
+      }
+
+      if (pending.kind === 'upload-file') {
+        void handleUploadFile(pending.file);
+      } else if (pending.kind === 'youtube-clip') {
+        handleClipYouTube(pending.url, pending.startSec, pending.endSec);
+      } else if (pending.kind === 'upload-click') {
+        setStudioPhase('landing');
+        setAutoOpenFilePickerSignal((s) => s + 1);
+      }
+    },
+    [pendingAuthAction, authReturnPhase, handleClipYouTube]
+  );
+
+  // Additional Project Media Upload & Overlay Track Actions
+  const handleAddAssetToOverlayTrack = useCallback(
+    (asset: ProjectMediaAsset, mode: 'at-playhead' | 'append') => {
+      setOverlayMediaClips((prev) => {
+        const lastEnd = prev.reduce((m, c) => Math.max(m, c.end), 0);
+        const rawStart =
+          mode === 'append'
+            ? Math.min(Math.max(0, totalTimelineDuration - 0.8), lastEnd)
+            : Math.min(Math.max(0, totalTimelineDuration - 0.8), currentTime);
+        const clipLen =
+          asset.kind === 'image'
+            ? Math.min(4, Math.max(1, totalTimelineDuration - rawStart))
+            : Math.min(
+                Math.max(1, asset.duration || 4),
+                Math.max(1, totalTimelineDuration - rawStart)
+              );
+        const newClip: OverlayMediaClip = {
+          id: `ov-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          assetId: asset.id,
+          kind: asset.kind,
+          title: asset.title,
+          url: asset.url,
+          start: Math.round(rawStart * 100) / 100,
+          end: Math.round(Math.min(totalTimelineDuration, rawStart + clipLen) * 100) / 100,
+          sourceOffset: 0,
+          sourceDuration: asset.kind === 'image' ? Math.max(4, totalTimelineDuration) : asset.duration || 4,
+          x: 50,
+          y: 34,
+          widthPct: asset.kind === 'image' ? 44 : 46,
+          opacity: 1,
+          borderRadius: 14,
+          fitMode: 'pip',
+          muted: asset.kind === 'video',
+        };
+        setSelectedOverlayMediaId(newClip.id);
+        return [...prev, newClip];
+      });
+    },
+    [currentTime, totalTimelineDuration]
+  );
+
+  const handleUploadAdditionalMedia = useCallback(
+    async (file: File) => {
+      setMediaUploading(true);
+      setMediaUploadError(null);
+      const isImg =
+        file.type.startsWith('image/') ||
+        /\.(png|jpe?g|webp|gif)$/i.test(file.name || '');
+
+      try {
+        if (isImg) {
+          setMediaUploadLabel('Uploading image...');
+          const buf = await file.arrayBuffer();
+          const res = await fetch('/api/upload-image', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Filename': encodeURIComponent(file.name || 'image.png'),
+            },
+            body: buf,
+          });
+          const data = await safeJson<{
+            asset?: Omit<ProjectMediaAsset, 'createdAt'>;
+            error?: string;
+          }>(res);
+          if (!res.ok || !data.asset) {
+            throw new Error(data.error || 'Could not upload image.');
+          }
+          const imgAsset: ProjectMediaAsset = {
+            ...data.asset,
+            createdAt: Date.now(),
+          };
+          setProjectMedia((prev) => [...prev, imgAsset]);
+          handleAddAssetToOverlayTrack(imgAsset, 'at-playhead');
+          return;
+        }
+
+        // Additional video upload via chunked pipeline
+        setMediaUploadLabel('Uploading additional video...');
+        const initRes = await fetch('/api/upload/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: file.name || 'clip.mp4' }),
+        });
+        const initData = await safeJson<{ uploadId?: string; error?: string }>(initRes);
+        if (!initRes.ok || !initData.uploadId) {
+          throw new Error(initData.error || 'Could not start video upload.');
+        }
+
+        const chunkSize = 512 * 1024;
+        const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+        for (let i = 0; i < totalChunks; i++) {
+          const start = i * chunkSize;
+          const slice = file.slice(start, Math.min(file.size, start + chunkSize));
+          const buf = await slice.arrayBuffer();
+          const cRes = await fetch(
+            `/api/upload/chunk?uploadId=${encodeURIComponent(initData.uploadId)}&index=${i}&offset=${start}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: buf,
+            }
+          );
+          if (!cRes.ok) throw new Error('Chunk upload failed.');
+          setMediaUploadLabel(`Uploading (${Math.round(((i + 1) / totalChunks) * 80)}%)...`);
+        }
+
+        setMediaUploadLabel('Optimizing video...');
+        const completeRes = await fetch('/api/upload/complete?async=1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uploadId: initData.uploadId,
+            filename: file.name || 'clip.mp4',
+            async: true,
+          }),
+        });
+        const comp = await safeJson<{
+          source?: VideoSource;
+          jobId?: string;
+          queueWaiting?: boolean;
+          queuePosition?: number;
+          queueTotal?: number;
+          error?: string;
+        }>(completeRes);
+        if (!completeRes.ok || (!comp.source && !comp.jobId)) {
+          throw new Error(comp.error || 'Video optimization failed.');
+        }
+
+        let resolved = comp.source;
+        if (!resolved && comp.jobId) {
+          while (!resolved) {
+            await new Promise((r) => window.setTimeout(r, 1500));
+            const stRes = await fetch(`/api/upload/status/${encodeURIComponent(comp.jobId)}`, {
+              cache: 'no-store',
+            });
+            const st = await safeJson<{
+              status?: string;
+              source?: VideoSource;
+              queueWaiting?: boolean;
+              queuePosition?: number;
+              queueTotal?: number;
+              error?: string;
+            }>(stRes);
+            if (!stRes.ok || st.status === 'error') {
+              throw new Error(st.error || 'Video optimization failed.');
+            }
+            if (st.status === 'ready' && st.source) {
+              resolved = st.source;
+              break;
+            }
+            if (st.queueWaiting) {
+              setMediaUploadLabel(`Queue ${st.queuePosition ?? 1}/${st.queueTotal ?? 1}`);
+            }
+          }
+        }
+        if (!resolved) throw new Error('Video optimization failed.');
+
+        const nextAsset: ProjectMediaAsset = {
+          id: resolved.id,
+          kind: 'video',
+          title: resolved.title,
+          url: resolved.streamUrl ?? '',
+          thumbnailUrl: resolved.thumbnailUrl,
+          duration: resolved.duration,
+          isPrimary: false,
+          createdAt: Date.now(),
+        };
+        setProjectMedia((prev) => [...prev, nextAsset]);
+        handleAddAssetToOverlayTrack(nextAsset, 'at-playhead');
+      } catch (err) {
+        setMediaUploadError(err instanceof Error ? err.message : 'Could not upload media file.');
+      } finally {
+        setMediaUploading(false);
+        setMediaUploadLabel(null);
+      }
+    },
+    [handleAddAssetToOverlayTrack]
+  );
+
+  const handleUpdateOverlayMedia = useCallback(
+    (id: string, patch: Partial<OverlayMediaClip>) => {
+      setOverlayMediaClips((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, ...patch } : c))
+      );
+    },
+    []
+  );
+
+  const handleDeleteOverlayMedia = useCallback((id: string) => {
+    setOverlayMediaClips((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      setSelectedOverlayMediaId((curr) => (curr === id ? next[0]?.id ?? null : curr));
+      return next;
+    });
+  }, []);
+
+  const handleRemoveProjectAsset = useCallback((assetId: string) => {
+    setProjectMedia((prev) => prev.filter((a) => a.isPrimary || a.id !== assetId));
+    setOverlayMediaClips((prev) => prev.filter((c) => c.assetId !== assetId));
+  }, []);
 
   // Multi-clip Timeline Actions
   const handleSplitAtPlayhead = useCallback(() => {
@@ -950,7 +1290,9 @@ export default function App() {
         startTime: timeRange.start,
         endTime: timeRange.end,
         timelineClips,
+        overlayMediaClips,
         textOverlays,
+        watermark,
         segments,
         style: activeStyle,
         position,
@@ -1055,6 +1397,45 @@ export default function App() {
     setYtSyncModalOpen(true);
   }, [studioPhase, source, readySource, syncYouTubeAudioForTarget]);
 
+  // Phase 0: Modern Minimal Multi-Hero Home Page
+  if (studioPhase === 'home') {
+    return (
+      <HomeLandingPage
+        onCreateClip={() => setStudioPhase('landing')}
+        onOpenAuth={(mode) => {
+          setPendingAuthAction(null);
+          setAuthMode(mode);
+          setAuthReturnPhase('home');
+          setStudioPhase('auth');
+        }}
+        authUser={authUser}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  // Phase 0b: Full-Screen Cardless Registration / Sign In Screen
+  if (studioPhase === 'auth') {
+    const contextReason =
+      pendingAuthAction?.kind === 'youtube-clip'
+        ? 'Sign in or create your free ClipStudio account to clip and edit this YouTube video.'
+        : pendingAuthAction?.kind === 'upload-file' || pendingAuthAction?.kind === 'upload-click'
+        ? 'Sign in or create your free ClipStudio account to upload and edit your video.'
+        : null;
+
+    return (
+      <AuthScreen
+        initialMode={authMode}
+        contextReason={contextReason}
+        onSuccess={handleAuthSuccess}
+        onBack={() => {
+          setPendingAuthAction(null);
+          setStudioPhase(authReturnPhase);
+        }}
+      />
+    );
+  }
+
   // Phase 1b: Local YouTube "Take clip" Frame-Record Tool before ClipStudio
   if (studioPhase === 'yt-capture' && ytCaptureTarget) {
     return (
@@ -1077,7 +1458,7 @@ export default function App() {
     );
   }
 
-  // Phase 1-3: Zero-scroll Landing, Animated Upload Loading, and Ready ("Done")
+  // Phase 1-3: Zero-scroll Landing, Animated Upload Loading (with Queue), and Ready ("Done")
   if (studioPhase !== 'studio' || !source) {
     const landingPhase =
       studioPhase === 'uploading'
@@ -1102,6 +1483,11 @@ export default function App() {
           onLoadSample={handleLoadSample}
           syncingYtAudio={syncingYtAudio}
           onSyncYouTubeAudio={() => void handleRequestSyncYouTubeAudio()}
+          authUser={authUser}
+          onRequireAuth={handleRequireAuthForAction}
+          onBackHome={() => setStudioPhase('home')}
+          onSignOut={handleSignOut}
+          autoOpenFilePickerSignal={autoOpenFilePickerSignal}
         />
         <YouTubeAudioSyncModal
           open={ytSyncModalOpen}
@@ -1217,6 +1603,24 @@ export default function App() {
           onDeleteText={handleDeleteTextOverlay}
           syncingYtAudio={syncingYtAudio}
           onSyncYouTubeAudio={() => void handleRequestSyncYouTubeAudio()}
+          overlayMediaClips={overlayMediaClips}
+          selectedOverlayMediaId={selectedOverlayMediaId}
+          onSelectOverlayMedia={setSelectedOverlayMediaId}
+          onUpdateOverlayMedia={handleUpdateOverlayMedia}
+          watermark={watermark}
+          watermarkSelected={watermarkSelected}
+          onSelectWatermark={setWatermarkSelected}
+          onChangeWatermark={(patch) => setWatermark((prev) => ({ ...prev, ...patch }))}
+          onDeleteWatermark={() => {
+            setWatermark((prev) => ({ ...prev, enabled: false }));
+            setWatermarkSelected(false);
+          }}
+          captionSelected={captionSelected}
+          onSelectCaption={setCaptionSelected}
+          onChangeCaptionPosition={setPosition}
+          onChangeCaptionFontScale={(nextScale) =>
+            setOverrides((prev) => ({ ...prev, fontSizeScale: nextScale }))
+          }
         />
       </div>
 
@@ -1276,12 +1680,38 @@ export default function App() {
               })
             }
             generatingCaptions={generatingCaptions}
+            overlayMediaClips={overlayMediaClips}
+            selectedOverlayMediaId={selectedOverlayMediaId}
+            onSelectOverlayMedia={setSelectedOverlayMediaId}
+            onUpdateOverlayMedia={handleUpdateOverlayMedia}
+            onDeleteOverlayMedia={handleDeleteOverlayMedia}
           />
+        )}
+
+        {activeDockTab === 'media' && (
+          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
+            <MediaLibraryPanel
+              assets={projectMedia}
+              overlayClips={overlayMediaClips}
+              selectedOverlayId={selectedOverlayMediaId}
+              uploading={mediaUploading}
+              uploadLabel={mediaUploadLabel}
+              uploadError={mediaUploadError}
+              onUploadMediaFile={handleUploadAdditionalMedia}
+              onAddAssetToTrack={handleAddAssetToOverlayTrack}
+              onSelectOverlay={setSelectedOverlayMediaId}
+              onUpdateOverlay={handleUpdateOverlayMedia}
+              onDeleteOverlay={handleDeleteOverlayMedia}
+              onRemoveAsset={handleRemoveProjectAsset}
+            />
+          </div>
         )}
 
         {activeDockTab === 'captions' && (
           <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <TranscriptPanel
+            <CaptionsHubPanel
+              subTab={captionsSubTab}
+              onChangeSubTab={setCaptionsSubTab}
               segments={segments}
               onUpdateSegments={setSegments}
               currentTime={currentTime}
@@ -1301,6 +1731,17 @@ export default function App() {
               onLocalDetect={handleLocalDetectCaptions}
               onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
               onRequestPlayFromStart={() => setPlayFromStartSeq((n) => n + 1)}
+              selectedStyleId={selectedStyleId}
+              onSelectStyle={handleSelectStyle}
+              stylePreset={activeStyle}
+              position={position}
+              onChangePosition={setPosition}
+              overrides={overrides}
+              onChangeOverrides={setOverrides}
+              onResetOverrides={() => {
+                setPosition(DEFAULT_POSITION);
+                setOverrides(makeDefaultOverrides(activeStyle));
+              }}
             />
           </div>
         )}
@@ -1317,38 +1758,6 @@ export default function App() {
               onDuplicate={handleDuplicateTextOverlay}
               onDelete={handleDeleteTextOverlay}
               onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
-            />
-          </div>
-        )}
-
-        {activeDockTab === 'styles' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <StyleGallery
-              selectedStyleId={selectedStyleId}
-              onSelectStyle={handleSelectStyle}
-              activeStyle={activeStyle}
-              activeFrameStyle={overrides.frameStyleOverride ?? activeStyle.frameStyle}
-              activeAnimation={overrides.animation}
-              onSelectFrameStyle={(frame) =>
-                setOverrides((prev) => ({ ...prev, frameStyleOverride: frame }))
-              }
-            />
-          </div>
-        )}
-
-        {(activeDockTab === 'animations' || activeDockTab === 'appearance') && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <AppearancePanel
-              section={activeDockTab}
-              stylePreset={activeStyle}
-              position={position}
-              onChangePosition={setPosition}
-              overrides={overrides}
-              onChangeOverrides={setOverrides}
-              onResetOverrides={() => {
-                setPosition(DEFAULT_POSITION);
-                setOverrides(makeDefaultOverrides(activeStyle));
-              }}
             />
           </div>
         )}

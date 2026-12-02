@@ -57,8 +57,8 @@ test('computeExportDimensions computes exact aspect ratios for TikTok, IG, and Y
     { width: 720, height: 720, aspectLabel: '1:1', bitrate: '4.5M' }
   );
   assert.deepEqual(
-    computeExportDimensions('youtube-landscape', '2160p'),
-    { width: 3840, height: 2160, aspectLabel: '16:9', bitrate: '24M' }
+    computeExportDimensions('youtube-landscape', '1080p'),
+    { width: 1920, height: 1080, aspectLabel: '16:9', bitrate: '8M' }
   );
 });
 

@@ -28,18 +28,32 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha))})`;
 }
 
-const TEXT_ANIM_CLASS: Record<TextOverlayAnimation, string> = {
+const TEXT_ENTER_ANIM_CLASS: Record<TextOverlayAnimation, string> = {
   none: '',
-  fade: 'anim-fade',
-  pop: 'anim-pop-elastic',
-  'slide-up': 'anim-slide-up',
-  'slide-down': 'anim-slide-down',
-  'zoom-in': 'anim-punch-zoom',
-  bounce: 'anim-bounce',
+  fade: 'text-anim-fade',
+  pop: 'text-anim-pop',
+  'slide-up': 'text-anim-slide-up',
+  'slide-down': 'text-anim-slide-down',
+  'zoom-in': 'text-anim-zoom-in',
+  bounce: 'text-anim-bounce',
   typewriter: '',
-  'blur-reveal': 'anim-blur-reveal',
-  glitch: 'anim-neon-flicker',
-  glow: 'anim-glow-beat',
+  'blur-reveal': 'text-anim-blur-reveal',
+  glitch: 'text-anim-glitch',
+  glow: 'text-anim-glow',
+};
+
+const TEXT_LOOP_ANIM_CLASS: Record<TextOverlayAnimation, string> = {
+  none: '',
+  fade: 'text-anim-loop-float',
+  pop: 'text-anim-loop-pulse',
+  'slide-up': 'text-anim-loop-float',
+  'slide-down': 'text-anim-loop-float',
+  'zoom-in': 'text-anim-loop-pulse',
+  bounce: 'text-anim-loop-float',
+  typewriter: '',
+  'blur-reveal': 'text-anim-loop-float',
+  glitch: 'text-anim-loop-glitch',
+  glow: 'text-anim-loop-glow',
 };
 
 export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
@@ -240,16 +254,22 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
         const isSelected = selectedId === item.id;
         const computedFontSize = Math.max(10, item.fontSize * scaleFactor);
         const displayRaw = item.uppercase ? item.text.toUpperCase() : item.text;
+        const animDurSec = Math.max(0.5, Math.min(3.0, item.animationDuration ?? 1.2));
+        const shouldLoop = item.animationLoop !== false && item.animation !== 'none';
 
         let displayText = displayRaw;
         if (item.animation === 'typewriter') {
           const elapsed = Math.max(0, currentTime - item.start);
-          const revealDur = Math.min(1.6, Math.max(0.4, (item.end - item.start) * 0.6));
+          const revealDur = Math.max(0.6, Math.min(item.end - item.start, animDurSec * 1.6));
           const chars = Math.max(1, Math.ceil((elapsed / revealDur) * displayRaw.length));
           displayText = displayRaw.slice(0, chars);
         }
 
-        const animClass = TEXT_ANIM_CLASS[item.animation] || '';
+        const enterClass = TEXT_ENTER_ANIM_CLASS[item.animation] || '';
+        const loopClass = shouldLoop ? TEXT_LOOP_ANIM_CLASS[item.animation] || '' : '';
+        const letterSpacingEm = item.letterSpacing ?? 0;
+        const radiusPx = Math.round((item.borderRadius ?? 12) * scaleFactor);
+        const shadowStrength = item.shadowIntensity ?? 1;
 
         return (
           <div
@@ -275,33 +295,46 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
                 : 'hover:ring-1 hover:ring-white/40 rounded-xl'
             }`}
           >
+            {/* Outer loop wrapper + inner entrance wrapper so entrance plays smoothly for full animDurSec then transitions into gentle ambient motion */}
             <div
-              key={`${item.id}-${item.animation}`}
-              className={`whitespace-pre-wrap break-words rounded-lg ${animClass}`}
-              style={{
-                fontFamily: item.fontFamily,
-                fontWeight: item.fontWeight,
-                fontSize: `${computedFontSize}px`,
-                lineHeight: 1.15,
-                color: item.color,
-                textAlign: item.align,
-                backgroundColor:
-                  item.bgOpacity > 0.01 ? hexToRgba(item.bgColor, item.bgOpacity) : 'transparent',
-                padding:
-                  item.bgOpacity > 0.01
-                    ? `${Math.max(3, 10 * scaleFactor)}px ${Math.max(6, 18 * scaleFactor)}px`
-                    : `${Math.max(2, 4 * scaleFactor)}px ${Math.max(4, 6 * scaleFactor)}px`,
-                WebkitTextStroke:
-                  item.strokeWidth > 0
-                    ? `${Math.max(0.5, item.strokeWidth * scaleFactor)}px ${item.strokeColor}`
-                    : undefined,
-                textShadow:
-                  item.bgOpacity <= 0.05
-                    ? '0 2px 10px rgba(0,0,0,0.75)'
-                    : '0 1px 4px rgba(0,0,0,0.35)',
-              }}
+              key={`${item.id}-${item.animation}-${animDurSec}-${shouldLoop}`}
+              className={loopClass}
+              style={{ ['--text-anim-dur' as string]: `${Math.round(animDurSec * 1000)}ms` }}
             >
-              {displayText || 'Text'}
+              <div
+                className={`whitespace-pre-wrap break-words ${enterClass}`}
+                style={{
+                  ['--text-anim-dur' as string]: `${Math.round(animDurSec * 1000)}ms`,
+                  fontFamily: item.fontFamily,
+                  fontWeight: item.fontWeight,
+                  fontSize: `${computedFontSize}px`,
+                  letterSpacing: `${letterSpacingEm}em`,
+                  lineHeight: 1.15,
+                  color: item.color,
+                  textAlign: item.align,
+                  borderRadius: `${radiusPx}px`,
+                  backgroundColor:
+                    item.bgOpacity > 0.01 ? hexToRgba(item.bgColor, item.bgOpacity) : 'transparent',
+                  padding:
+                    item.bgOpacity > 0.01
+                      ? `${Math.max(4, 11 * scaleFactor)}px ${Math.max(8, 20 * scaleFactor)}px`
+                      : `${Math.max(2, 4 * scaleFactor)}px ${Math.max(4, 6 * scaleFactor)}px`,
+                  WebkitTextStroke:
+                    item.strokeWidth > 0
+                      ? `${Math.max(0.5, item.strokeWidth * scaleFactor)}px ${item.strokeColor}`
+                      : undefined,
+                  paintOrder: 'stroke fill',
+                  textShadow:
+                    shadowStrength > 0.05
+                      ? `0 ${Math.round(2 * shadowStrength)}px ${Math.round(12 * shadowStrength)}px rgba(0,0,0,${Math.min(
+                          0.92,
+                          0.55 * shadowStrength
+                        )})`
+                      : 'none',
+                }}
+              >
+                {displayText || 'Text'}
+              </div>
             </div>
 
             {/* Selected Manipulation Handles (Resize + Quick Delete) */}
@@ -327,8 +360,12 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
                   aria-label="Drag to resize text overlay"
                   title="Drag to scale text"
                   onPointerDown={(e) => handleResizeHandleDown(e, item)}
-                  onPointerMove={(e) => handleOverlayPointerMove(e as unknown as React.PointerEvent<HTMLDivElement>)}
-                  onPointerUp={(e) => handleOverlayPointerUp(e as unknown as React.PointerEvent<HTMLDivElement>)}
+                  onPointerMove={(e) =>
+                    handleOverlayPointerMove(e as unknown as React.PointerEvent<HTMLDivElement>)
+                  }
+                  onPointerUp={(e) =>
+                    handleOverlayPointerUp(e as unknown as React.PointerEvent<HTMLDivElement>)
+                  }
                   style={{ transform: `scale(${1 / Math.max(0.5, item.scale)})` }}
                   className="absolute -bottom-3 -right-3 flex h-6 w-6 items-center justify-center rounded-full bg-[#0A84FF] text-white shadow-md cursor-nwse-resize"
                 >
