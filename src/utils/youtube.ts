@@ -237,7 +237,10 @@ export interface CaptureCropInput {
   viewportWidth: number;
   viewportHeight: number;
   targetRect: { left: number; top: number; width: number; height: number };
+  /** Optional bounding rect of the outer YouTube player stage; crop is strictly clamped inside it. */
+  stageRect?: { left: number; top: number; width: number; height: number };
   displaySurface?: string;
+  isIosSafari?: boolean;
 }
 
 export interface CaptureCropRect {
@@ -252,8 +255,9 @@ export interface CaptureCropRect {
 /**
  * Computes exact pixel source & even-dimension output coordinates to crop a
  * getDisplayMedia stream strictly to the selected player frame box — supporting
- * both desktop tab capture (displaySurface='browser') and mobile/full-screen
- * capture (displaySurface='monitor') where OS status bar + address bar offset the viewport.
+ * both desktop tab capture (displaySurface='browser', zero OS chrome offset,
+ * letterbox/pillarbox aware) and mobile/full-screen capture (displaySurface='monitor')
+ * where OS status bar + address bar offset the viewport.
  */
 export function computeCaptureCropRect(input: CaptureCropInput): CaptureCropRect {
   const vw = Math.max(2, Math.round(input.videoWidth));
@@ -261,30 +265,67 @@ export function computeCaptureCropRect(input: CaptureCropInput): CaptureCropRect
   const vpW = Math.max(1, input.viewportWidth);
   const vpH = Math.max(1, input.viewportHeight);
 
+  // Strictly clamp targetRect inside the outer player stageRect (when provided) so
+  // rounding or CSS transforms can never leak pixels outside the YouTube player frame.
+  let tLeft = input.targetRect.left;
+  let tTop = input.targetRect.top;
+  let tRight = input.targetRect.left + input.targetRect.width;
+  let tBottom = input.targetRect.top + input.targetRect.height;
+
+  if (input.stageRect && input.stageRect.width > 0 && input.stageRect.height > 0) {
+    const sLeft = input.stageRect.left;
+    const sTop = input.stageRect.top;
+    const sRight = input.stageRect.left + input.stageRect.width;
+    const sBottom = input.stageRect.top + input.stageRect.height;
+    tLeft = Math.max(sLeft, Math.min(sRight - 2, tLeft));
+    tTop = Math.max(sTop, Math.min(sBottom - 2, tTop));
+    tRight = Math.max(tLeft + 2, Math.min(sRight, tRight));
+    tBottom = Math.max(tTop + 2, Math.min(sBottom, tBottom));
+  }
+
+  const clampedWidth = Math.max(2, tRight - tLeft);
+  const clampedHeight = Math.max(2, tBottom - tTop);
+
+  const isBrowserTab = input.displaySurface === 'browser';
   const scaleX = vw / vpW;
   const expectedViewportHInVideo = vpH * scaleX;
   const isFullScreenSurface =
-    input.displaySurface === 'monitor' ||
-    input.displaySurface === 'window' ||
-    vh > expectedViewportHInVideo * 1.04;
+    !isBrowserTab &&
+    (input.displaySurface === 'monitor' ||
+      input.displaySurface === 'window' ||
+      vh > expectedViewportHInVideo * 1.04);
 
-  let scaleY = vh / vpH;
-  let chromeTopOffset = 0;
+  let effectiveScaleX = scaleX;
+  let effectiveScaleY = vh / vpH;
+  let offsetX = 0;
+  let offsetY = 0;
 
-  if (isFullScreenSurface && vh > expectedViewportHInVideo) {
+  if (isBrowserTab) {
+    // Tab capture contains ONLY the layout viewport (never OS browser chrome).
+    // If Chrome encodes a fixed-aspect frame (letterboxed/pillarboxed), preserve square
+    // pixels centered inside the video frame.
+    const ratioDiff = Math.abs(vw / vh - vpW / vpH);
+    if (ratioDiff > 0.02) {
+      const uniform = Math.min(vw / vpW, vh / vpH);
+      effectiveScaleX = uniform;
+      effectiveScaleY = uniform;
+      offsetX = Math.round((vw - vpW * uniform) / 2);
+      offsetY = Math.round((vh - vpH * uniform) / 2);
+    }
+  } else if (isFullScreenSurface && vh > expectedViewportHInVideo) {
     // Mobile/monitor capture keeps square pixels (scaleY === scaleX).
-    // Portrait mobile browsers (iOS Chrome/Safari, Android Chrome) have both top status/URL bar
-    // AND bottom toolbar + home indicator (~55% top / ~45% bottom of extra height).
-    scaleY = scaleX;
+    effectiveScaleY = scaleX;
     const extraHeight = vh - expectedViewportHInVideo;
-    const topRatio = vh > vw ? 0.55 : 0.72;
-    chromeTopOffset = Math.round(extraHeight * topRatio);
+    // Modern iOS Safari places its URL toolbar at the bottom (~30% top notch only);
+    // Android Chrome / classic top-bar browsers split ~55% top; desktop monitors ~72% top.
+    const topRatio = input.isIosSafari ? 0.3 : vh > vw ? 0.55 : 0.72;
+    offsetY = Math.round(extraHeight * topRatio);
   }
 
-  let rawSx = Math.round(input.targetRect.left * scaleX);
-  let rawSy = Math.round(chromeTopOffset + input.targetRect.top * scaleY);
-  let rawSw = Math.round(input.targetRect.width * scaleX);
-  let rawSh = Math.round(input.targetRect.height * scaleY);
+  let rawSx = Math.round(offsetX + tLeft * effectiveScaleX);
+  let rawSy = Math.round(offsetY + tTop * effectiveScaleY);
+  let rawSw = Math.round(clampedWidth * effectiveScaleX);
+  let rawSh = Math.round(clampedHeight * effectiveScaleY);
 
   if (isFullScreenSurface && rawSh > 80) {
     // Subtle 1.5% vertical safe trim keeps rounded player borders & below-player text out of frame
@@ -302,6 +343,57 @@ export function computeCaptureCropRect(input: CaptureCropInput): CaptureCropRect
   const outHeight = Math.max(2, sh % 2 === 0 ? sh : sh - 1);
 
   return { sx, sy, sw, sh, outWidth, outHeight };
+}
+
+export interface YouTubeWindowRange {
+  startSec: number;
+  endSec: number;
+  clipLenSec: number;
+}
+
+/**
+ * Clamps a draggable YouTube clip selection window (start + clip length up to 3 min)
+ * cleanly inside the full video's duration.
+ */
+export function clampYouTubeWindow(
+  startSec: number,
+  clipLenSec: number,
+  videoDurationSec: number,
+  maxClipSec = MAX_YT_CLIP_SECONDS,
+  minClipSec = 5
+): YouTubeWindowRange {
+  const safeDur = Math.max(1, Number.isFinite(videoDurationSec) ? videoDurationSec : 180);
+  const effectiveMin = Math.min(minClipSec, safeDur);
+  const effectiveMax = Math.min(maxClipSec, safeDur);
+  const len = Math.max(
+    effectiveMin,
+    Math.min(effectiveMax, Number.isFinite(clipLenSec) ? clipLenSec : effectiveMax)
+  );
+  const maxStart = Math.max(0, safeDur - len);
+  const start = Math.max(0, Math.min(maxStart, Number.isFinite(startSec) ? startSec : 0));
+  const roundedStart = Math.round(start * 10) / 10;
+  const roundedLen = Math.round(len * 10) / 10;
+  const roundedEnd = Math.round(Math.min(safeDur, roundedStart + roundedLen) * 10) / 10;
+  return {
+    startSec: roundedStart,
+    endSec: roundedEnd,
+    clipLenSec: Math.round(Math.max(1, roundedEnd - roundedStart) * 10) / 10,
+  };
+}
+
+/**
+ * Maps a normalized pointer ratio (0..1) on the full-video timeline bar to a clamped
+ * clip start position (centering the selection window on the clicked point).
+ */
+export function computeTimelinePointerStartSec(
+  pointerRatio: number,
+  clipLenSec: number,
+  videoDurationSec: number
+): number {
+  const safeDur = Math.max(1, Number.isFinite(videoDurationSec) ? videoDurationSec : 180);
+  const ratio = Math.max(0, Math.min(1, Number.isFinite(pointerRatio) ? pointerRatio : 0));
+  const centerSec = ratio * safeDur;
+  return clampYouTubeWindow(centerSec - clipLenSec / 2, clipLenSec, safeDur).startSec;
 }
 
 export function buildStandaloneCaptureUrl(

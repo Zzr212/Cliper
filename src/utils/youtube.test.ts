@@ -4,8 +4,10 @@ import {
   buildDisplayMediaOptions,
   buildStandaloneCaptureUrl,
   clampTimeRange,
+  clampYouTubeWindow,
   classifyDisplayCaptureError,
   computeCaptureCropRect,
+  computeTimelinePointerStartSec,
   evaluateYouTubeAudioSyncAction,
   extractYouTubeId,
   formatTimecode,
@@ -92,7 +94,7 @@ test('classifyDisplayCaptureError detects iframe blocks vs genuine user cancella
   assert.equal(url, 'https://clip.example/?yt=jNQXAC9IVRw&start=15&end=45&auto=1&frame=9%3A16');
 });
 
-test('computeCaptureCropRect crops strictly to player frame on desktop tab and mobile monitor', () => {
+test('computeCaptureCropRect crops strictly inside player stage on desktop tab and mobile monitor', () => {
   // Desktop 1:1 browser tab capture (1440x900)
   const tabCrop = computeCaptureCropRect({
     videoWidth: 1440,
@@ -100,12 +102,44 @@ test('computeCaptureCropRect crops strictly to player frame on desktop tab and m
     viewportWidth: 1440,
     viewportHeight: 900,
     targetRect: { left: 360, top: 180, width: 720, height: 405 },
+    stageRect: { left: 360, top: 180, width: 720, height: 405 },
     displaySurface: 'browser',
   });
   assert.equal(tabCrop.sx, 360);
   assert.equal(tabCrop.sy, 180);
   assert.equal(tabCrop.outWidth, 720);
   assert.equal(tabCrop.outHeight, 404); // Even dimension for H.264 yuv420p
+
+  // Browser tab capture with taller stream aspect ratio must NOT add OS chrome top offset
+  const letterboxedTab = computeCaptureCropRect({
+    videoWidth: 1280,
+    videoHeight: 960,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    targetRect: { left: 320, top: 120, width: 640, height: 360 },
+    stageRect: { left: 320, top: 120, width: 640, height: 360 },
+    displaySurface: 'browser',
+  });
+  // Centered vertically: offsetY = (960 - 720) / 2 = 120 -> sy = 240
+  assert.equal(letterboxedTab.sx, 320);
+  assert.equal(letterboxedTab.sy, 240);
+  assert.equal(letterboxedTab.outWidth, 640);
+  assert.equal(letterboxedTab.outHeight, 360);
+
+  // Target rect accidentally exceeding stageRect is strictly clamped inside player stage
+  const clampedCrop = computeCaptureCropRect({
+    videoWidth: 1440,
+    videoHeight: 900,
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    targetRect: { left: 340, top: 170, width: 760, height: 440 },
+    stageRect: { left: 360, top: 180, width: 720, height: 405 },
+    displaySurface: 'browser',
+  });
+  assert.equal(clampedCrop.sx, 360);
+  assert.equal(clampedCrop.sy, 180);
+  assert.equal(clampedCrop.outWidth, 720);
+  assert.equal(clampedCrop.outHeight, 404);
 
   // Mobile full-screen capture (1080x2400) with 360x680 viewport (3x DPR + top & bottom bars)
   const mobileCrop = computeCaptureCropRect({
@@ -116,12 +150,31 @@ test('computeCaptureCropRect crops strictly to player frame on desktop tab and m
     targetRect: { left: 100, top: 150, width: 160, height: 284 },
     displaySurface: 'monitor',
   });
-  // extraHeight = 2400 - 680*3 = 360 -> chromeTopOffset = round(360 * 0.55) = 198
-  // rawSh = 852 -> trimY = round(852 * 0.015) = 13 -> sy = 198 + 450 + 13 = 661, sh = 826
   assert.equal(mobileCrop.sx, 300);
   assert.equal(mobileCrop.sy, 661);
   assert.equal(mobileCrop.outWidth, 480);
   assert.equal(mobileCrop.outHeight, 826);
+});
+
+test('clampYouTubeWindow and computeTimelinePointerStartSec bound draggable 3-min selection cleanly', () => {
+  assert.deepEqual(clampYouTubeWindow(500, 180, 600), {
+    startSec: 420,
+    endSec: 600,
+    clipLenSec: 180,
+  });
+  assert.deepEqual(clampYouTubeWindow(10, 240, 600), {
+    startSec: 10,
+    endSec: 190,
+    clipLenSec: 180,
+  });
+  assert.deepEqual(clampYouTubeWindow(5, 180, 90), {
+    startSec: 0,
+    endSec: 90,
+    clipLenSec: 90,
+  });
+  assert.equal(computeTimelinePointerStartSec(0.5, 60, 600), 270);
+  assert.equal(computeTimelinePointerStartSec(0, 60, 600), 0);
+  assert.equal(computeTimelinePointerStartSec(1, 60, 600), 540);
 });
 
 test('buildDisplayMediaOptions keeps local audio audible and resolveYouTubeAudioSyncTime aligns offsets', () => {

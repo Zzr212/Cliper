@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -7,6 +7,7 @@ import {
   RotateCcw,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   buildCombinedVideoCssFilter,
@@ -31,11 +32,28 @@ import type {
   VideoTimelineClip,
   WatermarkSettings,
 } from '../types/studio';
+import {
+  FULL_CROP,
+  computeForegroundContainRect,
+  drawBlurredBackdropOnCanvas,
+  sampleVideoActiveContentCrop,
+  type NormalizedCropRect,
+} from '../utils/blurBackdrop';
 import { PLATFORM_SPECS } from '../utils/captionTiming';
 import { nextPlayerHeightMode } from '../utils/localCaptions';
+import { drawOutroFrameOnCanvas } from '../utils/outroRenderer';
+import { getOutroPreviewWavUrl } from '../utils/outroSound';
+import {
+  computeInitialOverlayBox,
+  resizeOverlayHeight,
+  resizeOverlayWidth,
+  resolveOverlayHeightPct,
+} from '../utils/overlayMediaLayout';
 import {
   computeClipEffectStyle,
+  getClipTimelineSpans,
   getTotalTimelineDuration,
+  isOutroClip,
   mapTimelineTimeToClip,
   stepPlaybackFromVideoClock,
 } from '../utils/timelineEngine';
@@ -49,6 +67,7 @@ interface OverlayVideoItemProps {
   currentTime: number;
   isPlaying: boolean;
   globalMuted: boolean;
+  onNaturalDimensions?: (width: number, height: number) => void;
 }
 
 const OverlayVideoElement: React.FC<OverlayVideoItemProps> = ({
@@ -56,6 +75,7 @@ const OverlayVideoElement: React.FC<OverlayVideoItemProps> = ({
   currentTime,
   isPlaying,
   globalMuted,
+  onNaturalDimensions,
 }) => {
   const vidRef = useRef<HTMLVideoElement>(null);
 
@@ -88,6 +108,11 @@ const OverlayVideoElement: React.FC<OverlayVideoItemProps> = ({
       playsInline
       muted={globalMuted || clip.muted}
       preload="auto"
+      onLoadedMetadata={(e) => {
+        const vw = e.currentTarget.videoWidth;
+        const vh = e.currentTarget.videoHeight;
+        if (vw > 0 && vh > 0) onNaturalDimensions?.(vw, vh);
+      }}
       className="h-full w-full object-cover pointer-events-none select-none"
     />
   );
@@ -125,6 +150,7 @@ interface PlayerStageProps {
   selectedOverlayMediaId?: string | null;
   onSelectOverlayMedia?: (id: string | null) => void;
   onUpdateOverlayMedia?: (id: string, patch: Partial<OverlayMediaClip>) => void;
+  onDeleteOverlayMedia?: (id: string) => void;
   watermark?: WatermarkSettings;
   watermarkSelected?: boolean;
   onSelectWatermark?: (selected: boolean) => void;
@@ -168,6 +194,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   selectedOverlayMediaId = null,
   onSelectOverlayMedia,
   onUpdateOverlayMedia,
+  onDeleteOverlayMedia,
   watermark,
   watermarkSelected = false,
   onSelectWatermark,
@@ -179,12 +206,18 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   onChangeCaptionFontScale,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const blurVideoRef = useRef<HTMLVideoElement>(null);
+  const blurCanvasRef = useRef<HTMLCanvasElement>(null);
+  const blurScratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blurProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const outroCanvasRef = useRef<HTMLCanvasElement>(null);
+  const outroAudioRef = useRef<HTMLAudioElement>(null);
+  const outroAudioUrl = useMemo(() => getOutroPreviewWavUrl(), []);
+  const activeCropRef = useRef<NormalizedCropRect>(FULL_CROP);
+  const lastCropProbeMsRef = useRef<number>(0);
   const stageViewportRef = useRef<HTMLDivElement>(null);
   const frameElRef = useRef<HTMLDivElement>(null);
   const activePlayClipIndexRef = useRef<number>(0);
   const lastUiTimeEmitMsRef = useRef<number>(0);
-  const lastBlurSyncMsRef = useRef<number>(0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -192,6 +225,10 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     width: 225,
     height: 400,
   });
+  const [videoNaturalSize, setVideoNaturalSize] = useState<{ width: number; height: number } | null>(
+    null
+  );
+  const [activeContentCrop, setActiveContentCrop] = useState<NormalizedCropRect>(FULL_CROP);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [pullDragPx, setPullDragPx] = useState(0);
 
@@ -232,6 +269,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   );
 
   const activeClip = activeMapping?.clip ?? timelineClips[0];
+  const activeIsOutro = isOutroClip(activeClip);
 
   const platformSpec = PLATFORM_SPECS.find((p) => p.id === platform) ?? PLATFORM_SPECS[0];
   const targetRatio = platformSpec.ratioNum / platformSpec.ratioDen;
@@ -293,8 +331,15 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         v.muted = shouldMute;
       }
     }
-    if (blurVideoRef.current && Math.abs(blurVideoRef.current.playbackRate - combinedSpeed) > 0.01) {
-      blurVideoRef.current.playbackRate = combinedSpeed;
+    const oa = outroAudioRef.current;
+    if (oa) {
+      const outroVol = Math.max(0, Math.min(1, (videoEdit.volume ?? 100) / 100));
+      if (Math.abs(oa.volume - outroVol) > 0.01) {
+        oa.volume = outroVol;
+      }
+      if (oa.muted !== isMuted) {
+        oa.muted = isMuted;
+      }
     }
   }, [
     activeClipId,
@@ -318,12 +363,27 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       activePlayClipIndexRef.current = mapped.clipIndex;
     }
     if (mapped && videoRef.current) {
-      videoRef.current.currentTime = mapped.sourceTime;
-      if (blurVideoRef.current) {
-        blurVideoRef.current.currentTime = mapped.sourceTime;
+      if (isOutroClip(mapped.clip)) {
+        if (!videoRef.current.paused) videoRef.current.pause();
+        if (outroAudioRef.current) {
+          try {
+            outroAudioRef.current.currentTime = Math.max(0, mapped.clipLocalTime);
+          } catch {
+            // Ignore seek before metadata loaded
+          }
+          if (isPlaying) {
+            outroAudioRef.current.muted = isMuted;
+            void outroAudioRef.current.play().catch(() => {});
+          }
+        }
+      } else {
+        if (outroAudioRef.current && !outroAudioRef.current.paused) {
+          outroAudioRef.current.pause();
+        }
+        videoRef.current.currentTime = mapped.sourceTime;
       }
     }
-  }, [seekRequest, totalTimelineDuration, onTimeUpdate]);
+  }, [seekRequest, totalTimelineDuration, onTimeUpdate, isPlaying, isMuted]);
 
   // External play-from-start trigger (e.g. Live listen)
   useEffect(() => {
@@ -332,7 +392,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     onTimeUpdate(0);
     currentTimeRef.current = 0;
     activePlayClipIndexRef.current = 0;
-    if (videoRef.current && mapped) {
+    if (videoRef.current && mapped && !isOutroClip(mapped.clip)) {
       const combinedSpeed = Math.max(
         0.25,
         Math.min(4, (mapped.clip.speed || 1) * (videoEditRef.current.speed || 1))
@@ -346,11 +406,6 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       videoRef.current.muted = isMuted || mapped.clip.muted;
       videoRef.current.currentTime = mapped.sourceTime;
       void videoRef.current.play().catch(() => {});
-      if (blurVideoRef.current) {
-        blurVideoRef.current.playbackRate = combinedSpeed;
-        blurVideoRef.current.currentTime = mapped.sourceTime;
-        void blurVideoRef.current.play().catch(() => {});
-      }
     }
     setIsPlaying(true);
   }, [playFromStartSeq, onTimeUpdate, isMuted]);
@@ -358,6 +413,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   useEffect(() => {
     setVideoError(null);
     setIsPlaying(false);
+    outroAudioRef.current?.pause();
+    setVideoNaturalSize(null);
+    setActiveContentCrop(FULL_CROP);
+    activeCropRef.current = FULL_CROP;
+    lastCropProbeMsRef.current = 0;
     activePlayClipIndexRef.current = 0;
   }, [source.id]);
 
@@ -367,16 +427,90 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       if (document.hidden && isPlaying) {
         setIsPlaying(false);
         videoRef.current?.pause();
-        blurVideoRef.current?.pause();
+        outroAudioRef.current?.pause();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [isPlaying]);
 
-  // Master hardware-clock playback loop:
-  // Uses <video>.currentTime as the authoritative audio/video clock (ZERO mid-clip seeks!)
-  // so mobile & desktop playback stays 100% smooth with uninterrupted hardware audio.
+  const paintBlurBackdrop = useCallback(
+    (forceProbe = false, extraFilterCss = 'none') => {
+      const vid = videoRef.current;
+      const canvas = blurCanvasRef.current;
+      if (!vid || !canvas || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
+
+      const now = performance.now();
+      if (forceProbe || now - lastCropProbeMsRef.current > 1800) {
+        lastCropProbeMsRef.current = now;
+        if (!blurProbeCanvasRef.current && typeof document !== 'undefined') {
+          blurProbeCanvasRef.current = document.createElement('canvas');
+        }
+        const detected = sampleVideoActiveContentCrop(vid, blurProbeCanvasRef.current);
+        const prev = activeCropRef.current;
+        if (
+          Math.abs(detected.sx - prev.sx) > 0.025 ||
+          Math.abs(detected.sy - prev.sy) > 0.025 ||
+          Math.abs(detected.sw - prev.sw) > 0.025 ||
+          Math.abs(detected.sh - prev.sh) > 0.025
+        ) {
+          activeCropRef.current = detected;
+          setActiveContentCrop(detected);
+        }
+      }
+
+      const cw = Math.max(120, Math.min(360, Math.round(frameSize.width)));
+      const ch = Math.max(120, Math.min(640, Math.round(frameSize.height)));
+      if (canvas.width !== cw) canvas.width = cw;
+      if (canvas.height !== ch) canvas.height = ch;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      if (!blurScratchCanvasRef.current && typeof document !== 'undefined') {
+        blurScratchCanvasRef.current = document.createElement('canvas');
+      }
+
+      drawBlurredBackdropOnCanvas({
+        ctx,
+        source: vid,
+        srcW: vid.videoWidth,
+        srcH: vid.videoHeight,
+        dstW: cw,
+        dstH: ch,
+        crop: activeCropRef.current,
+        extraFilter: extraFilterCss,
+        scratchCanvas: blurScratchCanvasRef.current,
+      });
+    },
+    [frameSize.width, frameSize.height]
+  );
+
+  const paintOutroCanvas = useCallback(
+    (localSec: number) => {
+      const canvas = outroCanvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+      const cw = Math.max(120, Math.round(frameSize.width * dpr));
+      const ch = Math.max(120, Math.round(frameSize.height * dpr));
+      if (canvas.width !== cw) canvas.width = cw;
+      if (canvas.height !== ch) canvas.height = ch;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      drawOutroFrameOnCanvas(ctx, cw, ch, localSec);
+    },
+    [frameSize.width, frameSize.height]
+  );
+
+  // Paint End Scene outro frame whenever scrubbing or paused on the outro clip
+  useEffect(() => {
+    if (!activeIsOutro) return;
+    if (videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+    paintOutroCanvas(activeMapping?.clipLocalTime ?? 0);
+  }, [activeIsOutro, activeMapping?.clipLocalTime, paintOutroCanvas]);
+
+  // Master hardware-clock playback loop (with seamless 60fps wall-clock handoff for End Scene outro clip)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -389,8 +523,56 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
 
       const clips = clipsRef.current;
       const vid = videoRef.current;
+      const activeIdx = Math.max(0, Math.min(clips.length - 1, activePlayClipIndexRef.current));
+      const activeSegNow = clips[activeIdx];
 
-      if (!source.embedOnly && vid && clips.length > 0) {
+      if (!source.embedOnly && vid && clips.length > 0 && isOutroClip(activeSegNow)) {
+        // Playing the ClipStudio End Scene outro clip: keep <video> paused, animate outro canvas at 60fps, and sync stinger audio
+        if (!vid.paused) vid.pause();
+        const spans = getClipTimelineSpans(clips);
+        const span = spans[activeIdx];
+        const oa = outroAudioRef.current;
+        const nextTime = currentTimeRef.current + dt;
+        if (nextTime >= span.timelineEnd - 0.01) {
+          if (oa && !oa.paused) oa.pause();
+          const nextIdx = (activeIdx + 1) % spans.length;
+          const nextSpan = spans[nextIdx];
+          activePlayClipIndexRef.current = nextIdx;
+          currentTimeRef.current = nextSpan.timelineStart;
+          if (!isOutroClip(nextSpan.clip)) {
+            vid.currentTime = nextSpan.clip.sourceStart;
+            void vid.play().catch(() => {});
+          }
+          lastUiTimeEmitMsRef.current = now;
+          onTimeUpdate(nextSpan.timelineStart);
+        } else {
+          const localSec = Math.max(0, nextTime - span.timelineStart);
+          if (oa) {
+            oa.muted = isMuted;
+            oa.volume = Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
+            if (oa.paused && localSec < Math.max(0.2, span.duration - 0.12)) {
+              try {
+                oa.currentTime = localSec;
+              } catch {
+                // Ignore
+              }
+              void oa.play().catch(() => {});
+            } else if (!oa.paused && Math.abs(oa.currentTime - localSec) > 0.28) {
+              try {
+                oa.currentTime = localSec;
+              } catch {
+                // Ignore
+              }
+            }
+          }
+          currentTimeRef.current = nextTime;
+          paintOutroCanvas(localSec);
+          if (now - lastUiTimeEmitMsRef.current >= 50) {
+            lastUiTimeEmitMsRef.current = now;
+            onTimeUpdate(Math.round(nextTime * 100) / 100);
+          }
+        }
+      } else if (!source.embedOnly && vid && clips.length > 0) {
         // Never fight the video decoder while a boundary seek is in flight
         if (!vid.seeking) {
           const step = stepPlaybackFromVideoClock(
@@ -404,52 +586,53 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           currentTimeRef.current = step.timelineTime;
 
           const activeSeg = clips[step.activeClipIndex] ?? clips[0];
-          const targetSpeed = Math.max(
-            0.25,
-            Math.min(4, (activeSeg.speed || 1) * (videoEditRef.current.speed || 1))
-          );
-          if (Math.abs(vid.playbackRate - targetSpeed) > 0.02) {
-            vid.playbackRate = targetSpeed;
-          }
-          const combinedVol = Math.max(
-            0,
-            Math.min(1, ((activeSeg.volume ?? 100) / 100) * ((videoEditRef.current.volume ?? 100) / 100))
-          );
-          if (Math.abs(vid.volume - combinedVol) > 0.02) {
-            vid.volume = combinedVol;
-          }
-          const shouldMute = isMuted || activeSeg.muted;
-          if (vid.muted !== shouldMute) {
-            vid.muted = shouldMute;
-          }
-
-          // ONLY seek <video> when crossing a non-contiguous clip seam or looping back to start
-          if (step.seekVideoTo !== null) {
-            vid.currentTime = step.seekVideoTo;
-            if (vid.paused || vid.ended) {
-              void vid.play().catch(() => {});
-            }
-            if (blurVideoRef.current) {
-              blurVideoRef.current.playbackRate = targetSpeed;
-              blurVideoRef.current.currentTime = step.seekVideoTo;
-              if (blurVideoRef.current.paused || blurVideoRef.current.ended) {
-                void blurVideoRef.current.play().catch(() => {});
+          if (isOutroClip(activeSeg)) {
+            if (!vid.paused) vid.pause();
+            paintOutroCanvas(0);
+            const oa = outroAudioRef.current;
+            if (oa) {
+              oa.muted = isMuted;
+              oa.volume = Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
+              try {
+                oa.currentTime = 0;
+              } catch {
+                // Ignore
               }
+              void oa.play().catch(() => {});
             }
           } else {
-            // Keep optional background blur video loosely aligned without spamming seeks
-            const bv = blurVideoRef.current;
-            if (bv) {
-              if (Math.abs(bv.playbackRate - targetSpeed) > 0.02) {
-                bv.playbackRate = targetSpeed;
+            if (outroAudioRef.current && !outroAudioRef.current.paused) {
+              outroAudioRef.current.pause();
+            }
+            const targetSpeed = Math.max(
+              0.25,
+              Math.min(4, (activeSeg.speed || 1) * (videoEditRef.current.speed || 1))
+            );
+            if (Math.abs(vid.playbackRate - targetSpeed) > 0.02) {
+              vid.playbackRate = targetSpeed;
+            }
+            const combinedVol = Math.max(
+              0,
+              Math.min(1, ((activeSeg.volume ?? 100) / 100) * ((videoEditRef.current.volume ?? 100) / 100))
+            );
+            if (Math.abs(vid.volume - combinedVol) > 0.02) {
+              vid.volume = combinedVol;
+            }
+            const shouldMute = isMuted || activeSeg.muted;
+            if (vid.muted !== shouldMute) {
+              vid.muted = shouldMute;
+            }
+
+            // ONLY seek <video> when crossing a non-contiguous clip seam or looping back to start
+            if (step.seekVideoTo !== null) {
+              vid.currentTime = step.seekVideoTo;
+              if (vid.paused || vid.ended) {
+                void vid.play().catch(() => {});
               }
-              if (now - lastBlurSyncMsRef.current > 1500 && Math.abs(bv.currentTime - vid.currentTime) > 0.8) {
-                lastBlurSyncMsRef.current = now;
-                bv.currentTime = vid.currentTime;
-              }
-              if (bv.paused && bv.readyState >= 2 && !vid.paused) {
-                void bv.play().catch(() => {});
-              }
+            }
+
+            if (fitMode === 'contain-blur') {
+              paintBlurBackdrop(false);
             }
           }
 
@@ -480,17 +663,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       if (videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
       }
-      if (blurVideoRef.current && !blurVideoRef.current.paused) {
-        blurVideoRef.current.pause();
+      if (outroAudioRef.current && !outroAudioRef.current.paused) {
+        outroAudioRef.current.pause();
       }
     };
-  }, [isPlaying, isMuted, source.embedOnly, onTimeUpdate]);
+  }, [isPlaying, isMuted, source.embedOnly, fitMode, onTimeUpdate, paintBlurBackdrop, paintOutroCanvas]);
 
   const togglePlay = () => {
     if (isPlaying) {
       setIsPlaying(false);
       videoRef.current?.pause();
-      blurVideoRef.current?.pause();
+      outroAudioRef.current?.pause();
       return;
     }
 
@@ -499,32 +682,42 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       activePlayClipIndexRef.current = mapped.clipIndex;
     }
     if (videoRef.current && mapped && !source.embedOnly) {
-      const vid = videoRef.current;
-      const combinedSpeed = Math.max(
-        0.25,
-        Math.min(4, (mapped.clip.speed || 1) * (videoEditRef.current.speed || 1))
-      );
-      const combinedVol = Math.max(
-        0,
-        Math.min(1, ((mapped.clip.volume ?? 100) / 100) * ((videoEditRef.current.volume ?? 100) / 100))
-      );
-      const shouldMute = isMuted || mapped.clip.muted;
-      vid.playbackRate = combinedSpeed;
-      vid.volume = combinedVol;
-      vid.muted = shouldMute;
+      if (isOutroClip(mapped.clip)) {
+        videoRef.current.pause();
+        const oa = outroAudioRef.current;
+        if (oa) {
+          oa.muted = isMuted;
+          oa.volume = Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
+          try {
+            oa.currentTime = Math.max(0, mapped.clipLocalTime);
+          } catch {
+            // Ignore
+          }
+          void oa.play().catch(() => {});
+        }
+      } else {
+        outroAudioRef.current?.pause();
+        const vid = videoRef.current;
+        const combinedSpeed = Math.max(
+          0.25,
+          Math.min(4, (mapped.clip.speed || 1) * (videoEditRef.current.speed || 1))
+        );
+        const combinedVol = Math.max(
+          0,
+          Math.min(1, ((mapped.clip.volume ?? 100) / 100) * ((videoEditRef.current.volume ?? 100) / 100))
+        );
+        const shouldMute = isMuted || mapped.clip.muted;
+        vid.playbackRate = combinedSpeed;
+        vid.volume = combinedVol;
+        vid.muted = shouldMute;
 
-      const outOfBounds =
-        vid.currentTime < mapped.clip.sourceStart - 0.1 ||
-        vid.currentTime >= mapped.clip.sourceEnd - 0.08;
-      if (outOfBounds || Math.abs(vid.currentTime - mapped.sourceTime) > 0.35) {
-        vid.currentTime = mapped.sourceTime;
-      }
-      void vid.play().catch(() => {});
-
-      if (blurVideoRef.current) {
-        blurVideoRef.current.playbackRate = combinedSpeed;
-        blurVideoRef.current.currentTime = vid.currentTime;
-        void blurVideoRef.current.play().catch(() => {});
+        const outOfBounds =
+          vid.currentTime < mapped.clip.sourceStart - 0.1 ||
+          vid.currentTime >= mapped.clip.sourceEnd - 0.08;
+        if (outOfBounds || Math.abs(vid.currentTime - mapped.sourceTime) > 0.35) {
+          vid.currentTime = mapped.sourceTime;
+        }
+        void vid.play().catch(() => {});
       }
     }
     setIsPlaying(true);
@@ -535,11 +728,8 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     currentTimeRef.current = 0;
     activePlayClipIndexRef.current = 0;
     const mapped = mapTimelineTimeToClip(clipsRef.current, 0);
-    if (videoRef.current && mapped) {
+    if (videoRef.current && mapped && !isOutroClip(mapped.clip)) {
       videoRef.current.currentTime = mapped.sourceTime;
-      if (blurVideoRef.current) {
-        blurVideoRef.current.currentTime = mapped.sourceTime;
-      }
     }
   };
 
@@ -778,6 +968,25 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       ? Math.ceil(source.clipEndOffset)
       : undefined;
 
+  // Keep Blur BG canvas freshly painted whenever fitMode, frameSize, filter, or paused currentTime changes
+  useEffect(() => {
+    if (fitMode !== 'contain-blur' || activeIsOutro) return;
+    paintBlurBackdrop(true, combinedCssFilter);
+  }, [fitMode, activeIsOutro, currentTime, combinedCssFilter, frameSize.width, frameSize.height, paintBlurBackdrop]);
+
+  // Exact fitted foreground box in Blur BG mode so WebKit never paints black <video> margins
+  // and any baked-in letterbox bars are cropped cleanly out to expose the blurred video behind them
+  const blurFgBox = useMemo(() => {
+    if (fitMode !== 'contain-blur' || !videoNaturalSize) return null;
+    return computeForegroundContainRect(
+      videoNaturalSize.width,
+      videoNaturalSize.height,
+      frameSize.width,
+      frameSize.height,
+      activeContentCrop
+    );
+  }, [fitMode, videoNaturalSize, frameSize.width, frameSize.height, activeContentCrop]);
+
   return (
     <section
       aria-label="Video player"
@@ -846,73 +1055,150 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
               }}
             >
               {fitMode === 'contain-blur' && source.streamUrl && (
+                <canvas
+                  ref={blurCanvasRef}
+                  data-testid="player-bg-blur-video"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-0 h-full w-full"
+                />
+              )}
+              {fitMode === 'contain-blur' && blurFgBox ? (
+                <div
+                  data-testid="player-blur-fg-wrapper"
+                  style={{
+                    position: 'absolute',
+                    left: `${blurFgBox.dx}px`,
+                    top: `${blurFgBox.dy}px`,
+                    width: `${blurFgBox.dw}px`,
+                    height: `${blurFgBox.dh}px`,
+                    transform: videoTransformCss === 'none' ? undefined : videoTransformCss,
+                    boxShadow: '0 10px 32px rgba(0,0,0,0.45)',
+                  }}
+                  className="z-10 overflow-hidden transition-transform duration-75"
+                >
+                  <video
+                    key={`${source.id}-${source.streamUrl ?? ''}`}
+                    ref={videoRef}
+                    src={source.streamUrl}
+                    poster={source.thumbnailUrl}
+                    crossOrigin="anonymous"
+                    muted={isMuted || activeClip?.muted}
+                    playsInline
+                    preload="auto"
+                    style={{
+                      position: 'absolute',
+                      left: `${-(activeContentCrop.sx / Math.max(0.01, activeContentCrop.sw)) * blurFgBox.dw}px`,
+                      top: `${-(activeContentCrop.sy / Math.max(0.01, activeContentCrop.sh)) * blurFgBox.dh}px`,
+                      width: `${blurFgBox.dw / Math.max(0.01, activeContentCrop.sw)}px`,
+                      height: `${blurFgBox.dh / Math.max(0.01, activeContentCrop.sh)}px`,
+                      maxWidth: 'none',
+                      objectFit: 'fill',
+                      filter: combinedCssFilter === 'none' ? undefined : combinedCssFilter,
+                    }}
+                    onLoadedMetadata={(e) => {
+                      const vid = e.currentTarget;
+                      if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+                        setVideoNaturalSize({ width: vid.videoWidth, height: vid.videoHeight });
+                      }
+                    }}
+                    onLoadedData={(e) => {
+                      const vid = e.currentTarget;
+                      if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+                        setVideoNaturalSize({ width: vid.videoWidth, height: vid.videoHeight });
+                      }
+                      if (vid.paused && vid.currentTime === 0) {
+                        const initialSrc = activeMapping?.sourceTime ?? 0.05;
+                        const initialPaint = Math.min(
+                          Math.max(0.05, initialSrc),
+                          Math.max(0.05, (vid.duration || source.duration) - 0.1)
+                        );
+                        if (Number.isFinite(initialPaint) && initialPaint > 0) {
+                          vid.currentTime = initialPaint;
+                        }
+                      }
+                      paintBlurBackdrop(true, combinedCssFilter);
+                    }}
+                    onSeeked={() => paintBlurBackdrop(true, combinedCssFilter)}
+                    onError={() =>
+                      setVideoError(
+                        'This video could not be decoded in your browser. Please try uploading the file again.'
+                      )
+                    }
+                  />
+                </div>
+              ) : (
                 <video
-                  key={`blur-${source.id}-${source.streamUrl}`}
-                  ref={blurVideoRef}
+                  key={`${source.id}-${source.streamUrl ?? ''}`}
+                  ref={videoRef}
                   src={source.streamUrl}
                   poster={source.thumbnailUrl}
                   crossOrigin="anonymous"
-                  preload="auto"
-                  muted
+                  muted={isMuted || activeClip?.muted}
                   playsInline
-                  aria-hidden="true"
+                  preload="auto"
                   style={{
-                    filter: `blur(20px)${combinedCssFilter !== 'none' ? ` ${combinedCssFilter}` : ''}`,
+                    transform: videoTransformCss === 'none' ? undefined : videoTransformCss,
+                    filter: combinedCssFilter === 'none' ? undefined : combinedCssFilter,
                   }}
-                  className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-50"
+                  onLoadedMetadata={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+                      setVideoNaturalSize({ width: vid.videoWidth, height: vid.videoHeight });
+                    }
+                  }}
+                  onLoadedData={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+                      setVideoNaturalSize({ width: vid.videoWidth, height: vid.videoHeight });
+                    }
+                    if (vid.paused && vid.currentTime === 0) {
+                      const initialSrc = activeMapping?.sourceTime ?? 0.05;
+                      const initialPaint = Math.min(
+                        Math.max(0.05, initialSrc),
+                        Math.max(0.05, (vid.duration || source.duration) - 0.1)
+                      );
+                      if (Number.isFinite(initialPaint) && initialPaint > 0) {
+                        vid.currentTime = initialPaint;
+                      }
+                    }
+                    if (fitMode === 'contain-blur') {
+                      paintBlurBackdrop(true, combinedCssFilter);
+                    }
+                  }}
+                  onSeeked={() => {
+                    if (fitMode === 'contain-blur') {
+                      paintBlurBackdrop(true, combinedCssFilter);
+                    }
+                  }}
+                  onError={() =>
+                    setVideoError(
+                      'This video could not be decoded in your browser. Please try uploading the file again.'
+                    )
+                  }
+                  className={`relative z-10 h-full w-full transition-transform duration-75 ${
+                    fitMode === 'contain-blur' ? 'object-contain' : 'object-cover'
+                  }`}
                 />
               )}
-              <video
-                key={`${source.id}-${source.streamUrl ?? ''}`}
-                ref={videoRef}
-                src={source.streamUrl}
-                poster={source.thumbnailUrl}
-                crossOrigin="anonymous"
-                muted={isMuted || activeClip?.muted}
-                playsInline
-                preload="auto"
-                style={{
-                  transform: videoTransformCss === 'none' ? undefined : videoTransformCss,
-                  filter: combinedCssFilter === 'none' ? undefined : combinedCssFilter,
-                }}
-                onLoadedData={(e) => {
-                  const vid = e.currentTarget;
-                  if (vid.paused && vid.currentTime === 0) {
-                    const initialSrc = activeMapping?.sourceTime ?? 0.05;
-                    const initialPaint = Math.min(
-                      Math.max(0.05, initialSrc),
-                      Math.max(0.05, (vid.duration || source.duration) - 0.1)
-                    );
-                    if (Number.isFinite(initialPaint) && initialPaint > 0) {
-                      vid.currentTime = initialPaint;
-                    }
-                  }
-                }}
-                onError={() =>
-                  setVideoError(
-                    'This video could not be decoded in your browser. Please try uploading the file again.'
-                  )
-                }
-                className={`relative z-10 h-full w-full transition-transform duration-75 ${
-                  fitMode === 'contain-blur' ? 'object-contain' : 'object-cover'
-                }`}
-              />
 
               {/* Active Video Filter Color Tint Overlay */}
-              {effectiveFilter.overlayColor && effectiveFilter.overlayOpacity && filterStrength > 0 && (
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-[12]"
-                  style={{
-                    backgroundColor: effectiveFilter.overlayColor,
-                    opacity: effectiveFilter.overlayOpacity * filterStrength,
-                    mixBlendMode: effectiveFilter.overlayBlend ?? 'soft-light',
-                  }}
-                />
-              )}
+              {!activeIsOutro &&
+                effectiveFilter.overlayColor &&
+                effectiveFilter.overlayOpacity &&
+                filterStrength > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 z-[12]"
+                    style={{
+                      backgroundColor: effectiveFilter.overlayColor,
+                      opacity: effectiveFilter.overlayOpacity * filterStrength,
+                      mixBlendMode: effectiveFilter.overlayBlend ?? 'soft-light',
+                    }}
+                  />
+                )}
 
               {/* Per-Clip Flash Effect Overlay */}
-              {clipFxStyle.flashAlpha > 0.01 && (
+              {!activeIsOutro && clipFxStyle.flashAlpha > 0.01 && (
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-0 z-[13] bg-white"
@@ -921,7 +1207,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
               )}
 
               {/* Live Vignette Overlay */}
-              {totalVignette > 0 && (
+              {!activeIsOutro && totalVignette > 0 && (
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-0 z-[14]"
@@ -931,7 +1217,29 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                 />
               )}
 
-              {videoError && (
+              {/* Hidden synthesized End Scene stinger audio player */}
+              {outroAudioUrl && (
+                <audio
+                  ref={outroAudioRef}
+                  data-testid="player-outro-audio"
+                  src={outroAudioUrl}
+                  preload="auto"
+                  playsInline
+                  className="hidden"
+                />
+              )}
+
+              {/* Live ClipStudio End Scene Outro Canvas (when playhead is on the End Scene clip) */}
+              {activeIsOutro && (
+                <canvas
+                  ref={outroCanvasRef}
+                  data-testid="player-outro-canvas"
+                  data-outro-sound-ready={outroAudioUrl ? 'true' : 'false'}
+                  className="pointer-events-none absolute inset-0 z-[16] h-full w-full bg-white"
+                />
+              )}
+
+              {videoError && !activeIsOutro && (
                 <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 p-4 text-center text-xs font-medium text-white">
                   {videoError}
                 </div>
@@ -955,134 +1263,265 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             </button>
           )}
 
-          {/* Overlay Media Layer (Additional Videos / Images below main clip) */}
-          {overlayMediaClips
-            .filter((clip) => currentTime >= clip.start - 0.02 && currentTime <= clip.end + 0.02)
-            .map((clip) => {
-              const isSelected = clip.id === selectedOverlayMediaId;
-              const isCover = clip.fitMode === 'cover';
-              return (
-                <div
-                  key={clip.id}
-                  data-testid={`overlay-media-frame-${clip.id}`}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    onSelectOverlayMedia?.(clip.id);
-                    onSelectText(null);
-                    onSelectCaption?.(false);
-                    onSelectWatermark?.(false);
-                    if (isCover || !onUpdateOverlayMedia) return;
-                    const parent = frameElRef.current;
-                    if (!parent) return;
-                    const rect = parent.getBoundingClientRect();
-                    const startClientX = e.clientX;
-                    const startClientY = e.clientY;
-                    const origX = clip.x;
-                    const origY = clip.y;
+          {/* Overlay Media Layer (Additional Videos / Images below main clip, resolution-aware & resizable) */}
+          {!activeIsOutro &&
+            overlayMediaClips
+              .filter((clip) => currentTime >= clip.start - 0.02 && currentTime <= clip.end + 0.02)
+              .map((clip) => {
+                const isSelected = clip.id === selectedOverlayMediaId;
+                const isCover = clip.fitMode === 'cover';
+                const stageRatio = frameSize.width / Math.max(1, frameSize.height);
+                const resolvedHeightPct = resolveOverlayHeightPct(clip, stageRatio);
 
-                    const onMove = (ev: PointerEvent) => {
-                      const nextX = Math.max(
-                        10,
-                        Math.min(90, origX + ((ev.clientX - startClientX) / Math.max(1, rect.width)) * 100)
-                      );
-                      const nextY = Math.max(
-                        10,
-                        Math.min(90, origY + ((ev.clientY - startClientY) / Math.max(1, rect.height)) * 100)
-                      );
-                      onUpdateOverlayMedia(clip.id, {
-                        x: Math.round(nextX * 10) / 10,
-                        y: Math.round(nextY * 10) / 10,
-                      });
-                    };
-                    const onUp = () => {
-                      window.removeEventListener('pointermove', onMove);
-                      window.removeEventListener('pointerup', onUp);
-                      window.removeEventListener('pointercancel', onUp);
-                    };
-                    window.addEventListener('pointermove', onMove);
-                    window.addEventListener('pointerup', onUp);
-                    window.addEventListener('pointercancel', onUp);
-                  }}
-                  style={
-                    isCover
-                      ? {
-                          inset: 0,
-                          opacity: clip.opacity,
-                        }
-                      : {
-                          left: `${clip.x}%`,
-                          top: `${clip.y}%`,
-                          width: `${Math.max(18, Math.min(100, clip.widthPct))}%`,
-                          aspectRatio: '16 / 10',
-                          transform: 'translate(-50%, -50%)',
-                          opacity: clip.opacity,
-                          borderRadius: `${clip.borderRadius}px`,
-                        }
+                const handleNaturalDimensions = (nw: number, nh: number) => {
+                  if (!onUpdateOverlayMedia || (clip.naturalWidth === nw && clip.naturalHeight === nh)) {
+                    return;
                   }
-                  className={`absolute z-[18] overflow-hidden select-none touch-none ${
-                    isCover ? '' : 'shadow-xl cursor-grab active:cursor-grabbing'
-                  } ${isSelected && !isCover ? 'ring-2 ring-[#0A84FF]' : ''}`}
-                >
-                  {clip.kind === 'image' ? (
-                    <img
-                      src={clip.url}
-                      alt={clip.title}
-                      draggable={false}
-                      className="h-full w-full object-cover pointer-events-none select-none"
-                    />
-                  ) : (
-                    <OverlayVideoElement
-                      clip={clip}
-                      currentTime={currentTime}
-                      isPlaying={isPlaying}
-                      globalMuted={isMuted}
-                    />
-                  )}
-                </div>
-              );
-            })}
+                  const hasExplicit = typeof clip.heightPct === 'number' && clip.heightPct > 0;
+                  const nextBox = hasExplicit
+                    ? {}
+                    : computeInitialOverlayBox(nw, nh, stageRatio, clip.widthPct);
+                  onUpdateOverlayMedia(clip.id, {
+                    naturalWidth: nw,
+                    naturalHeight: nh,
+                    ...nextBox,
+                  });
+                };
+
+                const startResize = (
+                  e: React.PointerEvent<HTMLButtonElement>,
+                  mode: 'corner' | 'width' | 'height'
+                ) => {
+                  e.stopPropagation();
+                  if (!onUpdateOverlayMedia || !frameElRef.current) return;
+                  const rect = frameElRef.current.getBoundingClientRect();
+                  const startClientX = e.clientX;
+                  const startClientY = e.clientY;
+                  const origW = clip.widthPct;
+                  const origH = resolvedHeightPct;
+
+                  const onMove = (ev: PointerEvent) => {
+                    const dwPct = ((ev.clientX - startClientX) / Math.max(1, rect.width)) * 200;
+                    const dhPct = ((ev.clientY - startClientY) / Math.max(1, rect.height)) * 200;
+
+                    if (mode === 'width') {
+                      const nextBox = resizeOverlayWidth(
+                        { ...clip, widthPct: origW, heightPct: origH },
+                        origW + dwPct,
+                        stageRatio
+                      );
+                      onUpdateOverlayMedia(clip.id, nextBox);
+                    } else if (mode === 'height') {
+                      const nextBox = resizeOverlayHeight(
+                        { ...clip, widthPct: origW, heightPct: origH },
+                        origH + dhPct,
+                        stageRatio
+                      );
+                      onUpdateOverlayMedia(clip.id, nextBox);
+                    } else {
+                      // Corner drag scales smoothly along the dominant axis
+                      const delta = Math.abs(dwPct) >= Math.abs(dhPct) ? dwPct : dhPct;
+                      if (clip.lockAspect === false) {
+                        onUpdateOverlayMedia(clip.id, {
+                          widthPct: Math.round(Math.max(10, Math.min(100, origW + dwPct)) * 10) / 10,
+                          heightPct: Math.round(Math.max(10, Math.min(100, origH + dhPct)) * 10) / 10,
+                        });
+                      } else {
+                        const nextBox = resizeOverlayWidth(
+                          { ...clip, widthPct: origW, heightPct: origH, lockAspect: true },
+                          origW + delta,
+                          stageRatio
+                        );
+                        onUpdateOverlayMedia(clip.id, nextBox);
+                      }
+                    }
+                  };
+
+                  const onUp = () => {
+                    window.removeEventListener('pointermove', onMove);
+                    window.removeEventListener('pointerup', onUp);
+                    window.removeEventListener('pointercancel', onUp);
+                  };
+                  window.addEventListener('pointermove', onMove);
+                  window.addEventListener('pointerup', onUp);
+                  window.addEventListener('pointercancel', onUp);
+                };
+
+                return (
+                  <div
+                    key={clip.id}
+                    data-testid={`overlay-media-frame-${clip.id}`}
+                    onPointerDown={(e) => {
+                      if ((e.target as HTMLElement).closest('button')) return;
+                      e.stopPropagation();
+                      onSelectOverlayMedia?.(clip.id);
+                      onSelectText(null);
+                      onSelectCaption?.(false);
+                      onSelectWatermark?.(false);
+                      if (isCover || !onUpdateOverlayMedia) return;
+                      const parent = frameElRef.current;
+                      if (!parent) return;
+                      const rect = parent.getBoundingClientRect();
+                      const startClientX = e.clientX;
+                      const startClientY = e.clientY;
+                      const origX = clip.x;
+                      const origY = clip.y;
+
+                      const onMove = (ev: PointerEvent) => {
+                        const nextX = Math.max(
+                          5,
+                          Math.min(95, origX + ((ev.clientX - startClientX) / Math.max(1, rect.width)) * 100)
+                        );
+                        const nextY = Math.max(
+                          5,
+                          Math.min(95, origY + ((ev.clientY - startClientY) / Math.max(1, rect.height)) * 100)
+                        );
+                        onUpdateOverlayMedia(clip.id, {
+                          x: Math.round(nextX * 10) / 10,
+                          y: Math.round(nextY * 10) / 10,
+                        });
+                      };
+                      const onUp = () => {
+                        window.removeEventListener('pointermove', onMove);
+                        window.removeEventListener('pointerup', onUp);
+                        window.removeEventListener('pointercancel', onUp);
+                      };
+                      window.addEventListener('pointermove', onMove);
+                      window.addEventListener('pointerup', onUp);
+                      window.addEventListener('pointercancel', onUp);
+                    }}
+                    style={
+                      isCover
+                        ? {
+                            inset: 0,
+                            opacity: clip.opacity,
+                          }
+                        : {
+                            left: `${clip.x}%`,
+                            top: `${clip.y}%`,
+                            width: `${Math.max(10, Math.min(100, clip.widthPct))}%`,
+                            height: `${Math.max(10, Math.min(100, resolvedHeightPct))}%`,
+                            transform: 'translate(-50%, -50%)',
+                            opacity: clip.opacity,
+                            borderRadius: `${clip.borderRadius}px`,
+                          }
+                    }
+                    className={`absolute z-[18] select-none touch-none ${
+                      isCover ? 'overflow-hidden' : 'shadow-xl cursor-grab active:cursor-grabbing'
+                    } ${isSelected && !isCover ? 'ring-2 ring-[#0A84FF]' : ''}`}
+                  >
+                    <div
+                      className="h-full w-full overflow-hidden"
+                      style={!isCover ? { borderRadius: `${clip.borderRadius}px` } : undefined}
+                    >
+                      {clip.kind === 'image' ? (
+                        <img
+                          src={clip.url}
+                          alt={clip.title}
+                          draggable={false}
+                          onLoad={(e) => {
+                            const nw = e.currentTarget.naturalWidth;
+                            const nh = e.currentTarget.naturalHeight;
+                            if (nw > 0 && nh > 0) handleNaturalDimensions(nw, nh);
+                          }}
+                          className="h-full w-full object-cover pointer-events-none select-none"
+                        />
+                      ) : (
+                        <OverlayVideoElement
+                          clip={clip}
+                          currentTime={currentTime}
+                          isPlaying={isPlaying}
+                          globalMuted={isMuted}
+                          onNaturalDimensions={handleNaturalDimensions}
+                        />
+                      )}
+                    </div>
+
+                    {/* Interactive On-Frame Resize & Delete Handles when selected */}
+                    {isSelected && !isCover && (
+                      <>
+                        {onDeleteOverlayMedia && (
+                          <button
+                            type="button"
+                            aria-label={`Delete ${clip.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteOverlayMedia(clip.id);
+                            }}
+                            className="absolute -right-2.5 -top-2.5 z-30 flex h-5 w-5 items-center justify-center rounded-full bg-[#FF3B30] text-white shadow-md hover:scale-110 cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Resize media width"
+                          onPointerDown={(e) => startResize(e, 'width')}
+                          className="absolute -right-1.5 top-1/2 z-30 h-6 w-3 -translate-y-1/2 rounded-full bg-[#0A84FF] ring-2 ring-white shadow-sm cursor-ew-resize"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Resize media height"
+                          onPointerDown={(e) => startResize(e, 'height')}
+                          className="absolute -bottom-1.5 left-1/2 z-30 h-3 w-6 -translate-x-1/2 rounded-full bg-[#0A84FF] ring-2 ring-white shadow-sm cursor-ns-resize"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Resize media proportionally"
+                          onPointerDown={(e) => startResize(e, 'corner')}
+                          className="absolute -bottom-2 -right-2 z-30 h-4 w-4 rounded-full bg-white ring-2 ring-[#0A84FF] shadow-md cursor-nwse-resize"
+                        />
+                      </>
+                    )}
+                  </div>
+                );
+              })}
 
           {/* Interactive Draggable/Pinchable/Resizable Text Overlays */}
-          <TextOverlayLayer
-            items={textOverlays}
-            currentTime={currentTime}
-            selectedId={selectedTextId}
-            onSelect={(id) => {
-              onSelectText(id);
-              if (id) {
-                onSelectCaption?.(false);
+          {!activeIsOutro && (
+            <TextOverlayLayer
+              items={textOverlays}
+              currentTime={currentTime}
+              selectedId={selectedTextId}
+              onSelect={(id) => {
+                onSelectText(id);
+                if (id) {
+                  onSelectCaption?.(false);
+                  onSelectWatermark?.(false);
+                  onSelectOverlayMedia?.(null);
+                }
+              }}
+              onUpdateItem={onUpdateText}
+              onDeleteItem={onDeleteText}
+              previewWidthPx={frameSize.width}
+              previewHeightPx={frameSize.height}
+            />
+          )}
+
+          {!activeIsOutro && (
+            <CaptionOverlay
+              segments={segments}
+              currentTime={currentTime}
+              stylePreset={activeStyle}
+              position={position}
+              overrides={overrides}
+              previewWidthPx={frameSize.width}
+              previewHeightPx={frameSize.height}
+              interactive={Boolean(onChangeCaptionPosition)}
+              selected={captionSelected}
+              onSelect={() => {
+                onSelectCaption?.(true);
+                onSelectText(null);
                 onSelectWatermark?.(false);
                 onSelectOverlayMedia?.(null);
-              }
-            }}
-            onUpdateItem={onUpdateText}
-            onDeleteItem={onDeleteText}
-            previewWidthPx={frameSize.width}
-            previewHeightPx={frameSize.height}
-          />
-
-          <CaptionOverlay
-            segments={segments}
-            currentTime={currentTime}
-            stylePreset={activeStyle}
-            position={position}
-            overrides={overrides}
-            previewWidthPx={frameSize.width}
-            previewHeightPx={frameSize.height}
-            interactive={Boolean(onChangeCaptionPosition)}
-            selected={captionSelected}
-            onSelect={() => {
-              onSelectCaption?.(true);
-              onSelectText(null);
-              onSelectWatermark?.(false);
-              onSelectOverlayMedia?.(null);
-            }}
-            onChangePosition={onChangeCaptionPosition}
-            onChangeFontScale={onChangeCaptionFontScale}
-          />
+              }}
+              onChangePosition={onChangeCaptionPosition}
+              onChangeFontScale={onChangeCaptionFontScale}
+            />
+          )}
 
           {/* Automatic Interactive ClipStudio Watermark (movable, resizable, deletable) */}
-          {watermark && onChangeWatermark && onDeleteWatermark && (
+          {!activeIsOutro && watermark && onChangeWatermark && onDeleteWatermark && (
             <WatermarkOverlay
               watermark={watermark}
               stageWidth={frameSize.width}

@@ -12,6 +12,8 @@ export interface ExportAudioPlan {
   clipStartOffset: number;
   masterSpeed: number;
   masterVolume: number;
+  tailSilenceSec?: number;
+  outroSoundDurationSec?: number;
   clips: ExportAudioClipSpec[];
 }
 
@@ -54,7 +56,8 @@ export function buildAtempoChain(rawSpeed: number): string[] {
 /**
  * Builds a deterministic FFmpeg `filter_complex` string that trims, time-scales,
  * adjusts per-clip & master volume/mute, resamples uniformly (44.1kHz stereo),
- * concatenates all timeline clips in order, and pads tail silence via `apad`
+ * concatenates all timeline clips in order, optionally appends the End Scene stinger
+ * audio input (`outroInputIndex`), and pads tail silence via `apad`
  * so `-shortest` always aligns cleanly with the rendered video duration.
  */
 export function buildTimelineAudioFilterGraph(params: {
@@ -64,6 +67,9 @@ export function buildTimelineAudioFilterGraph(params: {
   inputIndex?: number;
   baseOffsetSec?: number;
   padTail?: boolean;
+  tailPadSec?: number;
+  outroInputIndex?: number;
+  outroDurationSec?: number;
 }): TimelineAudioFilterGraph | null {
   const {
     clips,
@@ -72,6 +78,9 @@ export function buildTimelineAudioFilterGraph(params: {
     inputIndex = 1,
     baseOffsetSec = 0,
     padTail = true,
+    tailPadSec = 0.5,
+    outroInputIndex,
+    outroDurationSec = 0,
   } = params;
 
   if (!Array.isArray(clips) || clips.length === 0) return null;
@@ -125,19 +134,44 @@ export function buildTimelineAudioFilterGraph(params: {
 
   if (segmentLabels.length === 0) return null;
 
+  const hasOutroAudio =
+    typeof outroInputIndex === 'number' &&
+    Number.isInteger(outroInputIndex) &&
+    outroInputIndex >= 0 &&
+    Number.isFinite(outroDurationSec) &&
+    outroDurationSec > 0.1;
+
+  if (hasOutroAudio) {
+    const safeOutroDur = Math.max(0.5, Math.min(10, outroDurationSec));
+    const outroVol = Math.max(0, Math.min(1.5, safeMasterVol / 100));
+    const outroLabel = '[aoutro]';
+    segmentFilters.push(
+      `[${outroInputIndex}:a]atrim=start=0.000:end=${safeOutroDur.toFixed(
+        3
+      )},asetpts=PTS-STARTPTS,volume=${outroVol.toFixed(
+        3
+      )},aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo${outroLabel}`
+    );
+    segmentLabels.push(outroLabel);
+    totalDurationSec += safeOutroDur;
+  }
+
   const outputLabel = '[aout]';
   let filterComplex: string;
 
+  const safePadSec = Math.max(0.5, Math.min(20, Number.isFinite(tailPadSec) ? tailPadSec : 0.5));
+  const padDurStr = Number.isInteger(safePadSec * 10) ? safePadSec.toFixed(1) : safePadSec.toFixed(2);
+
   if (segmentLabels.length === 1) {
     if (padTail) {
-      filterComplex = `${segmentFilters[0]};${segmentLabels[0]}apad=pad_dur=0.5${outputLabel}`;
+      filterComplex = `${segmentFilters[0]};${segmentLabels[0]}apad=pad_dur=${padDurStr}${outputLabel}`;
     } else {
       filterComplex = segmentFilters[0].replace(/\[a0\]$/, outputLabel);
     }
   } else {
     const joined = `${segmentLabels.join('')}concat=n=${segmentLabels.length}:v=0:a=1`;
     if (padTail) {
-      filterComplex = `${segmentFilters.join(';')};${joined}[aconcat];[aconcat]apad=pad_dur=0.5${outputLabel}`;
+      filterComplex = `${segmentFilters.join(';')};${joined}[aconcat];[aconcat]apad=pad_dur=${padDurStr}${outputLabel}`;
     } else {
       filterComplex = `${segmentFilters.join(';')};${joined}${outputLabel}`;
     }
@@ -243,6 +277,15 @@ export function parseExportAudioPlanHeader(rawHeader: string | undefined): Expor
         Number.isFinite(Number(parsed.masterVolume))
           ? Math.max(0, Math.min(200, Number(parsed.masterVolume)))
           : 100,
+      tailSilenceSec:
+        Number.isFinite(Number(parsed.tailSilenceSec)) && Number(parsed.tailSilenceSec) > 0
+          ? Math.min(15, Number(parsed.tailSilenceSec))
+          : 0,
+      outroSoundDurationSec:
+        Number.isFinite(Number(parsed.outroSoundDurationSec)) &&
+        Number(parsed.outroSoundDurationSec) > 0
+          ? Math.min(10, Number(parsed.outroSoundDurationSec))
+          : 0,
       clips,
     };
   } catch {

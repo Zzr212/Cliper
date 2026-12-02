@@ -29,10 +29,29 @@ test('ANIMATION_OPTIONS contains at least 50 unique animations across categories
   }
 });
 
-test('FRAME_STYLES contains at least 20 unique caption frame & backdrop styles', () => {
-  assert.ok(FRAME_STYLES.length >= 20, `Expected >= 20 frame styles, got ${FRAME_STYLES.length}`);
+test('FRAME_STYLES contains at least 30 unique caption frame & backdrop styles', () => {
+  assert.ok(FRAME_STYLES.length >= 30, `Expected >= 30 frame styles, got ${FRAME_STYLES.length}`);
   const ids = new Set(FRAME_STYLES.map((f) => f.id));
   assert.equal(ids.size, FRAME_STYLES.length, 'Frame style IDs must be unique');
+  for (const required of ['speech-bubble', 'notched-cyber', 'parallelogram-skew', 'ticket-stub', 'torn-ribbon']) {
+    assert.ok(ids.has(required as never), `Missing required frame style ${required}`);
+  }
+});
+
+test('ANIMATION_OPTIONS includes all new speech-tracking & creative animations', () => {
+  const ids = new Set(ANIMATION_OPTIONS.map((a) => a.id));
+  for (const required of [
+    'cube-hop',
+    'dot-bounce',
+    'beam-slide',
+    'ring-focus',
+    'spark-jump',
+    'hollow-glass',
+    'word-conveyor',
+    'wavy-trail',
+  ]) {
+    assert.ok(ids.has(required as never), `Missing required animation ${required}`);
+  }
 });
 
 test('All style categories are populated and lookup falls back safely', () => {

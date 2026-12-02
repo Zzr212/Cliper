@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown } from 'lucide-react';
-import type { ExportPlatform } from '../types/studio';
+import { Check, ChevronDown, Sparkles } from 'lucide-react';
+import type { ExportPlatform, VideoFitMode } from '../types/studio';
 import { PLATFORM_SPECS } from '../utils/captionTiming';
 
 interface PlayerFramePickerProps {
   platform: ExportPlatform;
   onSelectPlatform: (platform: ExportPlatform) => void;
+  fitMode?: VideoFitMode;
+  onChangeFitMode?: (fitMode: VideoFitMode) => void;
 }
 
 /**
@@ -83,12 +85,15 @@ const COMPACT_PLATFORM_NAMES: Record<ExportPlatform, string> = {
 export const PlayerFramePicker: React.FC<PlayerFramePickerProps> = ({
   platform,
   onSelectPlatform,
+  fitMode = 'cover',
+  onChangeFitMode,
 }) => {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   const activeSpec = PLATFORM_SPECS.find((p) => p.id === platform) ?? PLATFORM_SPECS[0];
   const compactName = COMPACT_PLATFORM_NAMES[platform] ?? activeSpec.shortLabel;
+  const isBlurBg = fitMode === 'contain-blur';
 
   useEffect(() => {
     if (!open) return;
@@ -113,7 +118,7 @@ export const PlayerFramePicker: React.FC<PlayerFramePickerProps> = ({
       ref={rootRef}
       className="absolute left-1/2 top-2 z-30 -translate-x-1/2 sm:top-3"
     >
-      <div className="relative flex justify-center">
+      <div className="relative flex items-center justify-center gap-1.5">
         <button
           type="button"
           data-testid="player-frame-picker-btn"
@@ -139,6 +144,24 @@ export const PlayerFramePicker: React.FC<PlayerFramePickerProps> = ({
             }`}
           />
         </button>
+
+        {onChangeFitMode && (
+          <button
+            type="button"
+            data-testid="player-bg-blur-toggle"
+            aria-pressed={isBlurBg}
+            title="Fill top/bottom bars with blurred video background (ideal for horizontal clips in 9:16)"
+            onClick={() => onChangeFitMode(isBlurBg ? 'cover' : 'contain-blur')}
+            className={`inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-semibold backdrop-blur-md transition-all active:scale-[0.97] sm:h-9 sm:px-3 sm:text-xs cursor-pointer ${
+              isBlurBg
+                ? 'border-[#0A84FF]/80 bg-[#0A84FF]/85 text-white shadow-[0_0_12px_rgba(10,132,255,0.45)]'
+                : 'border-white/12 bg-black/55 text-white/85 hover:bg-black/75 hover:text-white'
+            }`}
+          >
+            <Sparkles className="h-3 w-3 shrink-0" />
+            <span>Blur BG</span>
+          </button>
+        )}
 
         {open && (
           <div

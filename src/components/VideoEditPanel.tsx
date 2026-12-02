@@ -7,16 +7,19 @@ import {
   RotateCcw,
   RotateCw,
   Sliders,
+  Sparkles,
   Volume2,
   ZoomIn,
 } from 'lucide-react';
 import { DEFAULT_VIDEO_EDIT, hasActiveVideoEdits } from '../data/videoFilters';
-import type { VideoEditSettings } from '../types/studio';
+import type { VideoEditSettings, VideoFitMode } from '../types/studio';
 
 interface VideoEditPanelProps {
   edit: VideoEditSettings;
   onChangeEdit: (next: VideoEditSettings) => void;
   onResetEdit: () => void;
+  fitMode?: VideoFitMode;
+  onChangeFitMode?: (mode: VideoFitMode) => void;
 }
 
 type EditSubTab = 'crop-zoom' | 'transform' | 'adjust' | 'speed';
@@ -41,6 +44,8 @@ export const VideoEditPanel: React.FC<VideoEditPanelProps> = ({
   edit,
   onChangeEdit,
   onResetEdit,
+  fitMode = 'cover',
+  onChangeFitMode,
 }) => {
   const [subTab, setSubTab] = useState<EditSubTab>('crop-zoom');
   const modified = hasActiveVideoEdits(edit);
@@ -100,6 +105,50 @@ export const VideoEditPanel: React.FC<VideoEditPanelProps> = ({
       {/* 1. Crop & Non-destructive Frame Zoom */}
       {subTab === 'crop-zoom' && (
         <div className="flex flex-col gap-3">
+          {/* Background Blur vs Fill Frame */}
+          {onChangeFitMode && (
+            <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#1D1D1F]">
+                  <Sparkles className="h-3.5 w-3.5 text-[#0071E3]" />
+                  <span>Frame Background</span>
+                </div>
+                <span className="text-[11px] text-[#6E6E73]">
+                  Fills top &amp; bottom bars on horizontal clips in 9:16
+                </span>
+              </div>
+              <div className="mt-2.5 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="video-edit-fit-cover"
+                  aria-pressed={fitMode === 'cover'}
+                  onClick={() => onChangeFitMode('cover')}
+                  className={`flex h-10 items-center justify-center rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                    fitMode === 'cover'
+                      ? 'bg-[#0071E3] text-white shadow-xs'
+                      : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+                  }`}
+                >
+                  Fill Frame (Crop)
+                </button>
+                <button
+                  type="button"
+                  data-testid="video-edit-fit-blur"
+                  aria-pressed={fitMode === 'contain-blur'}
+                  onClick={() => onChangeFitMode('contain-blur')}
+                  className={`flex h-10 items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                    fitMode === 'contain-blur'
+                      ? 'bg-[#0071E3] text-white shadow-xs'
+                      : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Background Blur</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Non-destructive Frame Zoom & Pan */}
           <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5">
             <div className="flex items-center justify-between gap-2">

@@ -63,6 +63,7 @@ import type {
 } from './src/types/studio';
 import { extractYouTubeId } from './src/utils/youtube';
 import { computeExportDimensions, distributeWordTimings } from './src/utils/captionTiming';
+import { getOutroStingerWavBytes } from './src/utils/outroSound';
 import {
   AsyncTaskQueue,
   buildUploadScaleFilter,
@@ -4076,6 +4077,16 @@ async function startServer() {
       }
     }
 
+    const outroSoundSec = Math.max(0, audioPlan?.outroSoundDurationSec ?? 0);
+    let outroWavPath: string | null = null;
+    if (outroSoundSec > 0.1) {
+      const candidateWav = path.join(os.tmpdir(), 'clipstudio-outro-stinger-v1.wav');
+      if (!fs.existsSync(candidateWav) || fs.statSync(candidateWav).size < 1000) {
+        fs.writeFileSync(candidateWav, Buffer.from(getOutroStingerWavBytes()));
+      }
+      outroWavPath = candidateWav;
+    }
+
     const audioGraph =
       externalAudioPath && audioPlan && audioPlan.clips.length > 0
         ? buildTimelineAudioFilterGraph({
@@ -4085,13 +4096,18 @@ async function startServer() {
             inputIndex: 1,
             baseOffsetSec: externalBaseOffsetSec,
             padTail: true,
+            tailPadSec: outroWavPath ? 0.5 : 0.5 + (audioPlan.tailSilenceSec ?? 0),
+            outroInputIndex: outroWavPath ? 2 : undefined,
+            outroDurationSec: outroWavPath ? outroSoundSec : 0,
           })
         : null;
 
     const webmHasAudibleAudio =
       !audioGraph && Boolean(inACodec) ? await probeHasAudibleAudio(inPath) : false;
+    const standaloneOutroAudio =
+      !audioGraph && !webmHasAudibleAudio && Boolean(outroWavPath) && outroSoundSec > 0.1;
     const audioStatus: 'included' | 'missing' =
-      audioGraph || webmHasAudibleAudio ? 'included' : 'missing';
+      audioGraph || webmHasAudibleAudio || standaloneOutroAudio ? 'included' : 'missing';
 
     const videoCodecArgs = canCopyExportVideo
       ? ['-c:v', 'copy']
@@ -4124,7 +4140,7 @@ async function startServer() {
           ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
         ];
 
-    const canCopyInAudio = !audioGraph && safeExt !== 'webm' && inACodec === 'aac';
+    const canCopyInAudio = !audioGraph && !standaloneOutroAudio && safeExt !== 'webm' && inACodec === 'aac';
     const audioCodecArgs = canCopyInAudio
       ? ['-c:a', 'copy']
       : safeExt === 'webm'
@@ -4133,6 +4149,7 @@ async function startServer() {
 
     let args: string[];
     if (externalAudioPath && audioGraph) {
+      const outroInputArgs = outroWavPath ? ['-i', outroWavPath] : [];
       args = effectiveVf
         ? [
             '-y',
@@ -4142,6 +4159,7 @@ async function startServer() {
             inPath,
             '-i',
             externalAudioPath,
+            ...outroInputArgs,
             '-filter_complex',
             `[0:v]${effectiveVf}[vout];${audioGraph.filterComplex}`,
             '-map',
@@ -4162,6 +4180,7 @@ async function startServer() {
             inPath,
             '-i',
             externalAudioPath,
+            ...outroInputArgs,
             '-filter_complex',
             audioGraph.filterComplex,
             '-map',
@@ -4191,6 +4210,60 @@ async function startServer() {
         ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
         outPath,
       ];
+    } else if (standaloneOutroAudio && outroWavPath) {
+      const masterSpeed = Math.max(0.25, Math.min(4, audioPlan?.masterSpeed || 1));
+      const mainDurSec = (audioPlan?.clips ?? []).reduce((sum, c) => {
+        const effSpeed = Math.max(0.25, Math.min(4, (c.speed || 1) * masterSpeed));
+        return sum + Math.max(0.05, c.sourceEnd - c.sourceStart) / effSpeed;
+      }, 0);
+      const delayMs = Math.max(0, Math.round(mainDurSec * 1000));
+      const outroVol = Math.max(0, Math.min(1.5, (audioPlan?.masterVolume ?? 100) / 100));
+      const standaloneFilter = `[1:a]atrim=start=0.000:end=${outroSoundSec.toFixed(
+        3
+      )},asetpts=PTS-STARTPTS,volume=${outroVol.toFixed(
+        3
+      )},adelay=${delayMs}|${delayMs},aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=pad_dur=0.5[aout]`;
+      args = effectiveVf
+        ? [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-i',
+            inPath,
+            '-i',
+            outroWavPath,
+            '-filter_complex',
+            `[0:v]${effectiveVf}[vout];${standaloneFilter}`,
+            '-map',
+            '[vout]',
+            '-map',
+            '[aout]',
+            ...videoCodecArgs,
+            ...audioCodecArgs,
+            '-shortest',
+            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            outPath,
+          ]
+        : [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-i',
+            inPath,
+            '-i',
+            outroWavPath,
+            '-filter_complex',
+            standaloneFilter,
+            '-map',
+            '0:v:0',
+            '-map',
+            '[aout]',
+            ...videoCodecArgs,
+            ...audioCodecArgs,
+            '-shortest',
+            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            outPath,
+          ];
     } else {
       args = [
         '-y',

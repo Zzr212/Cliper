@@ -1,12 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ArrowLeft, Check, Link2, LogOut, Upload, X } from 'lucide-react';
 import type { AuthUser, QueueStatusInfo, SampleClip, VideoSource } from '../types/studio';
-import {
-  MAX_YT_CLIP_SECONDS,
-  formatTimecode,
-  parseTimecode,
-  validateYouTubeClipRange,
-} from '../utils/youtube';
+import { extractYouTubeId, formatTimecode } from '../utils/youtube';
 import { ClipStudioLogo } from './ClipStudioLogo';
 
 export type PendingAuthAction =
@@ -62,8 +57,6 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   const lastPickerSignalRef = useRef(0);
   const [showUrlDrawer, setShowUrlDrawer] = useState(false);
   const [urlDraft, setUrlDraft] = useState('');
-  const [ytStartInput, setYtStartInput] = useState('00:00');
-  const [ytEndInput, setYtEndInput] = useState('01:30');
   const [ytValidationError, setYtValidationError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -80,20 +73,6 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       }, 120);
     }
   }, [autoOpenFilePickerSignal, phase]);
-
-  const ytRangeSummary = useMemo(() => {
-    const s = parseTimecode(ytStartInput);
-    const e = parseTimecode(ytEndInput);
-    if (s === null || e === null || e <= s) {
-      return { valid: false, duration: 0, overLimit: false };
-    }
-    const dur = e - s;
-    return {
-      valid: dur >= 1 && dur <= MAX_YT_CLIP_SECONDS,
-      duration: dur,
-      overLimit: dur > MAX_YT_CLIP_SECONDS,
-    };
-  }, [ytStartInput, ytEndInput]);
 
   const handleUploadButtonClick = () => {
     // onRequireAuth returns true when user is NOT signed in and auth screen was opened
@@ -131,26 +110,28 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
     e.preventDefault();
     setYtValidationError(null);
 
-    const check = validateYouTubeClipRange(urlDraft, ytStartInput, ytEndInput);
-    if (!check.ok) {
-      setYtValidationError(check.error);
+    const videoId = extractYouTubeId(urlDraft);
+    if (!videoId) {
+      setYtValidationError('Enter a valid YouTube link (youtube.com or youtu.be).');
       return;
     }
 
     const cleanUrl = urlDraft.trim();
+    const defaultStart = 0;
+    const defaultEnd = 60;
     if (
       onRequireAuth &&
       onRequireAuth({
         kind: 'youtube-clip',
         url: cleanUrl,
-        startSec: check.startSec,
-        endSec: check.endSec,
+        startSec: defaultStart,
+        endSec: defaultEnd,
       })
     ) {
       return;
     }
 
-    void onClipYouTube(cleanUrl, check.startSec, check.endSec);
+    void onClipYouTube(cleanUrl, defaultStart, defaultEnd);
   };
 
   const isQueued = Boolean(uploadStatus?.queue?.waiting);
@@ -286,54 +267,9 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                   className="mt-2.5 h-10 w-full rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:border-[#0071E3] focus:outline-none"
                 />
 
-                <div className="mt-2.5 grid grid-cols-2 gap-2">
-                  <div>
-                    <label
-                      htmlFor="yt-start-min"
-                      className="block text-[10px] font-medium text-[#6E6E73]"
-                    >
-                      Start time (mm:ss)
-                    </label>
-                    <input
-                      id="yt-start-min"
-                      type="text"
-                      value={ytStartInput}
-                      onChange={(e) => setYtStartInput(e.target.value)}
-                      placeholder="00:00"
-                      className="mt-1 h-9 w-full rounded-xl border border-black/[0.08] bg-[#F5F5F7] px-2.5 text-center font-mono-tabular text-xs font-semibold text-[#1D1D1F] focus:border-[#0071E3] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="yt-end-min"
-                      className="block text-[10px] font-medium text-[#6E6E73]"
-                    >
-                      End time (mm:ss)
-                    </label>
-                    <input
-                      id="yt-end-min"
-                      type="text"
-                      value={ytEndInput}
-                      onChange={(e) => setYtEndInput(e.target.value)}
-                      placeholder="01:30"
-                      className="mt-1 h-9 w-full rounded-xl border border-black/[0.08] bg-[#F5F5F7] px-2.5 text-center font-mono-tabular text-xs font-semibold text-[#1D1D1F] focus:border-[#0071E3] focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="mt-2 flex items-center justify-between text-[11px]">
-                  <span
-                    className={
-                      ytRangeSummary.overLimit
-                        ? 'font-semibold text-[#DC2626]'
-                        : 'text-[#6E6E73]'
-                    }
-                  >
-                    {ytRangeSummary.duration > 0
-                      ? `Selected: ${formatTimecode(ytRangeSummary.duration, false)} / max 03:00`
-                      : 'Enter a range up to 3 minutes'}
-                  </span>
-                </div>
+                <p className="mt-2 text-[11px] leading-relaxed text-[#6E6E73]">
+                  Paste a YouTube video link — you&apos;ll pick the exact clip window (up to 3 min) on the full video timeline next.
+                </p>
 
                 {(ytValidationError || error) && (
                   <p role="alert" className="mt-2 text-[11px] font-medium text-[#DC2626]">

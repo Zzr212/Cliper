@@ -2,8 +2,14 @@ import type {
   TimelineClipEffect,
   VideoTimelineClip,
 } from '../types/studio';
+import { OUTRO_DURATION_SEC } from './outroRenderer';
 
 export const MIN_CLIP_SOURCE_DURATION = 0.25;
+export const OUTRO_CLIP_ID = 'clip-outro-watermark';
+
+export function isOutroClip(clip?: Pick<VideoTimelineClip, 'kind'> | null): boolean {
+  return clip?.kind === 'outro';
+}
 
 export interface TimelineClipSpan {
   clip: VideoTimelineClip;
@@ -43,6 +49,7 @@ export function createInitialTimelineClips(start: number, end: number): VideoTim
   return [
     {
       id: 'clip-1',
+      kind: 'video',
       sourceStart: Math.round(safeStart * 100) / 100,
       sourceEnd: Math.round(safeEnd * 100) / 100,
       speed: 1,
@@ -54,6 +61,27 @@ export function createInitialTimelineClips(start: number, end: number): VideoTim
       transition: 'none',
     },
   ];
+}
+
+export function createOutroTimelineClip(): VideoTimelineClip {
+  return {
+    id: OUTRO_CLIP_ID,
+    kind: 'outro',
+    sourceStart: 0,
+    sourceEnd: OUTRO_DURATION_SEC,
+    speed: 1,
+    volume: 0,
+    muted: true,
+    filterId: 'none',
+    filterIntensity: 0,
+    effect: 'none',
+    transition: 'none',
+    label: 'End Scene',
+  };
+}
+
+export function createInitialTimelineClipsWithOutro(start: number, end: number): VideoTimelineClip[] {
+  return [...createInitialTimelineClips(start, end), createOutroTimelineClip()];
 }
 
 export function getClipTimelineDuration(clip: VideoTimelineClip): number {
@@ -144,6 +172,9 @@ export function splitClipAtTimelineTime(
   if (!mapped) return { clips, newClipId: null };
 
   const { clip, clipIndex, sourceTime } = mapped;
+  if (isOutroClip(clip)) {
+    return { clips, newClipId: null };
+  }
   const leftSrcDur = sourceTime - clip.sourceStart;
   const rightSrcDur = clip.sourceEnd - sourceTime;
   if (leftSrcDur < MIN_CLIP_SOURCE_DURATION || rightSrcDur < MIN_CLIP_SOURCE_DURATION) {
@@ -192,7 +223,7 @@ export function duplicateTimelineClip(
   clipId: string
 ): { clips: VideoTimelineClip[]; duplicatedId: string | null } {
   const idx = clips.findIndex((c) => c.id === clipId);
-  if (idx === -1) return { clips, duplicatedId: null };
+  if (idx === -1 || isOutroClip(clips[idx])) return { clips, duplicatedId: null };
   const duplicatedId = `clip-dup-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
   const copy: VideoTimelineClip = {
     ...clips[idx],
@@ -208,6 +239,13 @@ export function deleteTimelineClip(
   clipId: string
 ): VideoTimelineClip[] {
   if (clips.length <= 1) return clips;
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return clips;
+  // Never allow deleting the last remaining main video clip when an outro clip is present
+  if (!isOutroClip(target)) {
+    const videoClipsCount = clips.filter((c) => !isOutroClip(c)).length;
+    if (videoClipsCount <= 1) return clips;
+  }
   const filtered = clips.filter((c) => c.id !== clipId);
   return filtered.length > 0 ? filtered : clips;
 }
@@ -221,7 +259,7 @@ export function trimTimelineClipEdge(
 ): VideoTimelineClip[] {
   const maxDur = Math.max(MIN_CLIP_SOURCE_DURATION, maxSourceDuration);
   return clips.map((clip) => {
-    if (clip.id !== clipId) return clip;
+    if (clip.id !== clipId || isOutroClip(clip)) return clip;
     if (edge === 'start') {
       const nextStart = Math.max(
         0,
@@ -363,13 +401,17 @@ export function stepPlaybackFromVideoClock(
     const looped = nextIdx === 0;
     // If the next clip is immediately contiguous in the source video (e.g. a split clip that wasn't reordered),
     // we don't even need to seek <video>.currentTime! Zero audio glitch across straight splits!
+    const nextIsOutro = isOutroClip(nextSpan.clip);
     const isContiguousForward =
-      !looped && !videoEnded && Math.abs(nextSpan.clip.sourceStart - clip.sourceEnd) < 0.06;
+      !looped &&
+      !videoEnded &&
+      !nextIsOutro &&
+      Math.abs(nextSpan.clip.sourceStart - clip.sourceEnd) < 0.06;
 
     return {
       activeClipIndex: nextIdx,
       timelineTime: nextSpan.timelineStart,
-      seekVideoTo: isContiguousForward ? null : nextSpan.clip.sourceStart,
+      seekVideoTo: nextIsOutro || isContiguousForward ? null : nextSpan.clip.sourceStart,
       crossedClipBoundary: true,
       looped,
     };

@@ -142,24 +142,88 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
                   )}
 
                   <span
-                    className={`inline-flex items-center gap-1 text-xs font-bold text-white ${previewAnim.containerAnim}`}
+                    className={`relative inline-flex items-center gap-1 text-xs font-bold text-white ${previewAnim.containerAnim}`}
                     style={{ fontFamily: stylePreset.fontFamily }}
                   >
-                    <span>Word</span>
                     <span
-                      className={`inline-block ${previewAnim.wordAnim}`}
+                      style={
+                        anim.id === 'hollow-glass'
+                          ? {
+                              color: 'rgba(255,255,255,0.12)',
+                              WebkitTextStroke: '1px #FFFFFF',
+                            }
+                          : undefined
+                      }
+                    >
+                      Word
+                    </span>
+                    <span
+                      className={`relative inline-block ${previewAnim.wordAnim}`}
                       style={{
                         color:
-                          anim.id === 'karaoke-box' ? '#09090B' : stylePreset.highlightColor,
+                          anim.id === 'hollow-glass'
+                            ? 'rgba(255,255,255,0.12)'
+                            : anim.id === 'karaoke-box'
+                            ? '#09090B'
+                            : stylePreset.highlightColor,
+                        WebkitTextStroke:
+                          anim.id === 'hollow-glass'
+                            ? `1px ${stylePreset.highlightColor}`
+                            : undefined,
                         backgroundColor:
                           anim.id === 'karaoke-box' ? stylePreset.highlightColor : undefined,
                         borderRadius: anim.id === 'karaoke-box' ? '4px' : undefined,
                         padding: anim.id === 'karaoke-box' ? '0 4px' : undefined,
-                        borderBottom: previewAnim.isUnderline
-                          ? `2px solid ${stylePreset.highlightColor}`
-                          : undefined,
+                        borderBottom:
+                          previewAnim.isUnderline || anim.id === 'beam-slide'
+                            ? `2px solid ${stylePreset.highlightColor}`
+                            : undefined,
+                        border:
+                          anim.id === 'ring-focus'
+                            ? `1.5px solid ${stylePreset.highlightColor}`
+                            : undefined,
+                        paddingLeft: anim.id === 'ring-focus' ? '4px' : undefined,
+                        paddingRight: anim.id === 'ring-focus' ? '4px' : undefined,
                       }}
                     >
+                      {anim.id === 'cube-hop' && (
+                        <span
+                          aria-hidden="true"
+                          className="anim-cube-hop-marker absolute -top-2.5 left-1/2 block h-2 w-2 rounded-[2px]"
+                          style={{ backgroundColor: stylePreset.highlightColor }}
+                        />
+                      )}
+                      {anim.id === 'dot-bounce' && (
+                        <span
+                          aria-hidden="true"
+                          className="anim-dot-bounce-marker absolute -top-2.5 left-1/2 block h-2 w-2 rounded-full"
+                          style={{ backgroundColor: stylePreset.highlightColor }}
+                        />
+                      )}
+                      {anim.id === 'spark-jump' && (
+                        <span
+                          aria-hidden="true"
+                          className="anim-spark-jump-marker absolute -top-2.5 left-1/2 block h-2 w-2 rotate-45"
+                          style={{ backgroundColor: stylePreset.highlightColor }}
+                        />
+                      )}
+                      {anim.id === 'wavy-trail' && (
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 60 12"
+                          className="pointer-events-none absolute -bottom-2 left-0 h-2.5 w-full overflow-visible"
+                        >
+                          <path
+                            d="M 0 8 Q 15 1, 30 7 T 60 4"
+                            fill="none"
+                            stroke={stylePreset.highlightColor}
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeDasharray="36 22"
+                            className="anim-wavy-path"
+                          />
+                        </svg>
+                      )}
                       Motion
                     </span>
                     {anim.id === 'typewriter-cursor' && (

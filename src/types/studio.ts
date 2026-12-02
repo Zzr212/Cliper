@@ -128,6 +128,8 @@ export interface ProjectMediaAsset {
   url: string;
   duration?: number; // seconds (for videos; images default to 4s when placed)
   thumbnailUrl?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
   isPrimary?: boolean;
   createdAt: number;
 }
@@ -144,7 +146,11 @@ export interface OverlayMediaClip {
   sourceDuration: number; // total available duration of source media
   x: number; // 5 to 95 (% from left)
   y: number; // 5 to 95 (% from top)
-  widthPct: number; // 18 to 100 (% of frame width)
+  widthPct: number; // 10 to 100 (% of frame width)
+  heightPct?: number; // 10 to 100 (% of frame height, derived from natural resolution)
+  naturalWidth?: number;
+  naturalHeight?: number;
+  lockAspect?: boolean; // default true: keep native resolution aspect ratio
   fitMode: 'pip' | 'cover'; // pip = floating movable overlay, cover = full-frame B-roll cutout
   opacity: number; // 0.1 to 1
   muted: boolean;
@@ -166,6 +172,7 @@ export type TimelineClipTransition = 'none' | 'fade' | 'zoom' | 'flash';
 
 export interface VideoTimelineClip {
   id: string;
+  kind?: 'video' | 'outro';
   sourceStart: number; // seconds in source video
   sourceEnd: number; // seconds in source video
   speed: number; // 0.25 to 4.0
@@ -229,7 +236,7 @@ export type CaptionAnimation =
   | 'scale-snap'
   | 'impact-slam'
   | 'micro-pulse'
-  // Rhythm & Karaoke (7)
+  // Rhythm & Karaoke (12)
   | 'karaoke'
   | 'karaoke-glow'
   | 'karaoke-box'
@@ -237,7 +244,12 @@ export type CaptionAnimation =
   | 'beat-bounce'
   | 'rhythm-step'
   | 'spotlight-word'
-  // Slide & Motion (9)
+  | 'cube-hop'
+  | 'dot-bounce'
+  | 'beam-slide'
+  | 'ring-focus'
+  | 'spark-jump'
+  // Slide & Motion (10)
   | 'slide-up'
   | 'slide-down'
   | 'slide-left'
@@ -247,13 +259,15 @@ export type CaptionAnimation =
   | 'curtain-up'
   | 'whip-left'
   | 'whip-right'
-  // Focus & Cinema (6)
+  | 'word-conveyor'
+  // Focus & Cinema (7)
   | 'blur-reveal'
   | 'cinema-focus'
   | 'soft-bloom'
   | 'ghost-fade'
   | 'mist-in'
   | 'iris-open'
+  | 'hollow-glass'
   // 3D & Perspective (6)
   | 'flip-x'
   | 'flip-y'
@@ -268,13 +282,14 @@ export type CaptionAnimation =
   | 'wave'
   | 'float-hover'
   | 'jello-pop'
-  // Glow & Neon (6)
+  // Glow & Neon (7)
   | 'glow-beat'
   | 'neon-flicker'
   | 'cyber-pulse'
   | 'laser-sweep'
   | 'halo-flash'
   | 'prism-shift'
+  | 'wavy-trail'
   // Type & Classic (6)
   | 'typewriter'
   | 'typewriter-cursor'
@@ -307,7 +322,17 @@ export type CaptionFrameStyle =
   | 'floating-shadow'
   | 'retro-arcade'
   | 'minimal-line'
-  | 'accent-glow-card';
+  | 'accent-glow-card'
+  | 'speech-bubble'
+  | 'parallelogram-skew'
+  | 'notched-cyber'
+  | 'torn-ribbon'
+  | 'ticket-stub'
+  | 'sticker-offset'
+  | 'glass-pill-rim'
+  | 'underline-glass'
+  | 'arch-capsule'
+  | 'offset-glow-tag';
 
 export type CaptionPositionPreset = 'top' | 'middle' | 'bottom';
 export type CaptionAlign = 'left' | 'center' | 'right';

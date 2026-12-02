@@ -312,6 +312,57 @@
 .anim-beat-bounce { animation: captionBeatBounce 220ms cubic-bezier(0.34, 1.56, 0.64, 1) both; }
 .anim-cursor-blink { animation: cursorBlink 750ms steps(2, start) infinite; }
 
+/* New Creative Speech-Tracking & Expressive Caption Animations */
+@keyframes captionCubeHop {
+  0% { transform: translate(-50%, -18px) rotate(-28deg) scale(0.75); opacity: 0.25; }
+  45% { transform: translate(-50%, -26px) rotate(12deg) scale(1.15); opacity: 1; }
+  80% { transform: translate(-50%, -4px) rotate(0deg) scale(0.95); opacity: 1; }
+  100% { transform: translate(-50%, -7px) rotate(0deg) scale(1); opacity: 1; }
+}
+@keyframes captionDotBounce {
+  0% { transform: translate(-50%, -22px) scale(0.6); opacity: 0.3; }
+  55% { transform: translate(-50%, -3px) scale(1.22, 0.82); opacity: 1; }
+  80% { transform: translate(-50%, -12px) scale(0.94, 1.08); opacity: 1; }
+  100% { transform: translate(-50%, -7px) scale(1); opacity: 1; }
+}
+@keyframes captionBeamSlide {
+  0% { transform: scaleX(0.15); opacity: 0.2; }
+  65% { transform: scaleX(1.06); opacity: 1; }
+  100% { transform: scaleX(1); opacity: 1; }
+}
+@keyframes captionRingFocus {
+  0% { transform: scale(1.28); opacity: 0.15; }
+  65% { transform: scale(0.96); opacity: 1; }
+  100% { transform: scale(1); opacity: 0.92; }
+}
+@keyframes captionSparkJump {
+  0% { transform: translate(-50%, -16px) rotate(0deg) scale(0.5); opacity: 0.2; }
+  55% { transform: translate(-50%, -24px) rotate(135deg) scale(1.2); opacity: 1; }
+  100% { transform: translate(-50%, -8px) rotate(180deg) scale(1); opacity: 1; }
+}
+@keyframes captionConveyorIn {
+  0% { opacity: 0; transform: translateY(68%) scale(0.86); filter: blur(3px); }
+  100% { opacity: 1; transform: translateY(0%) scale(1); filter: blur(0px); }
+}
+@keyframes captionConveyorOut {
+  0% { opacity: 0.85; transform: translateY(0%) scale(0.96); filter: blur(0px); }
+  100% { opacity: 0; transform: translateY(-78%) scale(0.84); filter: blur(4px); }
+}
+@keyframes captionWavyDash {
+  0% { stroke-dashoffset: 180; opacity: 0.4; }
+  35% { opacity: 1; }
+  100% { stroke-dashoffset: -140; opacity: 0.85; }
+}
+
+.anim-cube-hop-marker { animation: captionCubeHop 320ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-dot-bounce-marker { animation: captionDotBounce 320ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-beam-slide-marker { transform-origin: left center; animation: captionBeamSlide 260ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.anim-ring-focus-marker { animation: captionRingFocus 280ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.anim-spark-jump-marker { animation: captionSparkJump 340ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-conveyor-in { animation: captionConveyorIn 260ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.anim-conveyor-out { animation: captionConveyorOut 360ms ease-out forwards; }
+.anim-wavy-path { animation: captionWavyDash 1.35s linear infinite; }
+
 /* Continuous live animation preview inside Style / Frame / Animation gallery cards */
 @keyframes previewKaraokePulse {
   0%, 100% { opacity: 0.62; transform: scale(1); }

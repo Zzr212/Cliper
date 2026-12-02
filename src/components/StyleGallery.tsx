@@ -83,7 +83,25 @@ export function getPreviewAnimClass(animation: CaptionAnimation): {
       isAnimated: true,
     };
   }
-  // karaoke, karaoke-box, rhythm-step, spotlight-word
+  if (animation === 'word-conveyor') {
+    return {
+      containerAnim: 'anim-conveyor-in',
+      wordAnim: '',
+      isType: false,
+      isUnderline: false,
+      isAnimated: true,
+    };
+  }
+  if (animation === 'beam-slide') {
+    return {
+      containerAnim: '',
+      wordAnim: 'preview-loop-karaoke',
+      isType: false,
+      isUnderline: true,
+      isAnimated: true,
+    };
+  }
+  // karaoke, karaoke-box, rhythm-step, spotlight-word, cube-hop, dot-bounce, ring-focus, spark-jump, wavy-trail
   return {
     containerAnim: '',
     wordAnim: 'preview-loop-karaoke',
@@ -174,8 +192,8 @@ export const StyleGallery: React.FC<StyleGalleryProps> = ({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               mode === 'styles'
-                ? 'Search 120 caption styles...'
-                : 'Search 24 frame backdrops...'
+                ? `Search ${CAPTION_STYLES.length} caption styles...`
+                : `Search ${FRAME_STYLES.length} frame backdrops...`
             }
             aria-label={mode === 'styles' ? 'Search caption styles' : 'Search caption frames'}
             className="h-9 w-full rounded-xl border border-black/[0.08] bg-white pl-8 pr-3 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:border-[#0071E3] focus:outline-none"

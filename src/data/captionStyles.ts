@@ -46,7 +46,12 @@ export const ANIMATION_OPTIONS: {
   { id: 'impact-slam', label: 'Impact Slam', category: 'Kinetic & Pop', desc: 'High-energy slam with subtle tilt' },
   { id: 'micro-pulse', label: 'Micro Pulse', category: 'Kinetic & Pop', desc: 'Subtle studio pulse on each phrase' },
 
-  // Rhythm & Karaoke (7)
+  // Rhythm & Karaoke (12)
+  { id: 'cube-hop', label: 'Cube Hop', category: 'Rhythm & Karaoke', desc: 'A tiny glowing cube hops onto each spoken word' },
+  { id: 'dot-bounce', label: 'Orb Bounce', category: 'Rhythm & Karaoke', desc: 'Bouncing luminous dot tracks speech rhythm' },
+  { id: 'beam-slide', label: 'Laser Tracker', category: 'Rhythm & Karaoke', desc: 'Glowing beam glides beneath each spoken word' },
+  { id: 'ring-focus', label: 'Focus Ring', category: 'Rhythm & Karaoke', desc: 'Pulsing target ring frames active speech' },
+  { id: 'spark-jump', label: 'Diamond Jump', category: 'Rhythm & Karaoke', desc: 'Spinning star leaps across words as you speak' },
   { id: 'karaoke', label: 'Karaoke Fill', category: 'Rhythm & Karaoke', desc: 'Spoken words progressively light up' },
   { id: 'karaoke-glow', label: 'Karaoke Glow', category: 'Rhythm & Karaoke', desc: 'Glowing karaoke trail across speech' },
   { id: 'karaoke-box', label: 'Karaoke Box', category: 'Rhythm & Karaoke', desc: 'Highlight box tracks every word' },
@@ -55,7 +60,8 @@ export const ANIMATION_OPTIONS: {
   { id: 'rhythm-step', label: 'Rhythm Step', category: 'Rhythm & Karaoke', desc: 'Words illuminate step by step' },
   { id: 'spotlight-word', label: 'Spotlight Word', category: 'Rhythm & Karaoke', desc: 'Spotlight focus only on current word' },
 
-  // Slide & Motion (9)
+  // Slide & Motion (10)
+  { id: 'word-conveyor', label: 'Word Conveyor', category: 'Slide & Motion', desc: 'Words rise from below while previous fades upward' },
   { id: 'slide-up', label: 'Slide Up', category: 'Slide & Motion', desc: 'Smooth upward slide entrance' },
   { id: 'slide-down', label: 'Slide Down', category: 'Slide & Motion', desc: 'Clean downward drop entrance' },
   { id: 'slide-left', label: 'Slide Left', category: 'Slide & Motion', desc: 'Horizontal sweep in from right' },
@@ -66,7 +72,8 @@ export const ANIMATION_OPTIONS: {
   { id: 'whip-left', label: 'Whip Left', category: 'Slide & Motion', desc: 'Fast inertial whip to the left' },
   { id: 'whip-right', label: 'Whip Right', category: 'Slide & Motion', desc: 'Fast inertial whip to the right' },
 
-  // Focus & Cinema (6)
+  // Focus & Cinema (7)
+  { id: 'hollow-glass', label: 'Hollow Glass', category: 'Focus & Cinema', desc: 'Transparent blurred letter interior with crisp outlines' },
   { id: 'blur-reveal', label: 'Blur Reveal', category: 'Focus & Cinema', desc: 'Sharpens from a soft lens blur' },
   { id: 'cinema-focus', label: 'Cinema Focus', category: 'Focus & Cinema', desc: 'Cinematic rack-focus reveal' },
   { id: 'soft-bloom', label: 'Soft Bloom', category: 'Focus & Cinema', desc: 'Warm entry with delicate glow' },
@@ -90,7 +97,8 @@ export const ANIMATION_OPTIONS: {
   { id: 'float-hover', label: 'Float Hover', category: 'Elastic & Wave', desc: 'Continuous gentle hover motion' },
   { id: 'jello-pop', label: 'Jello Pop', category: 'Elastic & Wave', desc: 'Playful skew-bounce jello pop' },
 
-  // Glow & Neon (6)
+  // Glow & Neon (7)
+  { id: 'wavy-trail', label: 'Wavy Trail', category: 'Glow & Neon', desc: 'Organic curving ribbon snakes nearby with fading tail' },
   { id: 'glow-beat', label: 'Glow Beat', category: 'Glow & Neon', desc: 'Pulsing luminance highlight' },
   { id: 'neon-flicker', label: 'Neon Flicker', category: 'Glow & Neon', desc: 'Realistic neon tube ignition' },
   { id: 'cyber-pulse', label: 'Cyber Pulse', category: 'Glow & Neon', desc: 'Continuous electric neon pulse' },
@@ -116,6 +124,16 @@ export const FRAME_STYLES: {
   { id: 'solid-card', label: 'Studio Card', desc: 'Solid clean backdrop behind text' },
   { id: 'frosted-glass', label: 'Apple Glass', desc: 'Frosted glass with top specular edge' },
   { id: 'pill-capsule', label: 'Capsule Pill', desc: 'Rounded modern pill badge' },
+  { id: 'speech-bubble', label: 'Speech Bubble', desc: 'Dialogue card with bottom pointer tail' },
+  { id: 'notched-cyber', label: 'Notched Cyber', desc: 'Chamfered corner-cut polygon frame' },
+  { id: 'parallelogram-skew', label: 'Velocity Skew', desc: 'Slanted high-speed sports banner' },
+  { id: 'ticket-stub', label: 'Ticket Stub', desc: 'Cinema stub with side cutout notches' },
+  { id: 'torn-ribbon', label: 'Paper Ribbon', desc: 'Organic jagged editorial paper strip' },
+  { id: 'sticker-offset', label: 'Sticker Cutout', desc: 'Bold die-cut sticker rim & pop shadow' },
+  { id: 'glass-pill-rim', label: 'Glass Rim Pill', desc: 'Frosted capsule with crisp specular ring' },
+  { id: 'underline-glass', label: 'Frosted Accent Bar', desc: 'Frosted glass anchored by neon bar' },
+  { id: 'arch-capsule', label: 'Arch Dome', desc: 'Sculpted top-arched dome card' },
+  { id: 'offset-glow-tag', label: 'Glow Tag', desc: 'Stepped corner badge with ambient glow' },
   { id: 'word-pills', label: 'Word Pills', desc: 'Individual capsule behind each word' },
   { id: 'active-word-box', label: 'Focus Box', desc: 'High-contrast box on active word' },
   { id: 'active-word-underline', label: 'Underline Word', desc: 'Accent bar under active word' },

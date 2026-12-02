@@ -34,6 +34,7 @@ import {
   TIMELINE_SPEED_PRESETS,
   getClipTimelineSpans,
   getTotalTimelineDuration,
+  isOutroClip,
 } from '../utils/timelineEngine';
 import { formatTimecode } from '../utils/youtube';
 import type { DockTab } from './IconDockBar';
@@ -127,6 +128,11 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
   const totalDuration = useMemo(() => Math.max(0.25, getTotalTimelineDuration(clips)), [clips]);
   const activeClip = clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null;
   const activeClipIndex = activeClip ? clips.findIndex((c) => c.id === activeClip.id) : 0;
+  const activeClipIsOutro = isOutroClip(activeClip);
+  const mainVideoClipCount = clips.filter((c) => !isOutroClip(c)).length;
+  const canDeleteActiveClip = activeClip
+    ? activeClipIsOutro || mainVideoClipCount > 1
+    : false;
 
   // Playhead scrubbing
   useEffect(() => {
@@ -225,9 +231,10 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         <button
           type="button"
           data-testid="timeline-split-btn"
+          disabled={activeClipIsOutro}
           onClick={onSplitAtPlayhead}
           title="Split video clip at red playhead"
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-[#0071E3] px-3 text-[11px] font-semibold text-white shadow-xs transition-all hover:bg-[#0077ED] active:scale-[0.97] cursor-pointer"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-[#0071E3] px-3 text-[11px] font-semibold text-white shadow-xs transition-all hover:bg-[#0077ED] active:scale-[0.97] disabled:opacity-40 cursor-pointer"
         >
           <Scissors className="h-3.5 w-3.5" />
           <span>Split</span>
@@ -239,7 +246,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
               <button
                 type="button"
                 data-testid="timeline-move-left-btn"
-                disabled={activeClipIndex <= 0}
+                disabled={activeClipIndex <= 0 || activeClipIsOutro}
                 onClick={() => onMoveClip(activeClip.id, -1)}
                 title="Move clip left"
                 aria-label="Move clip left"
@@ -248,12 +255,12 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                 <ArrowLeft className="h-3.5 w-3.5" />
               </button>
               <span className="border-x border-black/[0.06] px-2 font-mono-tabular text-[10px] font-semibold text-[#6E6E73]">
-                #{activeClipIndex + 1}/{clips.length}
+                {activeClipIsOutro ? 'Outro' : `#${activeClipIndex + 1}/${clips.length}`}
               </span>
               <button
                 type="button"
                 data-testid="timeline-move-right-btn"
-                disabled={activeClipIndex >= clips.length - 1}
+                disabled={activeClipIndex >= clips.length - 1 || activeClipIsOutro}
                 onClick={() => onMoveClip(activeClip.id, 1)}
                 title="Move clip right"
                 aria-label="Move clip right"
@@ -263,111 +270,115 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              data-testid="timeline-speed-btn"
-              onClick={() => setDrawer((d) => (d === 'speed' ? 'none' : 'speed'))}
-              className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                drawer === 'speed' || activeClip.speed !== 1
-                  ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
-                  : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
-              }`}
-            >
-              <Gauge className="h-3.5 w-3.5" />
-              <span>{activeClip.speed}×</span>
-            </button>
+            {!activeClipIsOutro && (
+              <>
+                <button
+                  type="button"
+                  data-testid="timeline-speed-btn"
+                  onClick={() => setDrawer((d) => (d === 'speed' ? 'none' : 'speed'))}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    drawer === 'speed' || activeClip.speed !== 1
+                      ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
+                      : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
+                  }`}
+                >
+                  <Gauge className="h-3.5 w-3.5" />
+                  <span>{activeClip.speed}×</span>
+                </button>
 
-            <button
-              type="button"
-              data-testid="timeline-clip-filter-btn"
-              onClick={() => onOpenClipFilter(activeClip.id)}
-              className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                activeClip.filterId && activeClip.filterId !== 'none'
-                  ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
-                  : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
-              }`}
-            >
-              <Aperture className="h-3.5 w-3.5" />
-              <span>
-                {activeClip.filterId && activeClip.filterId !== 'none'
-                  ? getVideoFilterById(activeClip.filterId).name
-                  : 'Clip Filter'}
-              </span>
-            </button>
+                <button
+                  type="button"
+                  data-testid="timeline-clip-filter-btn"
+                  onClick={() => onOpenClipFilter(activeClip.id)}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    activeClip.filterId && activeClip.filterId !== 'none'
+                      ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
+                      : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
+                  }`}
+                >
+                  <Aperture className="h-3.5 w-3.5" />
+                  <span>
+                    {activeClip.filterId && activeClip.filterId !== 'none'
+                      ? getVideoFilterById(activeClip.filterId).name
+                      : 'Clip Filter'}
+                  </span>
+                </button>
 
-            <button
-              type="button"
-              data-testid="timeline-fx-btn"
-              onClick={() => setDrawer((d) => (d === 'fx' ? 'none' : 'fx'))}
-              className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                drawer === 'fx' || activeClip.effect !== 'none'
-                  ? 'border-[#AF52DE]/45 bg-[#AF52DE]/12 text-[#8944AB]'
-                  : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>
-                {activeClip.effect !== 'none'
-                  ? TIMELINE_CLIP_EFFECTS.find((e) => e.id === activeClip.effect)?.badge || 'FX'
-                  : 'FX'}
-              </span>
-            </button>
+                <button
+                  type="button"
+                  data-testid="timeline-fx-btn"
+                  onClick={() => setDrawer((d) => (d === 'fx' ? 'none' : 'fx'))}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    drawer === 'fx' || activeClip.effect !== 'none'
+                      ? 'border-[#AF52DE]/45 bg-[#AF52DE]/12 text-[#8944AB]'
+                      : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>
+                    {activeClip.effect !== 'none'
+                      ? TIMELINE_CLIP_EFFECTS.find((e) => e.id === activeClip.effect)?.badge || 'FX'
+                      : 'FX'}
+                  </span>
+                </button>
 
-            {clips.length > 1 && (
-              <button
-                type="button"
-                data-testid="timeline-transition-btn"
-                onClick={() => setDrawer((d) => (d === 'transition' ? 'none' : 'transition'))}
-                className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                  drawer === 'transition' || activeClip.transition !== 'none'
-                    ? 'border-[#FF9F0A]/50 bg-[#FF9F0A]/12 text-[#B25000]'
-                    : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
-                }`}
-              >
-                <span>Transition</span>
-              </button>
+                {clips.length > 1 && (
+                  <button
+                    type="button"
+                    data-testid="timeline-transition-btn"
+                    onClick={() => setDrawer((d) => (d === 'transition' ? 'none' : 'transition'))}
+                    className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                      drawer === 'transition' || activeClip.transition !== 'none'
+                        ? 'border-[#FF9F0A]/50 bg-[#FF9F0A]/12 text-[#B25000]'
+                        : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
+                    }`}
+                  >
+                    <span>Transition</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="timeline-mute-btn"
+                  onClick={() => onUpdateClip(activeClip.id, { muted: !activeClip.muted })}
+                  title={activeClip.muted ? 'Unmute selected clip' : 'Mute selected clip'}
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                    activeClip.muted
+                      ? 'border-red-500/35 bg-red-500/10 text-[#DC2626]'
+                      : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
+                  }`}
+                >
+                  {activeClip.muted ? (
+                    <VolumeX className="h-3.5 w-3.5" />
+                  ) : (
+                    <Volume2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="timeline-duplicate-btn"
+                  onClick={() => onDuplicateClip(activeClip.id)}
+                  title="Duplicate selected clip"
+                  aria-label="Duplicate selected clip"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03] cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="timeline-delete-btn"
+                  disabled={!canDeleteActiveClip}
+                  onClick={() => onDeleteClip(activeClip.id)}
+                  title="Delete selected clip"
+                  aria-label="Delete selected clip"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-black/[0.08] bg-white text-[#1D1D1F] transition-colors hover:bg-red-50 hover:text-[#DC2626] disabled:opacity-35 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
             )}
-
-            <button
-              type="button"
-              data-testid="timeline-mute-btn"
-              onClick={() => onUpdateClip(activeClip.id, { muted: !activeClip.muted })}
-              title={activeClip.muted ? 'Unmute selected clip' : 'Mute selected clip'}
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
-                activeClip.muted
-                  ? 'border-red-500/35 bg-red-500/10 text-[#DC2626]'
-                  : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
-              }`}
-            >
-              {activeClip.muted ? (
-                <VolumeX className="h-3.5 w-3.5" />
-              ) : (
-                <Volume2 className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              data-testid="timeline-duplicate-btn"
-              onClick={() => onDuplicateClip(activeClip.id)}
-              title="Duplicate selected clip"
-              aria-label="Duplicate selected clip"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03] cursor-pointer"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              data-testid="timeline-delete-btn"
-              disabled={clips.length <= 1}
-              onClick={() => onDeleteClip(activeClip.id)}
-              title="Delete selected clip"
-              aria-label="Delete selected clip"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-red-50 hover:text-[#DC2626] disabled:opacity-35 cursor-pointer"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
           </>
         )}
 
@@ -496,14 +507,60 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
             const { clip, index, duration } = span;
             const widthPct = (duration / totalDuration) * 100;
             const isSelected = activeClip?.id === clip.id;
-            const hasFilter = Boolean(clip.filterId && clip.filterId !== 'none');
+            const clipIsOutro = isOutroClip(clip);
+            const hasFilter = !clipIsOutro && Boolean(clip.filterId && clip.filterId !== 'none');
             const filterName = hasFilter ? getVideoFilterById(clip.filterId!).name : null;
-            const hasFx = clip.effect !== 'none';
+            const hasFx = !clipIsOutro && clip.effect !== 'none';
+
+            if (clipIsOutro) {
+              return (
+                <div
+                  key={clip.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectClip(clip.id);
+                    onSeekTo(Math.round((span.timelineStart + 0.45) * 100) / 100);
+                  }}
+                  data-testid="timeline-outro-clip"
+                  style={{ width: `${Math.max(12, widthPct)}%` }}
+                  className={`relative flex h-12 shrink-0 flex-col justify-between overflow-hidden rounded-lg px-2 py-1 transition-all cursor-pointer ${
+                    isSelected
+                      ? 'bg-white ring-2 ring-[#0071E3] shadow-xs'
+                      : 'bg-white/90 ring-1 ring-black/15 hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1 overflow-hidden">
+                    <span className="inline-flex items-center gap-1 truncate text-[10px] font-bold text-[#0071E3]">
+                      <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                      <span className="truncate">End Scene</span>
+                    </span>
+                    <button
+                      type="button"
+                      data-trim-handle="true"
+                      data-testid="timeline-delete-outro-btn"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteClip(clip.id);
+                      }}
+                      title="Delete End Scene"
+                      aria-label="Delete End Scene"
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-black/[0.06] text-[#6E6E73] hover:bg-red-500 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                  <span className="truncate font-mono-tabular text-[9px] font-medium text-[#6E6E73]">
+                    ClipStudio · {formatTimecode(duration, false)}
+                  </span>
+                </div>
+              );
+            }
 
             return (
               <div
                 key={clip.id}
-                draggable={clips.length > 1}
+                draggable={mainVideoClipCount > 1}
                 onDragStart={() => setDragReorderIdx(index)}
                 onDragOver={(e) => {
                   e.preventDefault();

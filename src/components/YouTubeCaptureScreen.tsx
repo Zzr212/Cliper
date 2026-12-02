@@ -13,10 +13,13 @@ import {
 } from 'lucide-react';
 import {
   type CaptureFrameMode,
+  MAX_YT_CLIP_SECONDS,
   buildDisplayMediaOptions,
   buildStandaloneCaptureUrl,
+  clampYouTubeWindow,
   classifyDisplayCaptureError,
   computeCaptureCropRect,
+  computeTimelinePointerStartSec,
   formatTimecode,
   isIosPlatform,
 } from '../utils/youtube';
@@ -32,10 +35,13 @@ interface YouTubePlayerInstance {
   setVolume: (volume: number) => void;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   getCurrentTime?: () => number;
+  getDuration?: () => number;
   getPlayerState: () => number;
   setPlaybackQuality?: (suggestedQuality: string) => void;
   setPlaybackQualityRange?: (minQuality: string, maxQuality: string) => void;
   getAvailableQualityLevels?: () => string[];
+  unloadModule?: (moduleName: string) => void;
+  setOption?: (moduleName: string, option: string, value: unknown) => void;
   destroy: () => void;
 }
 
@@ -198,6 +204,25 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     []
   );
 
+  const timelineTrackRef = useRef<HTMLDivElement>(null);
+  const timelineDragRef = useRef<{
+    mode: 'window' | 'track';
+    pointerStartX: number;
+    initialStartSec: number;
+  } | null>(null);
+  const lastSeekWallMsRef = useRef<number>(0);
+
+  const initialClipLen = Math.max(
+    5,
+    Math.min(MAX_YT_CLIP_SECONDS, Math.round((target.endSec - target.startSec || 60) * 10) / 10)
+  );
+  const [fullDurationSec, setFullDurationSec] = useState<number>(
+    Math.max(MAX_YT_CLIP_SECONDS, target.endSec, 300)
+  );
+  const [resolvedTitle, setResolvedTitle] = useState<string>(target.title);
+  const [clipStartSec, setClipStartSec] = useState<number>(Math.max(0, target.startSec));
+  const [clipLenSec, setClipLenSec] = useState<number>(initialClipLen);
+
   const [status, setStatus] = useState<CaptureStatus>('idle');
   const [playerReady, setPlayerReady] = useState(false);
   const [frameMode, setFrameMode] = useState<CaptureFrameMode>(target.frameMode || '9:16');
@@ -212,7 +237,14 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   const [authConnected, setAuthConnected] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
 
-  const durationSec = Math.max(1, Math.round((target.endSec - target.startSec) * 10) / 10);
+  const clampedRange = useMemo(
+    () => clampYouTubeWindow(clipStartSec, clipLenSec, fullDurationSec, MAX_YT_CLIP_SECONDS, 5),
+    [clipStartSec, clipLenSec, fullDurationSec]
+  );
+  const effectiveStartSec = clampedRange.startSec;
+  const effectiveEndSec = clampedRange.endSec;
+  const durationSec = clampedRange.clipLenSec;
+  const maxSelectableLen = Math.max(5, Math.min(MAX_YT_CLIP_SECONDS, Math.floor(fullDurationSec)));
   const activeFrameSpec =
     FRAME_MODE_OPTIONS.find((f) => f.id === frameMode) ?? FRAME_MODE_OPTIONS[0];
 
@@ -222,11 +254,11 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       window.location.origin,
       window.location.pathname,
       target.videoId,
-      target.startSec,
-      target.endSec,
+      effectiveStartSec,
+      effectiveEndSec,
       { auto: true, frame: frameMode }
     );
-  }, [target.videoId, target.startSec, target.endSec, frameMode]);
+  }, [target.videoId, effectiveStartSec, effectiveEndSec, frameMode]);
 
   const sendIframeCommand = useCallback((func: string, args: unknown[] = []) => {
     const iframe = playerHostRef.current?.querySelector('iframe');
@@ -240,6 +272,26 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       // Ignore cross-origin postMessage errors
     }
   }, []);
+
+  // Strip YouTube's built-in closed captions so subtitles never burn into the recorded clip
+  const disableYouTubeCaptions = useCallback(
+    (player?: YouTubePlayerInstance | null) => {
+      const targetPlayer = player ?? ytPlayerRef.current;
+      try {
+        targetPlayer?.unloadModule?.('captions');
+        targetPlayer?.unloadModule?.('cc');
+        targetPlayer?.setOption?.('captions', 'track', {});
+        targetPlayer?.setOption?.('cc', 'track', {});
+      } catch {
+        // Ignore player module API errors
+      }
+      sendIframeCommand('unloadModule', ['captions']);
+      sendIframeCommand('unloadModule', ['cc']);
+      sendIframeCommand('setOption', ['captions', 'track', {}]);
+      sendIframeCommand('setOption', ['cc', 'track', {}]);
+    },
+    [sendIframeCommand]
+  );
 
   // Automatically pick crisp HD quality (preferring hd720/hd1080 — sharp without heavy 4K buffering)
   const enforceCrispHdQuality = useCallback(
@@ -262,8 +314,127 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       }
       sendIframeCommand('setPlaybackQualityRange', ['hd720', 'hd1080']);
       sendIframeCommand('setPlaybackQuality', [preferred]);
+      disableYouTubeCaptions(targetPlayer);
+    },
+    [sendIframeCommand, disableYouTubeCaptions]
+  );
+
+  // Fetch full video duration & clean title from backend meta endpoint
+  useEffect(() => {
+    let active = true;
+    setResolvedTitle(target.title);
+    const metaUrl = `/api/youtube/meta?url=${encodeURIComponent(
+      target.url || `https://www.youtube.com/watch?v=${target.videoId}`
+    )}`;
+    void fetch(metaUrl)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { duration?: number; title?: string } | null) => {
+        if (!active || !data) return;
+        if (typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration >= 5) {
+          setFullDurationSec(Math.round(data.duration));
+        }
+        if (data.title && data.title.trim()) {
+          setResolvedTitle(data.title.trim());
+        }
+      })
+      .catch(() => {
+        // Fallback to YouTube IFrame player getDuration()
+      });
+    return () => {
+      active = false;
+    };
+  }, [target.url, target.videoId, target.title]);
+
+  const seekPlayerPreview = useCallback(
+    (sec: number, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastSeekWallMsRef.current < 160) return;
+      lastSeekWallMsRef.current = now;
+      try {
+        ytPlayerRef.current?.seekTo?.(sec, true);
+      } catch {
+        // Ignore
+      }
+      sendIframeCommand('seekTo', [sec, true]);
     },
     [sendIframeCommand]
+  );
+
+  const handleTimelinePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, mode: 'window' | 'track') => {
+      if (status !== 'idle' || !timelineTrackRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const rect = timelineTrackRef.current.getBoundingClientRect();
+      if (mode === 'track') {
+        const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+        const nextStart = computeTimelinePointerStartSec(ratio, durationSec, fullDurationSec);
+        setClipStartSec(nextStart);
+        seekPlayerPreview(nextStart, true);
+        timelineDragRef.current = {
+          mode: 'window',
+          pointerStartX: e.clientX,
+          initialStartSec: nextStart,
+        };
+      } else {
+        timelineDragRef.current = {
+          mode: 'window',
+          pointerStartX: e.clientX,
+          initialStartSec: effectiveStartSec,
+        };
+      }
+    },
+    [status, durationSec, fullDurationSec, effectiveStartSec, seekPlayerPreview]
+  );
+
+  const handleTimelinePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = timelineDragRef.current;
+      if (!drag || !timelineTrackRef.current) return;
+      const rect = timelineTrackRef.current.getBoundingClientRect();
+      const deltaSec = ((e.clientX - drag.pointerStartX) / Math.max(1, rect.width)) * fullDurationSec;
+      const clamped = clampYouTubeWindow(
+        drag.initialStartSec + deltaSec,
+        durationSec,
+        fullDurationSec,
+        MAX_YT_CLIP_SECONDS,
+        5
+      );
+      setClipStartSec(clamped.startSec);
+      seekPlayerPreview(clamped.startSec);
+    },
+    [fullDurationSec, durationSec, seekPlayerPreview]
+  );
+
+  const handleTimelinePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!timelineDragRef.current) return;
+      timelineDragRef.current = null;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore
+      }
+      seekPlayerPreview(effectiveStartSec, true);
+    },
+    [effectiveStartSec, seekPlayerPreview]
+  );
+
+  const handleClipLengthChange = useCallback(
+    (nextLen: number) => {
+      if (status !== 'idle') return;
+      const clamped = clampYouTubeWindow(
+        effectiveStartSec,
+        nextLen,
+        fullDurationSec,
+        MAX_YT_CLIP_SECONDS,
+        5
+      );
+      setClipLenSec(clamped.clipLenSec);
+      setClipStartSec(clamped.startSec);
+    },
+    [status, effectiveStartSec, fullDurationSec]
   );
 
   const cleanupRecordingHandles = useCallback(() => {
@@ -309,6 +480,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             modestbranding: 1,
             rel: 0,
             fs: 0,
+            cc_load_policy: 0,
             iv_load_policy: 3,
             playsinline: 1,
             enablejsapi: 1,
@@ -318,16 +490,28 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             onReady: (ev) => {
               if (!active) return;
               ytReadyRef.current = true;
+              const playerDur = ev.target.getDuration?.();
+              if (typeof playerDur === 'number' && Number.isFinite(playerDur) && playerDur >= 5) {
+                setFullDurationSec(Math.round(playerDur));
+              }
               enforceCrispHdQuality(ev.target);
+              disableYouTubeCaptions(ev.target);
               setPlayerReady(true);
             },
             onStateChange: (ev) => {
+              const playerDur = ev.target.getDuration?.();
+              if (typeof playerDur === 'number' && Number.isFinite(playerDur) && playerDur >= 5) {
+                setFullDurationSec((prev) =>
+                  Math.abs(prev - Math.round(playerDur)) > 1 ? Math.round(playerDur) : prev
+                );
+              }
               if (
                 ev.data === YT.PlayerState.PLAYING ||
                 ev.data === YT.PlayerState.BUFFERING ||
                 ev.data === YT.PlayerState.CUED
               ) {
                 enforceCrispHdQuality(ev.target);
+                disableYouTubeCaptions(ev.target);
               }
               if (ev.data === YT.PlayerState.PLAYING && ytPlayingResolverRef.current) {
                 ytPlayingResolverRef.current();
@@ -352,7 +536,13 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       }
       ytPlayerRef.current = null;
     };
-  }, [target.videoId, target.startSec, cleanupRecordingHandles, enforceCrispHdQuality]);
+  }, [
+    target.videoId,
+    target.startSec,
+    cleanupRecordingHandles,
+    enforceCrispHdQuality,
+    disableYouTubeCaptions,
+  ]);
 
   const probeServerAudio = useCallback(async () => {
     setServerAudioReady(null);
@@ -363,8 +553,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         body: JSON.stringify({
           youtubeId: target.videoId,
           clipStartOffset: 0,
-          startTime: target.startSec,
-          endTime: target.endSec,
+          startTime: effectiveStartSec,
+          endTime: effectiveEndSec,
         }),
       });
       const data = r.ok
@@ -375,11 +565,14 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     } catch {
       setServerAudioReady(false);
     }
-  }, [target.videoId, target.startSec, target.endSec]);
+  }, [target.videoId, effectiveStartSec, effectiveEndSec]);
 
-  // Silently pre-warm server YouTube audio extraction while user prepares to capture
+  // Silently pre-warm server YouTube audio extraction (debounced while dragging timeline)
   useEffect(() => {
-    void probeServerAudio();
+    const timer = window.setTimeout(() => {
+      void probeServerAudio();
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [probeServerAudio]);
 
   const stopRecordingNow = useCallback(() => {
@@ -408,19 +601,20 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
    */
   const primeYouTubeGestureSync = useCallback(() => {
     enforceCrispHdQuality();
+    disableYouTubeCaptions();
     try {
       ytPlayerRef.current?.unMute?.();
       ytPlayerRef.current?.setVolume?.(100);
-      ytPlayerRef.current?.seekTo?.(target.startSec, true);
+      ytPlayerRef.current?.seekTo?.(effectiveStartSec, true);
       ytPlayerRef.current?.playVideo?.();
     } catch {
       // Ignore
     }
     sendIframeCommand('unMute');
     sendIframeCommand('setVolume', [100]);
-    sendIframeCommand('seekTo', [target.startSec, true]);
+    sendIframeCommand('seekTo', [effectiveStartSec, true]);
     sendIframeCommand('playVideo');
-  }, [target.startSec, sendIframeCommand, enforceCrispHdQuality]);
+  }, [effectiveStartSec, sendIframeCommand, enforceCrispHdQuality, disableYouTubeCaptions]);
 
   const handleTakeClip = useCallback(
     async (opts?: { isAutoAttempt?: boolean; tapPoint?: { xPct: number; yPct: number } }) => {
@@ -529,7 +723,6 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
 
       if (
         cropEl &&
-        frameMode === '16:9' &&
         winWithCrop.CropTarget &&
         typeof trackWithCrop.cropTo === 'function'
       ) {
@@ -567,6 +760,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
 
           const getLiveCrop = () => {
             const r = cropEl.getBoundingClientRect();
+            const stageEl = captureRegionRef.current;
+            const sr = stageEl ? stageEl.getBoundingClientRect() : null;
             return computeCaptureCropRect({
               videoWidth: hiddenVideo.videoWidth || window.innerWidth,
               videoHeight: hiddenVideo.videoHeight || window.innerHeight,
@@ -578,7 +773,11 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                 width: r.width,
                 height: r.height,
               },
+              stageRect: sr
+                ? { left: sr.left, top: sr.top, width: sr.width, height: sr.height }
+                : undefined,
               displaySurface: (trackSettings as { displaySurface?: string }).displaySurface,
+              isIosSafari: isIosDevice,
             });
           };
 
@@ -670,17 +869,18 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           };
         });
 
+      disableYouTubeCaptions();
       try {
         ytPlayerRef.current?.unMute?.();
         ytPlayerRef.current?.setVolume?.(100);
-        ytPlayerRef.current?.seekTo?.(target.startSec, true);
+        ytPlayerRef.current?.seekTo?.(effectiveStartSec, true);
         ytPlayerRef.current?.playVideo?.();
       } catch {
         // Fallback below
       }
       sendIframeCommand('unMute');
       sendIframeCommand('setVolume', [100]);
-      sendIframeCommand('seekTo', [target.startSec, true]);
+      sendIframeCommand('seekTo', [effectiveStartSec, true]);
       sendIframeCommand('playVideo');
 
       let started = await waitForStatePlaying(2500);
@@ -796,7 +996,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         const recordedFile = new File([recordedBlob], `yt-${safeFileSlug}.${ext}`, {
           type: actualMime,
         });
-        void onClipRecorded(recordedFile, target.title, frameMode, {
+        void onClipRecorded(recordedFile, resolvedTitle || target.title, frameMode, {
           youtubeVideoId: target.videoId,
           startSec: startOffset,
           endSec: Math.round((startOffset + recDur) * 100) / 100,
@@ -811,7 +1011,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       };
 
       // Snapshot exact YouTube playback offset at recording start for frame-accurate direct audio sync
-      let exactStart = target.startSec;
+      disableYouTubeCaptions();
+      let exactStart = effectiveStartSec;
       try {
         ytPlayerRef.current?.unMute?.();
         ytPlayerRef.current?.setVolume?.(100);
@@ -819,13 +1020,13 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         if (
           typeof curYtTime === 'number' &&
           Number.isFinite(curYtTime) &&
-          curYtTime >= Math.max(0, target.startSec - 1.5) &&
-          curYtTime <= target.endSec
+          curYtTime >= Math.max(0, effectiveStartSec - 1.5) &&
+          curYtTime <= effectiveEndSec
         ) {
           exactStart = Math.round(curYtTime * 100) / 100;
         }
       } catch {
-        // Fallback to configured target.startSec
+        // Fallback to configured effectiveStartSec
       }
       sendIframeCommand('unMute');
       sendIframeCommand('setVolume', [100]);
@@ -850,10 +1051,14 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       status,
       frameMode,
       durationSec,
-      target.startSec,
+      effectiveStartSec,
+      effectiveEndSec,
+      isIosDevice,
+      resolvedTitle,
       target.videoId,
       target.title,
       primeYouTubeGestureSync,
+      disableYouTubeCaptions,
       sendIframeCommand,
       cleanupRecordingHandles,
       stopRecordingNow,
@@ -866,7 +1071,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     if (!target.autoStart || !playerReady || autoTriggeredRef.current || status !== 'idle') return;
     autoTriggeredRef.current = true;
     try {
-      ytPlayerRef.current?.seekTo?.(target.startSec, true);
+      ytPlayerRef.current?.seekTo?.(effectiveStartSec, true);
     } catch {
       // Ignore
     }
@@ -874,7 +1079,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       void handleTakeClip({ isAutoAttempt: true });
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [target.autoStart, target.startSec, playerReady, status, handleTakeClip]);
+  }, [target.autoStart, effectiveStartSec, playerReady, status, handleTakeClip]);
 
   const handleTouchOverlayTrigger = (e: React.PointerEvent<HTMLButtonElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -908,10 +1113,10 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
 
         <div className="min-w-0 px-3 text-center">
           <p className="truncate font-ui text-xs font-bold text-[#1D1D1F] sm:text-sm">
-            {target.title}
+            {resolvedTitle}
           </p>
           <p className="font-mono-tabular text-[11px] text-[#6E6E73]">
-            {formatTimecode(target.startSec, false)} – {formatTimecode(target.endSec, false)} ·{' '}
+            {formatTimecode(effectiveStartSec, false)} – {formatTimecode(effectiveEndSec, false)} ·{' '}
             {formatTimecode(durationSec, false)}
           </p>
         </div>
@@ -943,8 +1148,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       </header>
 
       {/* Center Clean YouTube Frame-Record Stage */}
-      <main className="flex min-h-0 flex-1 flex-col items-center justify-center px-3 py-3 sm:px-6">
-        <div className="flex w-full max-w-[min(46rem,calc(44dvh*16/9))] flex-col items-center">
+      <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-3 py-3 sm:px-6">
+        <div className="flex w-full max-w-[min(46rem,calc(40dvh*16/9))] flex-col items-center">
           {/* In-Webapp Record Frame Picker above the player */}
           <div
             data-testid="yt-frame-selector"
@@ -1042,16 +1247,133 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             )}
           </div>
 
+          {/* Full-Video Draggable Clip Window Timeline + Duration Slider */}
+          {status === 'idle' && (
+            <div
+              data-testid="yt-full-timeline-panel"
+              className="mt-3.5 w-full rounded-2xl border border-black/[0.08] bg-white/95 p-3 shadow-xs backdrop-blur-md"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-[#1D1D1F]">
+                  Clip window on full video
+                </span>
+                <span className="font-mono-tabular font-semibold text-[#0071E3]">
+                  {formatTimecode(effectiveStartSec, false)} – {formatTimecode(effectiveEndSec, false)}
+                  <span className="ml-1.5 text-[#86868B]">
+                    / {formatTimecode(fullDurationSec, false)}
+                  </span>
+                </span>
+              </div>
+
+              {/* Draggable Full-Video Timeline Track */}
+              <div
+                ref={timelineTrackRef}
+                data-testid="yt-full-timeline"
+                onPointerDown={(e) => handleTimelinePointerDown(e, 'track')}
+                onPointerMove={handleTimelinePointerMove}
+                onPointerUp={handleTimelinePointerUp}
+                onPointerCancel={handleTimelinePointerUp}
+                className="relative mt-2.5 h-10 w-full cursor-pointer select-none overflow-hidden rounded-xl border border-black/[0.07] bg-[#F2F2F7] touch-none"
+                aria-label="Full video clip window timeline"
+              >
+                {/* Subtle timeline tick ruler */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 top-0 flex h-full items-end justify-between px-2 pb-1 opacity-35"
+                >
+                  {Array.from({ length: 17 }).map((_, idx) => (
+                    <span
+                      key={idx}
+                      className={`w-px rounded-full bg-[#1D1D1F] ${
+                        idx % 4 === 0 ? 'h-3' : 'h-1.5'
+                      }`}
+                    />
+                  ))}
+                </div>
+
+                {/* Highlighted Draggable Clip Selection Window (max 3 min) */}
+                <div
+                  data-testid="yt-timeline-window"
+                  onPointerDown={(e) => handleTimelinePointerDown(e, 'window')}
+                  onPointerMove={handleTimelinePointerMove}
+                  onPointerUp={handleTimelinePointerUp}
+                  onPointerCancel={handleTimelinePointerUp}
+                  style={{
+                    left: `${(effectiveStartSec / Math.max(1, fullDurationSec)) * 100}%`,
+                    width: `${Math.max(
+                      3,
+                      (durationSec / Math.max(1, fullDurationSec)) * 100
+                    )}%`,
+                  }}
+                  className="absolute inset-y-0.5 flex cursor-grab items-center justify-center rounded-lg border-2 border-[#0071E3] bg-[#0071E3]/20 shadow-xs active:cursor-grabbing"
+                >
+                  <span className="pointer-events-none truncate rounded bg-[#0071E3] px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold text-white shadow-xs">
+                    {formatTimecode(durationSec, false)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Clip Length Slider + Quick Presets */}
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-[170px] flex-1 items-center gap-2.5">
+                  <label
+                    htmlFor="yt-clip-len-slider"
+                    className="shrink-0 text-[11px] font-semibold text-[#6E6E73]"
+                  >
+                    Clip length
+                  </label>
+                  <input
+                    id="yt-clip-len-slider"
+                    data-testid="yt-clip-length-slider"
+                    type="range"
+                    min={5}
+                    max={maxSelectableLen}
+                    step={1}
+                    value={Math.round(durationSec)}
+                    onChange={(e) => handleClipLengthChange(Number(e.target.value))}
+                    className="h-1.5 flex-1 cursor-pointer accent-[#0071E3]"
+                  />
+                  <span className="w-11 shrink-0 text-right font-mono-tabular text-[11px] font-bold text-[#1D1D1F]">
+                    {formatTimecode(durationSec, false)}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  {[15, 30, 60, 120, 180]
+                    .filter((sec) => sec <= maxSelectableLen || sec === 15)
+                    .map((sec) => {
+                      const active = Math.abs(durationSec - sec) < 1;
+                      const label = sec >= 60 ? `${sec / 60}m` : `${sec}s`;
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => handleClipLengthChange(sec)}
+                          className={`rounded-lg px-2 py-1 font-mono-tabular text-[10px] font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#0071E3] text-white'
+                              : 'bg-[#F5F5F7] text-[#6E6E73] hover:bg-[#E8E8ED] hover:text-[#1D1D1F]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Controls Below Capture Frame — generous spacing & stable height keep crop 100% clean */}
-          <div className="mt-5 flex min-h-[164px] w-full max-w-md flex-col items-center justify-start text-center">
+          <div className="mt-4 flex min-h-[144px] w-full max-w-md flex-col items-center justify-start text-center">
             {status === 'recording' ? (
               <div data-testid="yt-recording-indicator" className="w-full">
                 <div className="flex items-center justify-between text-xs font-semibold">
                   <span className="inline-flex items-center gap-2 text-[#DC2626]">
                     <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#FF3B30]" />
                     <span>
-                      Recording ({frameMode}) {formatTimecode(target.startSec + elapsedSec, false)} →{' '}
-                      {formatTimecode(target.endSec, false)}
+                      Recording ({frameMode}) {formatTimecode(effectiveStartSec + elapsedSec, false)} →{' '}
+                      {formatTimecode(effectiveEndSec, false)}
                     </span>
                   </span>
                   <span className="font-mono-tabular text-[#1D1D1F]">
@@ -1089,7 +1411,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   {status === 'authorizing'
                     ? 'Confirm browser permission — only the selected player frame is recorded...'
                     : status === 'starting'
-                    ? `Starting playback from ${formatTimecode(target.startSec, false)} in ${frameMode} frame...`
+                    ? `Starting playback from ${formatTimecode(effectiveStartSec, false)} in ${frameMode} frame...`
                     : 'Finalizing recording and converting to MP4...'}
                 </p>
               </div>
@@ -1116,21 +1438,12 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   <span>Take clip</span>
                 </button>
 
-                <p className="mt-2.5 text-[11px] leading-relaxed text-[#6E6E73]">
-                  Records only the{' '}
-                  <strong className="text-[#1D1D1F]">{frameMode} frame</strong> inside the player from{' '}
+                <p className="mt-2 text-[11px] leading-relaxed text-[#6E6E73]">
+                  Captures only the{' '}
+                  <strong className="text-[#1D1D1F]">{frameMode} frame</strong> with YouTube captions hidden ·{' '}
                   <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
-                    {formatTimecode(target.startSec, false)}
-                  </span>{' '}
-                  to{' '}
-                  <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
-                    {formatTimecode(target.endSec, false)}
-                  </span>{' '}
-                  (timer:{' '}
-                  <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
-                    {formatTimecode(durationSec, false)}
+                    {formatTimecode(effectiveStartSec, false)} – {formatTimecode(effectiveEndSec, false)}
                   </span>
-                  ).
                 </p>
 
                 {serverAudioReady === true ? (

@@ -43,14 +43,15 @@ import type {
   VideoTimelineClip,
   WatermarkSettings,
 } from './types/studio';
-import { generateSrt } from './utils/captionTiming';
+import { PLATFORM_SPECS, generateSrt } from './utils/captionTiming';
 import { uploadBlobInParallelChunks } from './utils/chunkedUpload';
 import {
   exportClipWithSubtitles,
   type ExportProgressInfo,
 } from './utils/canvasExporter';
+import { computeInitialOverlayBox } from './utils/overlayMediaLayout';
 import {
-  createInitialTimelineClips,
+  createInitialTimelineClipsWithOutro,
   deleteTimelineClip,
   duplicateTimelineClip,
   getClipTimelineSpans,
@@ -135,7 +136,7 @@ export default function App() {
 
   const [timeRange, setTimeRange] = useState<TimeRange>({ start: 0, end: 15 });
   const [timelineClips, setTimelineClips] = useState<VideoTimelineClip[]>(() =>
-    createInitialTimelineClips(0, 15)
+    createInitialTimelineClipsWithOutro(0, 15)
   );
   const [timelineHistory, setTimelineHistory] = useState<VideoTimelineClip[][]>([]);
   const [selectedClipId, setSelectedClipId] = useState<string>('clip-1');
@@ -212,6 +213,11 @@ export default function App() {
     fitMode: 'cover',
   });
 
+  const activeStageRatio = useMemo(() => {
+    const spec = PLATFORM_SPECS.find((p) => p.id === exportSettings.platform) ?? PLATFORM_SPECS[0];
+    return spec.ratioNum / spec.ratioDen;
+  }, [exportSettings.platform]);
+
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgressInfo | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -242,7 +248,7 @@ export default function App() {
 
   const activateSource = useCallback((loaded: VideoSource) => {
     const initialRange = clampTimeRange(0, Math.min(loaded.duration, 180), loaded.duration, 1);
-    const initialClips = createInitialTimelineClips(initialRange.start, initialRange.end);
+    const initialClips = createInitialTimelineClipsWithOutro(initialRange.start, initialRange.end);
     setSource(loaded);
     setTimeRange(initialRange);
     setTimelineClips(initialClips);
@@ -677,6 +683,57 @@ export default function App() {
     [pendingAuthAction, authReturnPhase, handleClipYouTube]
   );
 
+  // Probe local file's native pixel dimensions so overlays open with exact resolution aspect ratio
+  const probeLocalMediaDimensions = useCallback(
+    async (file: File, isImg: boolean): Promise<{ width?: number; height?: number }> => {
+      if (typeof window === 'undefined' || typeof URL === 'undefined') return {};
+      const objectUrl = URL.createObjectURL(file);
+      try {
+        if (isImg) {
+          return await new Promise((resolve) => {
+            const img = new Image();
+            const timer = window.setTimeout(() => resolve({}), 2500);
+            img.onload = () => {
+              window.clearTimeout(timer);
+              resolve(
+                img.naturalWidth > 0 && img.naturalHeight > 0
+                  ? { width: img.naturalWidth, height: img.naturalHeight }
+                  : {}
+              );
+            };
+            img.onerror = () => {
+              window.clearTimeout(timer);
+              resolve({});
+            };
+            img.src = objectUrl;
+          });
+        }
+        return await new Promise((resolve) => {
+          const vid = document.createElement('video');
+          vid.preload = 'metadata';
+          vid.muted = true;
+          const timer = window.setTimeout(() => resolve({}), 3000);
+          vid.onloadedmetadata = () => {
+            window.clearTimeout(timer);
+            resolve(
+              vid.videoWidth > 0 && vid.videoHeight > 0
+                ? { width: vid.videoWidth, height: vid.videoHeight }
+                : {}
+            );
+          };
+          vid.onerror = () => {
+            window.clearTimeout(timer);
+            resolve({});
+          };
+          vid.src = objectUrl;
+        });
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    },
+    []
+  );
+
   // Additional Project Media Upload & Overlay Track Actions
   const handleAddAssetToOverlayTrack = useCallback(
     (asset: ProjectMediaAsset, mode: 'at-playhead' | 'append') => {
@@ -693,6 +750,12 @@ export default function App() {
                 Math.max(1, asset.duration || 4),
                 Math.max(1, totalTimelineDuration - rawStart)
               );
+        const initialBox = computeInitialOverlayBox(
+          asset.naturalWidth,
+          asset.naturalHeight,
+          activeStageRatio,
+          asset.kind === 'image' ? 54 : 56
+        );
         const newClip: OverlayMediaClip = {
           id: `ov-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
           assetId: asset.id,
@@ -705,7 +768,11 @@ export default function App() {
           sourceDuration: asset.kind === 'image' ? Math.max(4, totalTimelineDuration) : asset.duration || 4,
           x: 50,
           y: 34,
-          widthPct: asset.kind === 'image' ? 44 : 46,
+          widthPct: initialBox.widthPct,
+          heightPct: initialBox.heightPct,
+          naturalWidth: asset.naturalWidth,
+          naturalHeight: asset.naturalHeight,
+          lockAspect: true,
           opacity: 1,
           borderRadius: 14,
           fitMode: 'pip',
@@ -715,7 +782,7 @@ export default function App() {
         return [...prev, newClip];
       });
     },
-    [currentTime, totalTimelineDuration]
+    [currentTime, totalTimelineDuration, activeStageRatio]
   );
 
   const handleUploadAdditionalMedia = useCallback(
@@ -727,6 +794,8 @@ export default function App() {
         /\.(png|jpe?g|webp|gif)$/i.test(file.name || '');
 
       try {
+        const naturalDims = await probeLocalMediaDimensions(file, isImg);
+
         if (isImg) {
           setMediaUploadLabel('Uploading image...');
           const buf = await file.arrayBuffer();
@@ -747,6 +816,8 @@ export default function App() {
           }
           const imgAsset: ProjectMediaAsset = {
             ...data.asset,
+            naturalWidth: naturalDims.width,
+            naturalHeight: naturalDims.height,
             createdAt: Date.now(),
           };
           setProjectMedia((prev) => [...prev, imgAsset]);
@@ -832,6 +903,8 @@ export default function App() {
           url: resolved.streamUrl ?? '',
           thumbnailUrl: resolved.thumbnailUrl,
           duration: resolved.duration,
+          naturalWidth: naturalDims.width,
+          naturalHeight: naturalDims.height,
           isPrimary: false,
           createdAt: Date.now(),
         };
@@ -844,7 +917,7 @@ export default function App() {
         setMediaUploadLabel(null);
       }
     },
-    [handleAddAssetToOverlayTrack]
+    [handleAddAssetToOverlayTrack, probeLocalMediaDimensions]
   );
 
   const handleUpdateOverlayMedia = useCallback(
@@ -1573,11 +1646,15 @@ export default function App() {
           </span>
         </button>
 
-        {/* Top-center CSS Icon Frame Picker */}
+        {/* Top-center CSS Icon Frame Picker + Background Blur Toggle */}
         <PlayerFramePicker
           platform={exportSettings.platform}
           onSelectPlatform={(platform) =>
             setExportSettings((prev) => ({ ...prev, platform }))
+          }
+          fitMode={exportSettings.fitMode}
+          onChangeFitMode={(fitMode) =>
+            setExportSettings((prev) => ({ ...prev, fitMode }))
           }
         />
 
@@ -1624,6 +1701,7 @@ export default function App() {
           selectedOverlayMediaId={selectedOverlayMediaId}
           onSelectOverlayMedia={setSelectedOverlayMediaId}
           onUpdateOverlayMedia={handleUpdateOverlayMedia}
+          onDeleteOverlayMedia={handleDeleteOverlayMedia}
           watermark={watermark}
           watermarkSelected={watermarkSelected}
           onSelectWatermark={setWatermarkSelected}
@@ -1711,6 +1789,7 @@ export default function App() {
               assets={projectMedia}
               overlayClips={overlayMediaClips}
               selectedOverlayId={selectedOverlayMediaId}
+              stageRatio={activeStageRatio}
               uploading={mediaUploading}
               uploadLabel={mediaUploadLabel}
               uploadError={mediaUploadError}
@@ -1785,6 +1864,10 @@ export default function App() {
               edit={videoEdit}
               onChangeEdit={setVideoEdit}
               onResetEdit={() => setVideoEdit(DEFAULT_VIDEO_EDIT)}
+              fitMode={exportSettings.fitMode}
+              onChangeFitMode={(fitMode) =>
+                setExportSettings((prev) => ({ ...prev, fitMode }))
+              }
             />
           </div>
         )}

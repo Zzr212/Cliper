@@ -138,3 +138,39 @@ test('stepPlaybackFromVideoClock never seeks mid-clip and transitions seamlessly
   assert.equal(loop.looped, true);
 });
 
+test('createInitialTimelineClipsWithOutro appends deletable 3s End Scene clip while protecting main clip', async () => {
+  const mod = await import('./timelineEngine');
+  const clips = mod.createInitialTimelineClipsWithOutro(0, 12);
+  assert.equal(clips.length, 2);
+  assert.equal(clips[0].kind, 'video');
+  assert.equal(clips[1].kind, 'outro');
+  assert.equal(mod.isOutroClip(clips[1]), true);
+  assert.equal(mod.getTotalTimelineDuration(clips), 15);
+
+  // Cannot delete the only real video clip when outro is still present
+  const tryDeleteMain = mod.deleteTimelineClip(clips, clips[0].id);
+  assert.equal(tryDeleteMain.length, 2);
+
+  // Cannot split or duplicate the outro clip
+  const splitOutro = mod.splitClipAtTimelineTime(clips, 13.5);
+  assert.equal(splitOutro.newClipId, null);
+  assert.equal(splitOutro.clips.length, 2);
+
+  const dupOutro = mod.duplicateTimelineClip(clips, clips[1].id);
+  assert.equal(dupOutro.duplicatedId, null);
+
+  // Stepping across end of main clip transitions smoothly into outro with seekVideoTo: null
+  const toOutro = mod.stepPlaybackFromVideoClock(clips, 0, 11.98, false);
+  assert.equal(toOutro.activeClipIndex, 1);
+  assert.equal(toOutro.timelineTime, 12);
+  assert.equal(toOutro.seekVideoTo, null);
+  assert.equal(toOutro.crossedClipBoundary, true);
+
+  // Deleting the outro clip succeeds and leaves only the main clip
+  const afterDeleteOutro = mod.deleteTimelineClip(clips, clips[1].id);
+  assert.equal(afterDeleteOutro.length, 1);
+  assert.equal(afterDeleteOutro[0].id, clips[0].id);
+  assert.equal(mod.getTotalTimelineDuration(afterDeleteOutro), 12);
+});
+
+

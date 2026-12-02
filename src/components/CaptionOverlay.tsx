@@ -50,7 +50,7 @@ export const ANIM_CLASS_MAP: Record<CaptionAnimation, string> = {
   'scale-snap': 'anim-scale-snap',
   'impact-slam': 'anim-impact-slam',
   'micro-pulse': 'anim-micro-pulse',
-  // Ritam & Karaoke
+  // Rhythm & Karaoke
   karaoke: '',
   'karaoke-glow': 'anim-fade',
   'karaoke-box': '',
@@ -58,7 +58,12 @@ export const ANIM_CLASS_MAP: Record<CaptionAnimation, string> = {
   'beat-bounce': '',
   'rhythm-step': '',
   'spotlight-word': '',
-  // Klizanje & Smjer
+  'cube-hop': '',
+  'dot-bounce': '',
+  'beam-slide': '',
+  'ring-focus': '',
+  'spark-jump': '',
+  // Slide & Motion
   'slide-up': 'anim-slide-up',
   'slide-down': 'anim-slide-down',
   'slide-left': 'anim-slide-left',
@@ -68,35 +73,38 @@ export const ANIM_CLASS_MAP: Record<CaptionAnimation, string> = {
   'curtain-up': 'anim-curtain-up',
   'whip-left': 'anim-whip-left',
   'whip-right': 'anim-whip-right',
-  // Fokus & Kino
+  'word-conveyor': '',
+  // Focus & Cinema
   'blur-reveal': 'anim-blur-reveal',
   'cinema-focus': 'anim-cinema-focus',
   'soft-bloom': 'anim-soft-bloom',
   'ghost-fade': 'anim-ghost-fade',
   'mist-in': 'anim-mist-in',
   'iris-open': 'anim-iris-open',
-  // 3D & Perspektiva
+  'hollow-glass': 'anim-fade',
+  // 3D & Perspective
   'flip-x': 'anim-flip-x',
   'flip-y': 'anim-flip-y',
   'tilt-rise': 'anim-tilt-rise',
   'swing-in': 'anim-swing-in',
   'orbit-drop': 'anim-orbit-drop',
   'card-flip': 'anim-card-flip',
-  // Elastika & Talas
+  // Elastic & Wave
   bounce: 'anim-bounce',
   'spring-up': 'anim-spring-up',
   'rubber-band': 'anim-rubber-band',
   wave: '',
   'float-hover': 'anim-float-hover',
   'jello-pop': 'anim-jello-pop',
-  // Sjaj & Neon
+  // Glow & Neon
   'glow-beat': 'anim-glow-beat',
   'neon-flicker': 'anim-neon-flicker',
   'cyber-pulse': 'anim-cyber-pulse',
   'laser-sweep': 'anim-laser-sweep',
   'halo-flash': 'anim-halo-flash',
   'prism-shift': 'anim-prism-shift',
-  // Pisanje & Klasično
+  'wavy-trail': '',
+  // Type & Classic
   typewriter: '',
   'typewriter-cursor': '',
   'word-reveal': '',
@@ -312,6 +320,113 @@ export function computeFrameContainerCss(params: {
         ...base,
         backgroundColor: bgOpacity > 0.05 ? hexToRgba(bgColor, bgOpacity) : 'rgba(0,0,0,0.35)',
         padding: `${Math.max(6, padY + 2)}px ${Math.max(12, padX + 4)}px`,
+      };
+
+    case 'speech-bubble':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.86, bgOpacity)),
+        borderRadius: `${Math.max(14, radiusPx + 4)}px`,
+        border: `1.5px solid ${hexToRgba(highlightColor, 0.45)}`,
+        padding: `${Math.max(6, padY + 2)}px ${Math.max(12, padX + 4)}px`,
+        boxShadow: `0 10px 24px rgba(0,0,0,${shadowAlpha})`,
+      };
+
+    case 'parallelogram-skew':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.88, bgOpacity)),
+        borderRadius: '4px',
+        transform: 'skewX(-10deg)',
+        borderLeft: `4px solid ${highlightColor}`,
+        padding: `${Math.max(5, padY + 1)}px ${Math.max(14, padX + 6)}px`,
+        boxShadow: `0 8px 20px rgba(0,0,0,${shadowAlpha})`,
+      };
+
+    case 'notched-cyber':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.84, bgOpacity)),
+        borderRadius: '0px',
+        clipPath:
+          'polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px)',
+        padding: `${Math.max(6, padY + 2)}px ${Math.max(14, padX + 6)}px`,
+        boxShadow: `inset 0 0 0 1.5px ${highlightColor}`,
+      };
+
+    case 'torn-ribbon':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.92, bgOpacity)),
+        borderRadius: '0px',
+        clipPath:
+          'polygon(2% 0%, 98% 2%, 100% 26%, 97% 50%, 100% 76%, 98% 100%, 2% 98%, 0% 74%, 3% 50%, 0% 24%)',
+        padding: `${Math.max(6, padY + 2)}px ${Math.max(16, padX + 8)}px`,
+        boxShadow: `0 6px 18px rgba(0,0,0,${shadowAlpha})`,
+      };
+
+    case 'ticket-stub':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.88, bgOpacity)),
+        borderRadius: '8px',
+        border: `1.5px dashed ${hexToRgba(highlightColor, 0.85)}`,
+        padding: `${Math.max(6, padY + 2)}px ${Math.max(15, padX + 7)}px`,
+        boxShadow: `0 8px 20px rgba(0,0,0,${shadowAlpha})`,
+      };
+
+    case 'sticker-offset':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.94, bgOpacity)),
+        borderRadius: `${Math.max(12, radiusPx + 4)}px`,
+        border: '2.5px solid #FFFFFF',
+        padding: `${Math.max(5, padY + 1)}px ${Math.max(12, padX + 4)}px`,
+        boxShadow: `0 5px 0 rgba(0,0,0,0.45), 0 10px 22px rgba(0,0,0,${shadowAlpha})`,
+      };
+
+    case 'glass-pill-rim':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.32, bgOpacity * 0.65)),
+        borderRadius: '9999px',
+        backdropFilter: 'blur(16px) saturate(180%)',
+        WebkitBackdropFilter: 'blur(16px) saturate(180%)',
+        border: `1.5px solid ${hexToRgba(highlightColor, 0.72)}`,
+        padding: `${Math.max(5, padY + 1)}px ${Math.max(15, padX + 7)}px`,
+        boxShadow: `inset 0 1px 0 rgba(255,255,255,0.45), 0 0 16px ${hexToRgba(highlightColor, 0.28)}`,
+      };
+
+    case 'underline-glass':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.34, bgOpacity * 0.7)),
+        backdropFilter: 'blur(14px) saturate(160%)',
+        WebkitBackdropFilter: 'blur(14px) saturate(160%)',
+        borderBottom: `3.5px solid ${highlightColor}`,
+        borderTop: '1px solid rgba(255,255,255,0.2)',
+        padding: `${Math.max(6, padY + 1)}px ${Math.max(12, padX + 4)}px`,
+        boxShadow: `0 8px 22px rgba(0,0,0,${shadowAlpha})`,
+      };
+
+    case 'arch-capsule':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.84, bgOpacity)),
+        borderRadius: '24px 24px 8px 8px',
+        borderTop: `2px solid ${hexToRgba(highlightColor, 0.85)}`,
+        padding: `${Math.max(7, padY + 3)}px ${Math.max(14, padX + 6)}px`,
+        boxShadow: `0 10px 26px rgba(0,0,0,${shadowAlpha})`,
+      };
+
+    case 'offset-glow-tag':
+      return {
+        ...base,
+        backgroundColor: hexToRgba(bgColor, Math.max(0.86, bgOpacity)),
+        borderRadius: '16px 4px 16px 4px',
+        border: `1.5px solid ${hexToRgba(highlightColor, 0.75)}`,
+        padding: `${Math.max(6, padY + 2)}px ${Math.max(13, padX + 5)}px`,
+        boxShadow: `3px 3px 0 ${hexToRgba(highlightColor, 0.55)}, 0 10px 24px ${hexToRgba(highlightColor, 0.25)}`,
       };
 
     default:
@@ -659,67 +774,244 @@ export const CaptionOverlay: React.FC<CaptionOverlayProps> = ({
           </>
         )}
 
-        {words.map((word, idx) => {
-          const isCurrent = idx === activeWordIndex;
-          const isPassed = idx <= activeWordIndex;
-          const isHighlighted = isCurrent || (isKaraokeSweep && isPassed);
+        {frameStyle === 'speech-bubble' && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute -bottom-2 left-1/2 h-3.5 w-3.5 -translate-x-1/2 rotate-45"
+            style={{
+              backgroundColor: hexToRgba(bgColor, Math.max(0.86, bgOpacity)),
+              borderRight: `1.5px solid ${hexToRgba(highlightColor, 0.45)}`,
+              borderBottom: `1.5px solid ${hexToRgba(highlightColor, 0.45)}`,
+            }}
+          />
+        )}
 
-          const hasWordPill = frameStyle === 'word-pills';
-          const hasActiveBox =
-            isCurrent &&
-            (frameStyle === 'active-word-box' ||
-              overrides.animation === 'karaoke-box' ||
-              Boolean(stylePreset.highlightBgColor));
-          const hasUnderline =
-            isCurrent &&
-            (frameStyle === 'active-word-underline' || overrides.animation === 'word-underline');
-
-          const activeBoxColor = stylePreset.highlightBgColor ?? highlightColor;
-          const useContrastTextInBox =
-            hasActiveBox &&
-            !stylePreset.highlightBgColor &&
-            (highlightColor.toLowerCase() === '#ffffff' ||
-              highlightColor.toLowerCase() === '#ffe600' ||
-              highlightColor.toLowerCase() === '#facc15' ||
-              highlightColor.toLowerCase() === '#fde047');
-
-          return (
+        {frameStyle === 'ticket-stub' && (
+          <>
             <span
-              key={`${segment.id}-w-${idx}`}
-              className={`inline-block transition-all duration-100 ${
-                isCurrent && overrides.animation === 'wave'
-                  ? 'anim-wave'
-                  : isCurrent && overrides.animation === 'beat-bounce'
-                  ? 'anim-beat-bounce'
-                  : ''
-              }`}
-              style={{
-                color: useContrastTextInBox
-                  ? '#09090B'
-                  : isHighlighted
-                  ? highlightColor
-                  : overrides.animation === 'spotlight-word' && !isCurrent
-                  ? hexToRgba(textColor, 0.55)
-                  : textColor,
-                backgroundColor: hasActiveBox
-                  ? activeBoxColor
-                  : hasWordPill
-                  ? hexToRgba(bgColor, Math.max(0.75, bgOpacity))
-                  : undefined,
-                borderRadius: hasActiveBox || hasWordPill ? '0.24em' : undefined,
-                padding: hasActiveBox || hasWordPill ? '0.02em 0.24em' : undefined,
-                borderBottom: hasUnderline ? `2px solid ${highlightColor}` : undefined,
-                boxShadow:
-                  isCurrent && overrides.animation === 'karaoke-glow'
-                    ? `0 0 12px ${hexToRgba(highlightColor, 0.8)}`
-                    : undefined,
-                transform: isCurrent && isPopWordAnim ? 'scale(1.09)' : 'scale(1)',
-              }}
+              aria-hidden="true"
+              className="pointer-events-none absolute -left-1.5 top-1/2 h-3 w-3 -translate-y-1/2 rounded-full bg-black/80"
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 rounded-full bg-black/80"
+            />
+          </>
+        )}
+
+        {/* Word Conveyor: current word rises from below while previous lifts upward & fades out */}
+        {overrides.animation === 'word-conveyor' && words.length > 0 ? (
+          <div className="relative flex min-h-[1.35em] w-full flex-col items-center justify-center overflow-visible">
+            {activeWordIndex > 0 && words[activeWordIndex - 1] && (
+              <span
+                key={`conv-prev-${segment.id}-${activeWordIndex}`}
+                aria-hidden="true"
+                className="anim-conveyor-out pointer-events-none absolute -top-[0.85em] whitespace-nowrap"
+                style={{ color: hexToRgba(textColor, 0.72) }}
+              >
+                {words[activeWordIndex - 1]}
+              </span>
+            )}
+            <span
+              key={`conv-cur-${segment.id}-${activeWordIndex}`}
+              className="anim-conveyor-in inline-block whitespace-nowrap"
+              style={{ color: highlightColor }}
             >
-              {word}
+              {words[Math.max(0, Math.min(words.length - 1, activeWordIndex))]}
             </span>
-          );
-        })}
+            {activeWordIndex + 1 < words.length && (
+              <span
+                key={`conv-next-${segment.id}-${activeWordIndex}`}
+                aria-hidden="true"
+                className="pointer-events-none mt-[0.06em] whitespace-nowrap text-[0.72em] opacity-35"
+                style={{ color: textColor }}
+              >
+                {words[activeWordIndex + 1]}
+              </span>
+            )}
+          </div>
+        ) : (
+          words.map((word, idx) => {
+            const isCurrent = idx === activeWordIndex;
+            const isPassed = idx <= activeWordIndex;
+            const isHighlighted = isCurrent || (isKaraokeSweep && isPassed);
+            const isHollowGlass = overrides.animation === 'hollow-glass';
+
+            const hasWordPill = frameStyle === 'word-pills';
+            const hasActiveBox =
+              isCurrent &&
+              (frameStyle === 'active-word-box' ||
+                overrides.animation === 'karaoke-box' ||
+                Boolean(stylePreset.highlightBgColor));
+            const hasUnderline =
+              isCurrent &&
+              (frameStyle === 'active-word-underline' || overrides.animation === 'word-underline');
+
+            const activeBoxColor = stylePreset.highlightBgColor ?? highlightColor;
+            const useContrastTextInBox =
+              hasActiveBox &&
+              !stylePreset.highlightBgColor &&
+              (highlightColor.toLowerCase() === '#ffffff' ||
+                highlightColor.toLowerCase() === '#ffe600' ||
+                highlightColor.toLowerCase() === '#facc15' ||
+                highlightColor.toLowerCase() === '#fde047');
+
+            const wavyVariant = idx % 3;
+            const wavyPathD =
+              wavyVariant === 0
+                ? 'M 2 14 Q 24 2, 48 13 T 96 9'
+                : wavyVariant === 1
+                ? 'M 2 9 Q 28 19, 54 7 T 96 14'
+                : 'M 2 15 Q 20 4, 44 15 T 96 6';
+
+            return (
+              <span
+                key={`${segment.id}-w-${idx}`}
+                className={`relative inline-block transition-all duration-100 ${
+                  isCurrent && overrides.animation === 'wave'
+                    ? 'anim-wave'
+                    : isCurrent && overrides.animation === 'beat-bounce'
+                    ? 'anim-beat-bounce'
+                    : ''
+                }`}
+                style={{
+                  color: isHollowGlass
+                    ? 'rgba(255,255,255,0.14)'
+                    : useContrastTextInBox
+                    ? '#09090B'
+                    : isHighlighted
+                    ? highlightColor
+                    : overrides.animation === 'spotlight-word' && !isCurrent
+                    ? hexToRgba(textColor, 0.55)
+                    : textColor,
+                  WebkitTextStroke: isHollowGlass
+                    ? `${Math.max(1.2, fontSize * 0.055)}px ${isCurrent ? highlightColor : textColor}`
+                    : undefined,
+                  backdropFilter: isHollowGlass ? 'blur(5px)' : undefined,
+                  WebkitBackdropFilter: isHollowGlass ? 'blur(5px)' : undefined,
+                  textShadow: isHollowGlass
+                    ? `0 0 ${Math.max(6, fontSize * 0.28)}px ${hexToRgba(isCurrent ? highlightColor : textColor, 0.45)}`
+                    : undefined,
+                  backgroundColor: hasActiveBox
+                    ? activeBoxColor
+                    : hasWordPill
+                    ? hexToRgba(bgColor, Math.max(0.75, bgOpacity))
+                    : undefined,
+                  borderRadius: hasActiveBox || hasWordPill ? '0.24em' : undefined,
+                  padding: hasActiveBox || hasWordPill ? '0.02em 0.24em' : undefined,
+                  borderBottom: hasUnderline ? `2px solid ${highlightColor}` : undefined,
+                  boxShadow:
+                    isCurrent && overrides.animation === 'karaoke-glow'
+                      ? `0 0 12px ${hexToRgba(highlightColor, 0.8)}`
+                      : undefined,
+                  transform:
+                    isCurrent && (isPopWordAnim || overrides.animation === 'cube-hop' || overrides.animation === 'dot-bounce')
+                      ? 'scale(1.08)'
+                      : 'scale(1)',
+                }}
+              >
+                {/* Cube Hop: tiny glowing cube hopping word-by-word above active spoken word */}
+                {isCurrent && overrides.animation === 'cube-hop' && (
+                  <span
+                    key={`cube-${segment.id}-${idx}`}
+                    aria-hidden="true"
+                    className="anim-cube-hop-marker pointer-events-none absolute -top-[0.38em] left-1/2 block h-[0.34em] w-[0.34em] rounded-[0.08em]"
+                    style={{
+                      backgroundColor: highlightColor,
+                      boxShadow: `0 0 10px ${hexToRgba(highlightColor, 0.9)}`,
+                    }}
+                  />
+                )}
+
+                {/* Orb Bounce: bouncing glowing dot tracking each spoken word */}
+                {isCurrent && overrides.animation === 'dot-bounce' && (
+                  <span
+                    key={`dot-${segment.id}-${idx}`}
+                    aria-hidden="true"
+                    className="anim-dot-bounce-marker pointer-events-none absolute -top-[0.36em] left-1/2 block h-[0.32em] w-[0.32em] rounded-full"
+                    style={{
+                      backgroundColor: highlightColor,
+                      boxShadow: `0 0 12px ${hexToRgba(highlightColor, 0.95)}`,
+                    }}
+                  />
+                )}
+
+                {/* Diamond Jump: spinning 4-point star leaping across spoken words */}
+                {isCurrent && overrides.animation === 'spark-jump' && (
+                  <svg
+                    key={`spark-${segment.id}-${idx}`}
+                    aria-hidden="true"
+                    viewBox="0 0 20 20"
+                    className="anim-spark-jump-marker pointer-events-none absolute -top-[0.52em] left-1/2 h-[0.46em] w-[0.46em]"
+                    style={{ filter: `drop-shadow(0 0 6px ${hexToRgba(highlightColor, 0.9)})` }}
+                  >
+                    <path
+                      d="M10 1 L12.6 7.4 L19 10 L12.6 12.6 L10 19 L7.4 12.6 L1 10 L7.4 7.4 Z"
+                      fill={highlightColor}
+                    />
+                  </svg>
+                )}
+
+                {/* Laser Tracker: glowing beam gliding beneath active word */}
+                {isCurrent && overrides.animation === 'beam-slide' && (
+                  <span
+                    key={`beam-${segment.id}-${idx}`}
+                    aria-hidden="true"
+                    className="anim-beam-slide-marker pointer-events-none absolute -bottom-[0.14em] left-0 right-0 block h-[0.12em] rounded-full"
+                    style={{
+                      backgroundColor: highlightColor,
+                      boxShadow: `0 0 10px ${hexToRgba(highlightColor, 0.95)}`,
+                    }}
+                  />
+                )}
+
+                {/* Focus Ring: pulsing reticle frame around active word */}
+                {isCurrent && overrides.animation === 'ring-focus' && (
+                  <span
+                    key={`ring-${segment.id}-${idx}`}
+                    aria-hidden="true"
+                    className="anim-ring-focus-marker pointer-events-none absolute -inset-x-[0.16em] -inset-y-[0.06em] rounded-[0.26em] border-[1.8px]"
+                    style={{
+                      borderColor: highlightColor,
+                      boxShadow: `0 0 10px ${hexToRgba(highlightColor, 0.6)}`,
+                    }}
+                  />
+                )}
+
+                {/* Wavy Trail: organic curving neon ribbon snaking near active word with fading tail */}
+                {isCurrent && overrides.animation === 'wavy-trail' && (
+                  <svg
+                    key={`wave-${segment.id}-${idx}`}
+                    aria-hidden="true"
+                    viewBox="0 0 100 22"
+                    preserveAspectRatio="none"
+                    className="pointer-events-none absolute -bottom-[0.42em] -left-[12%] h-[0.52em] w-[124%] overflow-visible"
+                  >
+                    <defs>
+                      <linearGradient id={`wavyGrad-${idx}`} x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stopColor={highlightColor} stopOpacity="0" />
+                        <stop offset="45%" stopColor={highlightColor} stopOpacity="0.65" />
+                        <stop offset="100%" stopColor={highlightColor} stopOpacity="1" />
+                      </linearGradient>
+                    </defs>
+                    <path
+                      d={wavyPathD}
+                      fill="none"
+                      stroke={`url(#wavyGrad-${idx})`}
+                      strokeWidth="3.2"
+                      strokeLinecap="round"
+                      strokeDasharray="68 42"
+                      className="anim-wavy-path"
+                      style={{ filter: `drop-shadow(0 0 5px ${hexToRgba(highlightColor, 0.85)})` }}
+                    />
+                  </svg>
+                )}
+
+                {word}
+              </span>
+            );
+          })
+        )}
 
           {overrides.animation === 'typewriter-cursor' && (
             <span

@@ -4,21 +4,34 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Lock,
   Maximize2,
   PictureInPicture2,
   Plus,
+  RotateCcw,
   Trash2,
+  Unlock,
   Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import type { OverlayMediaClip, ProjectMediaAsset } from '../types/studio';
+import {
+  computeInitialOverlayBox,
+  formatAspectRatioLabel,
+  getOverlayUniformSizePct,
+  resizeOverlayHeight,
+  resizeOverlayWidth,
+  resolveOverlayHeightPct,
+  scaleOverlayUniform,
+} from '../utils/overlayMediaLayout';
 import { formatTimecode } from '../utils/youtube';
 
 interface MediaLibraryPanelProps {
   assets: ProjectMediaAsset[];
   overlayClips: OverlayMediaClip[];
   selectedOverlayId: string | null;
+  stageRatio: number;
   uploading: boolean;
   uploadLabel: string | null;
   uploadError: string | null;
@@ -37,6 +50,7 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
   assets,
   overlayClips,
   selectedOverlayId,
+  stageRatio,
   uploading,
   uploadLabel,
   uploadError,
@@ -50,6 +64,11 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeOverlay =
     overlayClips.find((c) => c.id === selectedOverlayId) ?? overlayClips[0] ?? null;
+  const activeHeightPct = activeOverlay ? resolveOverlayHeightPct(activeOverlay, stageRatio) : 30;
+  const activeUniformSizePct = activeOverlay
+    ? getOverlayUniformSizePct(activeOverlay, stageRatio)
+    : 50;
+  const activeLocked = activeOverlay ? activeOverlay.lockAspect !== false : true;
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -153,6 +172,9 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
                 {asset.kind === 'video' && asset.duration
                   ? formatTimecode(asset.duration, false)
                   : 'Image · 4s default'}
+                {asset.naturalWidth && asset.naturalHeight
+                  ? ` · ${asset.naturalWidth}×${asset.naturalHeight}`
+                  : ''}
               </p>
 
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -262,6 +284,74 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
               </button>
             </div>
 
+            {activeOverlay.fitMode === 'pip' && (
+              <>
+                <button
+                  type="button"
+                  data-testid="overlay-lock-aspect-btn"
+                  aria-pressed={activeLocked}
+                  onClick={() => {
+                    const nextLocked = !activeLocked;
+                    if (nextLocked) {
+                      const snapped = resizeOverlayWidth(
+                        { ...activeOverlay, lockAspect: true },
+                        activeOverlay.widthPct,
+                        stageRatio
+                      );
+                      onUpdateOverlay(activeOverlay.id, { lockAspect: true, ...snapped });
+                    } else {
+                      onUpdateOverlay(activeOverlay.id, {
+                        lockAspect: false,
+                        heightPct: activeHeightPct,
+                      });
+                    }
+                  }}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    activeLocked
+                      ? 'border-[#0071E3]/35 bg-[#0071E3]/10 text-[#0071E3]'
+                      : 'border-black/[0.08] bg-[#F5F5F7] text-[#6E6E73]'
+                  }`}
+                >
+                  {activeLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+                  <span>{activeLocked ? 'Ratio Locked' : 'Free Size'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="overlay-reset-ratio-btn"
+                  onClick={() => {
+                    const nativeBox = computeInitialOverlayBox(
+                      activeOverlay.naturalWidth,
+                      activeOverlay.naturalHeight,
+                      stageRatio,
+                      56
+                    );
+                    onUpdateOverlay(activeOverlay.id, {
+                      ...nativeBox,
+                      lockAspect: true,
+                    });
+                  }}
+                  title="Reset to native resolution ratio"
+                  className="inline-flex h-8 items-center gap-1 rounded-xl border border-black/[0.08] bg-[#F5F5F7] px-2.5 text-[11px] font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Native</span>
+                </button>
+
+                <span
+                  data-testid="overlay-resolution-badge"
+                  className="ml-auto rounded-lg bg-[#F5F5F7] px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-[#6E6E73]"
+                >
+                  {activeOverlay.naturalWidth && activeOverlay.naturalHeight
+                    ? `${activeOverlay.naturalWidth}×${activeOverlay.naturalHeight} · ${formatAspectRatioLabel(
+                        activeOverlay.naturalWidth,
+                        activeOverlay.naturalHeight
+                      )}`
+                    : formatAspectRatioLabel(activeOverlay.naturalWidth, activeOverlay.naturalHeight)}
+                </span>
+              </>
+            )}
+
             {activeOverlay.kind === 'video' && (
               <button
                 type="button"
@@ -284,28 +374,85 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
             )}
           </div>
 
-          {/* Sliders */}
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            {activeOverlay.fitMode === 'pip' && (
+          {/* Resolution-aware Size, Width & Height Sliders */}
+          {activeOverlay.fitMode === 'pip' && (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <label className="flex flex-col gap-1 text-[11px] font-medium text-[#6E6E73]">
                 <span className="flex justify-between">
                   <span>Size</span>
+                  <span className="font-mono-tabular text-[#1D1D1F]">
+                    {activeUniformSizePct}%
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  data-testid="overlay-size-slider"
+                  min={12}
+                  max={100}
+                  value={activeUniformSizePct}
+                  onChange={(e) => {
+                    const nextBox = scaleOverlayUniform(
+                      activeOverlay,
+                      Number(e.target.value),
+                      stageRatio
+                    );
+                    onUpdateOverlay(activeOverlay.id, nextBox);
+                  }}
+                />
+              </label>
+
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-[#6E6E73]">
+                <span className="flex justify-between">
+                  <span>Width</span>
                   <span className="font-mono-tabular text-[#1D1D1F]">
                     {Math.round(activeOverlay.widthPct)}%
                   </span>
                 </span>
                 <input
                   type="range"
-                  min={18}
-                  max={96}
-                  value={activeOverlay.widthPct}
-                  onChange={(e) =>
-                    onUpdateOverlay(activeOverlay.id, { widthPct: Number(e.target.value) })
-                  }
+                  data-testid="overlay-width-slider"
+                  min={10}
+                  max={100}
+                  value={Math.round(activeOverlay.widthPct)}
+                  onChange={(e) => {
+                    const nextBox = resizeOverlayWidth(
+                      activeOverlay,
+                      Number(e.target.value),
+                      stageRatio
+                    );
+                    onUpdateOverlay(activeOverlay.id, nextBox);
+                  }}
                 />
               </label>
-            )}
 
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-[#6E6E73]">
+                <span className="flex justify-between">
+                  <span>Height</span>
+                  <span className="font-mono-tabular text-[#1D1D1F]">
+                    {Math.round(activeHeightPct)}%
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  data-testid="overlay-height-slider"
+                  min={10}
+                  max={100}
+                  value={Math.round(activeHeightPct)}
+                  onChange={(e) => {
+                    const nextBox = resizeOverlayHeight(
+                      activeOverlay,
+                      Number(e.target.value),
+                      stageRatio
+                    );
+                    onUpdateOverlay(activeOverlay.id, nextBox);
+                  }}
+                />
+              </label>
+            </div>
+          )}
+
+          {/* Opacity & Corners Sliders */}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <label className="flex flex-col gap-1 text-[11px] font-medium text-[#6E6E73]">
               <span className="flex justify-between">
                 <span>Opacity</span>

@@ -65,6 +65,24 @@ test('parseMaxVolumeDb detects audible vs silent FFmpeg volumedetect output', ()
   assert.equal(parseMaxVolumeDb('no volume info here'), null);
 });
 
+test('buildTimelineAudioFilterGraph concatenates End Scene stinger audio when outroInputIndex is provided', () => {
+  const graph = buildTimelineAudioFilterGraph({
+    clips: [{ sourceStart: 0, sourceEnd: 8, speed: 1, volume: 100, muted: false }],
+    masterSpeed: 1,
+    masterVolume: 90,
+    inputIndex: 1,
+    outroInputIndex: 2,
+    outroDurationSec: 3.0,
+    padTail: true,
+    tailPadSec: 0.5,
+  });
+
+  assert.ok(graph);
+  assert.equal(graph.totalDurationSec, 11);
+  assert.match(graph.filterComplex, /\[2:a\]atrim=start=0\.000:end=3\.000,asetpts=PTS-STARTPTS,volume=0\.900/);
+  assert.match(graph.filterComplex, /\[a0\]\[aoutro\]concat=n=2:v=0:a=1\[aconcat\];\[aconcat\]apad=pad_dur=0\.5\[aout\]$/);
+});
+
 test('encodeExportAudioPlanHeader & parseExportAudioPlanHeader round-trip and sanitize', () => {
   const encoded = encodeExportAudioPlanHeader({
     videoId: 'upload-12345',
@@ -72,6 +90,7 @@ test('encodeExportAudioPlanHeader & parseExportAudioPlanHeader round-trip and sa
     clipStartOffset: 30.5,
     masterSpeed: 1.25,
     masterVolume: 90,
+    outroSoundDurationSec: 3.0,
     clips: [
       { sourceStart: 0, sourceEnd: 10, speed: 1, volume: 100, muted: false },
       { sourceStart: 12, sourceEnd: 18, speed: 1.5, volume: 75, muted: true },
@@ -85,6 +104,7 @@ test('encodeExportAudioPlanHeader & parseExportAudioPlanHeader round-trip and sa
   assert.equal(decoded.clipStartOffset, 30.5);
   assert.equal(decoded.masterSpeed, 1.25);
   assert.equal(decoded.masterVolume, 90);
+  assert.equal(decoded.outroSoundDurationSec, 3.0);
   assert.equal(decoded.clips.length, 2);
   assert.equal(decoded.clips[1].muted, true);
 
