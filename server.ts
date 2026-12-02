@@ -4080,7 +4080,7 @@ async function startServer() {
     const outroSoundSec = Math.max(0, audioPlan?.outroSoundDurationSec ?? 0);
     let outroWavPath: string | null = null;
     if (outroSoundSec > 0.1) {
-      const candidateWav = path.join(os.tmpdir(), 'clipstudio-outro-stinger-v1.wav');
+      const candidateWav = path.join(os.tmpdir(), 'clipstudio-outro-stinger-v2.wav');
       if (!fs.existsSync(candidateWav) || fs.statSync(candidateWav).size < 1000) {
         fs.writeFileSync(candidateWav, Buffer.from(getOutroStingerWavBytes()));
       }

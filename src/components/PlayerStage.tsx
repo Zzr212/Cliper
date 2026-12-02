@@ -42,7 +42,7 @@ import {
 import { PLATFORM_SPECS } from '../utils/captionTiming';
 import { nextPlayerHeightMode } from '../utils/localCaptions';
 import { drawOutroFrameOnCanvas } from '../utils/outroRenderer';
-import { getOutroPreviewWavUrl } from '../utils/outroSound';
+import { createOutroAudioBuffer } from '../utils/outroSound';
 import {
   computeInitialOverlayBox,
   resizeOverlayHeight,
@@ -210,8 +210,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const blurScratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const blurProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const outroCanvasRef = useRef<HTMLCanvasElement>(null);
-  const outroAudioRef = useRef<HTMLAudioElement>(null);
-  const outroAudioUrl = useMemo(() => getOutroPreviewWavUrl(), []);
+  const outroAudioCtxRef = useRef<AudioContext | null>(null);
+  const outroAudioBufRef = useRef<AudioBuffer | null>(null);
+  const outroAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const outroAudioGainRef = useRef<GainNode | null>(null);
+  const outroAudioClockRef = useRef<{ ctxStart: number; localOffset: number } | null>(null);
   const activeCropRef = useRef<NormalizedCropRect>(FULL_CROP);
   const lastCropProbeMsRef = useRef<number>(0);
   const stageViewportRef = useRef<HTMLDivElement>(null);
@@ -257,6 +260,123 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
 
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
+
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+
+  /** Synchronously creates & unlocks Web Audio inside user gestures so mobile Safari/Chrome never stutters or blocks End Scene audio */
+  const unlockOutroAudioContext = useCallback((): AudioContext | null => {
+    if (typeof window === 'undefined') return null;
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxCtor) return null;
+    try {
+      if (!outroAudioCtxRef.current || outroAudioCtxRef.current.state === 'closed') {
+        outroAudioCtxRef.current = new AudioCtxCtor();
+        outroAudioBufRef.current = null;
+      }
+      const ctx = outroAudioCtxRef.current;
+      if (!outroAudioBufRef.current) {
+        outroAudioBufRef.current = createOutroAudioBuffer(ctx);
+      }
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      // Play a 1-sample silent tick inside the gesture to permanently unlock iOS WebKit audio output
+      try {
+        const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+        const tick = ctx.createBufferSource();
+        tick.buffer = silent;
+        tick.connect(ctx.destination);
+        tick.start(0);
+      } catch {
+        // Ignore unlock tick errors
+      }
+      return ctx;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const stopOutroAudio = useCallback(() => {
+    outroAudioClockRef.current = null;
+    const src = outroAudioSourceRef.current;
+    const gain = outroAudioGainRef.current;
+    const ctx = outroAudioCtxRef.current;
+    outroAudioSourceRef.current = null;
+    outroAudioGainRef.current = null;
+    if (src) {
+      try {
+        if (gain && ctx && ctx.state === 'running') {
+          const now = ctx.currentTime;
+          gain.gain.cancelScheduledValues(now);
+          gain.gain.setValueAtTime(gain.gain.value, now);
+          gain.gain.linearRampToValueAtTime(0, now + 0.012);
+          src.stop(now + 0.015);
+        } else {
+          src.stop();
+        }
+      } catch {
+        // Ignore already stopped source
+      }
+    }
+  }, []);
+
+  const startOutroAudioAt = useCallback(
+    (localSec: number) => {
+      stopOutroAudio();
+      const ctx = unlockOutroAudioContext();
+      const buf = outroAudioBufRef.current;
+      if (!ctx || !buf) return;
+      const safeOffset = Math.max(0, Math.min(Math.max(0, buf.duration - 0.05), localSec));
+      const targetVol = isMutedRef.current
+        ? 0
+        : Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
+
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        const gain = ctx.createGain();
+        const now = ctx.currentTime;
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.linearRampToValueAtTime(Math.max(0.0001, targetVol), now + 0.008);
+        if (targetVol <= 0.0001) {
+          gain.gain.setValueAtTime(0, now);
+        }
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        src.start(now, safeOffset);
+        outroAudioSourceRef.current = src;
+        outroAudioGainRef.current = gain;
+        outroAudioClockRef.current = { ctxStart: now, localOffset: safeOffset };
+        src.onended = () => {
+          if (outroAudioSourceRef.current === src) {
+            outroAudioSourceRef.current = null;
+            outroAudioGainRef.current = null;
+            outroAudioClockRef.current = null;
+          }
+        };
+      } catch {
+        outroAudioClockRef.current = null;
+      }
+    },
+    [stopOutroAudio, unlockOutroAudioContext]
+  );
+
+  // Clean up Web Audio resources on unmount
+  useEffect(() => {
+    return () => {
+      stopOutroAudio();
+      if (outroAudioCtxRef.current && outroAudioCtxRef.current.state !== 'closed') {
+        void outroAudioCtxRef.current.close().catch(() => {});
+        outroAudioCtxRef.current = null;
+      }
+    };
+  }, [stopOutroAudio]);
 
   const totalTimelineDuration = useMemo(
     () => Math.max(0.25, getTotalTimelineDuration(timelineClips)),
@@ -331,15 +451,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         v.muted = shouldMute;
       }
     }
-    const oa = outroAudioRef.current;
-    if (oa) {
-      const outroVol = Math.max(0, Math.min(1, (videoEdit.volume ?? 100) / 100));
-      if (Math.abs(oa.volume - outroVol) > 0.01) {
-        oa.volume = outroVol;
-      }
-      if (oa.muted !== isMuted) {
-        oa.muted = isMuted;
-      }
+    const g = outroAudioGainRef.current;
+    const ctx = outroAudioCtxRef.current;
+    if (g && ctx && ctx.state === 'running') {
+      const outroVol = isMuted ? 0 : Math.max(0, Math.min(1, (videoEdit.volume ?? 100) / 100));
+      g.gain.setTargetAtTime(outroVol, ctx.currentTime, 0.015);
     }
   }, [
     activeClipId,
@@ -365,29 +481,23 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     if (mapped && videoRef.current) {
       if (isOutroClip(mapped.clip)) {
         if (!videoRef.current.paused) videoRef.current.pause();
-        if (outroAudioRef.current) {
-          try {
-            outroAudioRef.current.currentTime = Math.max(0, mapped.clipLocalTime);
-          } catch {
-            // Ignore seek before metadata loaded
-          }
-          if (isPlaying) {
-            outroAudioRef.current.muted = isMuted;
-            void outroAudioRef.current.play().catch(() => {});
-          }
+        if (isPlayingRef.current) {
+          startOutroAudioAt(mapped.clipLocalTime);
+        } else {
+          stopOutroAudio();
         }
       } else {
-        if (outroAudioRef.current && !outroAudioRef.current.paused) {
-          outroAudioRef.current.pause();
-        }
+        stopOutroAudio();
         videoRef.current.currentTime = mapped.sourceTime;
       }
     }
-  }, [seekRequest, totalTimelineDuration, onTimeUpdate, isPlaying, isMuted]);
+  }, [seekRequest, totalTimelineDuration, onTimeUpdate, startOutroAudioAt, stopOutroAudio]);
 
   // External play-from-start trigger (e.g. Live listen)
   useEffect(() => {
     if (!playFromStartSeq) return;
+    unlockOutroAudioContext();
+    stopOutroAudio();
     const mapped = mapTimelineTimeToClip(clipsRef.current, 0);
     onTimeUpdate(0);
     currentTimeRef.current = 0;
@@ -408,18 +518,18 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       void videoRef.current.play().catch(() => {});
     }
     setIsPlaying(true);
-  }, [playFromStartSeq, onTimeUpdate, isMuted]);
+  }, [playFromStartSeq, onTimeUpdate, isMuted, unlockOutroAudioContext, stopOutroAudio]);
 
   useEffect(() => {
     setVideoError(null);
     setIsPlaying(false);
-    outroAudioRef.current?.pause();
+    stopOutroAudio();
     setVideoNaturalSize(null);
     setActiveContentCrop(FULL_CROP);
     activeCropRef.current = FULL_CROP;
     lastCropProbeMsRef.current = 0;
     activePlayClipIndexRef.current = 0;
-  }, [source.id]);
+  }, [source.id, stopOutroAudio]);
 
   // Pause preview cleanly if user switches to another browser tab
   useEffect(() => {
@@ -427,12 +537,12 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       if (document.hidden && isPlaying) {
         setIsPlaying(false);
         videoRef.current?.pause();
-        outroAudioRef.current?.pause();
+        stopOutroAudio();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [isPlaying]);
+  }, [isPlaying, stopOutroAudio]);
 
   const paintBlurBackdrop = useCallback(
     (forceProbe = false, extraFilterCss = 'none') => {
@@ -527,14 +637,26 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       const activeSegNow = clips[activeIdx];
 
       if (!source.embedOnly && vid && clips.length > 0 && isOutroClip(activeSegNow)) {
-        // Playing the ClipStudio End Scene outro clip: keep <video> paused, animate outro canvas at 60fps, and sync stinger audio
+        // Playing the ClipStudio End Scene outro clip: lock 60fps visuals directly to the Web Audio hardware clock!
         if (!vid.paused) vid.pause();
         const spans = getClipTimelineSpans(clips);
         const span = spans[activeIdx];
-        const oa = outroAudioRef.current;
-        const nextTime = currentTimeRef.current + dt;
-        if (nextTime >= span.timelineEnd - 0.01) {
-          if (oa && !oa.paused) oa.pause();
+        const ctx = outroAudioCtxRef.current;
+        const clock = outroAudioClockRef.current;
+
+        let localSec: number;
+        if (ctx && ctx.state === 'running' && clock) {
+          localSec = Math.max(0, clock.localOffset + (ctx.currentTime - clock.ctxStart));
+        } else {
+          localSec = Math.max(0, currentTimeRef.current - span.timelineStart + dt);
+          if (!clock && localSec < Math.max(0.2, span.duration - 0.15)) {
+            startOutroAudioAt(localSec);
+          }
+        }
+
+        const nextTime = span.timelineStart + localSec;
+        if (localSec >= span.duration - 0.01) {
+          stopOutroAudio();
           const nextIdx = (activeIdx + 1) % spans.length;
           const nextSpan = spans[nextIdx];
           activePlayClipIndexRef.current = nextIdx;
@@ -546,25 +668,6 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           lastUiTimeEmitMsRef.current = now;
           onTimeUpdate(nextSpan.timelineStart);
         } else {
-          const localSec = Math.max(0, nextTime - span.timelineStart);
-          if (oa) {
-            oa.muted = isMuted;
-            oa.volume = Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
-            if (oa.paused && localSec < Math.max(0.2, span.duration - 0.12)) {
-              try {
-                oa.currentTime = localSec;
-              } catch {
-                // Ignore
-              }
-              void oa.play().catch(() => {});
-            } else if (!oa.paused && Math.abs(oa.currentTime - localSec) > 0.28) {
-              try {
-                oa.currentTime = localSec;
-              } catch {
-                // Ignore
-              }
-            }
-          }
           currentTimeRef.current = nextTime;
           paintOutroCanvas(localSec);
           if (now - lastUiTimeEmitMsRef.current >= 50) {
@@ -589,20 +692,10 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           if (isOutroClip(activeSeg)) {
             if (!vid.paused) vid.pause();
             paintOutroCanvas(0);
-            const oa = outroAudioRef.current;
-            if (oa) {
-              oa.muted = isMuted;
-              oa.volume = Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
-              try {
-                oa.currentTime = 0;
-              } catch {
-                // Ignore
-              }
-              void oa.play().catch(() => {});
-            }
+            startOutroAudioAt(0);
           } else {
-            if (outroAudioRef.current && !outroAudioRef.current.paused) {
-              outroAudioRef.current.pause();
+            if (outroAudioSourceRef.current) {
+              stopOutroAudio();
             }
             const targetSpeed = Math.max(
               0.25,
@@ -663,19 +756,30 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       if (videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
       }
-      if (outroAudioRef.current && !outroAudioRef.current.paused) {
-        outroAudioRef.current.pause();
-      }
+      stopOutroAudio();
     };
-  }, [isPlaying, isMuted, source.embedOnly, fitMode, onTimeUpdate, paintBlurBackdrop, paintOutroCanvas]);
+  }, [
+    isPlaying,
+    isMuted,
+    source.embedOnly,
+    fitMode,
+    onTimeUpdate,
+    paintBlurBackdrop,
+    paintOutroCanvas,
+    startOutroAudioAt,
+    stopOutroAudio,
+  ]);
 
   const togglePlay = () => {
     if (isPlaying) {
       setIsPlaying(false);
       videoRef.current?.pause();
-      outroAudioRef.current?.pause();
+      stopOutroAudio();
       return;
     }
+
+    // Unlock Web Audio SYNCHRONOUSLY inside user tap gesture so transitioning into End Scene plays with 0ms stutter on iOS/Android
+    unlockOutroAudioContext();
 
     const mapped = mapTimelineTimeToClip(clipsRef.current, currentTimeRef.current);
     if (mapped) {
@@ -684,19 +788,9 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     if (videoRef.current && mapped && !source.embedOnly) {
       if (isOutroClip(mapped.clip)) {
         videoRef.current.pause();
-        const oa = outroAudioRef.current;
-        if (oa) {
-          oa.muted = isMuted;
-          oa.volume = Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
-          try {
-            oa.currentTime = Math.max(0, mapped.clipLocalTime);
-          } catch {
-            // Ignore
-          }
-          void oa.play().catch(() => {});
-        }
+        startOutroAudioAt(mapped.clipLocalTime);
       } else {
-        outroAudioRef.current?.pause();
+        stopOutroAudio();
         const vid = videoRef.current;
         const combinedSpeed = Math.max(
           0.25,
@@ -1217,24 +1311,12 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                 />
               )}
 
-              {/* Hidden synthesized End Scene stinger audio player */}
-              {outroAudioUrl && (
-                <audio
-                  ref={outroAudioRef}
-                  data-testid="player-outro-audio"
-                  src={outroAudioUrl}
-                  preload="auto"
-                  playsInline
-                  className="hidden"
-                />
-              )}
-
               {/* Live ClipStudio End Scene Outro Canvas (when playhead is on the End Scene clip) */}
               {activeIsOutro && (
                 <canvas
                   ref={outroCanvasRef}
                   data-testid="player-outro-canvas"
-                  data-outro-sound-ready={outroAudioUrl ? 'true' : 'false'}
+                  data-outro-sound-engine="webaudio"
                   className="pointer-events-none absolute inset-0 z-[16] h-full w-full bg-white"
                 />
               )}

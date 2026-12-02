@@ -42,9 +42,15 @@ test('synthesizeOutroStingerPcm generates a punchy, stereo, non-clipping 3.0s st
   };
 
   assert.ok(rmsWindow(0.0, 0.5) > 0.15, 'logo slam should be punchy');
-  assert.ok(rmsWindow(0.62, 0.96) > 0.1, 'logo shake arp should be audible');
-  assert.ok(rmsWindow(1.12, 1.95) > 0.14, 'slogan stabs should be punchy');
+  assert.ok(rmsWindow(0.62, 0.96) > 0.1, 'logo shake glide should be energetic');
+  assert.ok(rmsWindow(1.12, 1.95) > 0.14, 'slogan melody should be punchy');
   assert.ok(rmsWindow(2.14, 2.8) > 0.15, 'CTA resolution drop should be punchy');
+
+  // Verify fluid continuity: no choppy silent gaps anywhere across the 0.08s–2.68s choreography
+  for (let t = 0.08; t <= 2.56; t += 0.12) {
+    const sliceRms = rmsWindow(t, t + 0.12);
+    assert.ok(sliceRms > 0.035, `expected fluid continuity at ${t.toFixed(2)}s, got RMS ${sliceRms.toFixed(4)}`);
+  }
 
   // Click-free start and end
   assert.equal(pcm.left[0], 0);

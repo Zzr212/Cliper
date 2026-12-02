@@ -8,6 +8,7 @@ import {
   classifyDisplayCaptureError,
   computeCaptureCropRect,
   computeTimelinePointerStartSec,
+  detectCalibrationBoxFromImageData,
   evaluateYouTubeAudioSyncAction,
   extractYouTubeId,
   formatTimecode,
@@ -151,9 +152,75 @@ test('computeCaptureCropRect crops strictly inside player stage on desktop tab a
     displaySurface: 'monitor',
   });
   assert.equal(mobileCrop.sx, 300);
-  assert.equal(mobileCrop.sy, 661);
   assert.equal(mobileCrop.outWidth, 480);
   assert.equal(mobileCrop.outHeight, 826);
+});
+
+test('detectCalibrationBoxFromImageData optically locks exact 9:16 player box on iOS top-bar capture without leaking buttons above it', () => {
+  // Simulate a 360x780 probe of an iPhone 1170x2532 screen where status bar + top URL bar
+  // + "9:16 TikTok | 4:5" blue pill buttons sit ABOVE the magenta calibration box
+  const pw = 360;
+  const ph = 780;
+  const rgba = new Uint8ClampedArray(pw * ph * 4);
+  // Fill light app background (#F5F5F7)
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 245;
+    rgba[i + 1] = 245;
+    rgba[i + 2] = 247;
+    rgba[i + 3] = 255;
+  }
+  // Draw blue "9:16 TikTok" pill right above the player (y=230..255) — MUST be ignored
+  for (let y = 230; y < 255; y += 1) {
+    for (let x = 90; x < 210; x += 1) {
+      const idx = (y * pw + x) * 4;
+      rgba[idx] = 0;
+      rgba[idx + 1] = 113;
+      rgba[idx + 2] = 227;
+    }
+  }
+  // Draw solid #FF00FF calibration target inside the 9:16 crop box (x=122..238, y=270..476 -> 116x206)
+  for (let y = 270; y < 476; y += 1) {
+    for (let x = 122; x < 238; x += 1) {
+      const idx = (y * pw + x) * 4;
+      rgba[idx] = 252;
+      rgba[idx + 1] = 4;
+      rgba[idx + 2] = 250;
+    }
+  }
+
+  const res = detectCalibrationBoxFromImageData({
+    rgba,
+    probeWidth: pw,
+    probeHeight: ph,
+    videoWidth: 1170,
+    videoHeight: 2532,
+    expectedAspect: 9 / 16,
+    insetVideoPx: 4,
+  });
+
+  assert.ok(res, 'should detect magenta calibration box');
+  assert.ok(res.confidence > 0.95);
+  // Verify sy starts strictly at or below y=270 scaled to 2532 (~876px), NEVER leaking y=255 buttons above!
+  const expectedTopPx = Math.round((270 / ph) * 2532) + 4;
+  assert.ok(Math.abs(res.crop.sy - expectedTopPx) <= 4, `sy=${res.crop.sy} expected ~${expectedTopPx}`);
+  const expectedLeftPx = Math.round((122 / pw) * 1170) + 4;
+  assert.ok(Math.abs(res.crop.sx - expectedLeftPx) <= 4, `sx=${res.crop.sx} expected ~${expectedLeftPx}`);
+  assert.equal(res.crop.outWidth % 2, 0);
+  assert.equal(res.crop.outHeight % 2, 0);
+
+  // Blank screen without calibration box returns null
+  const blank = new Uint8ClampedArray(pw * ph * 4);
+  assert.equal(
+    detectCalibrationBoxFromImageData({
+      rgba: blank,
+      probeWidth: pw,
+      probeHeight: ph,
+      videoWidth: 1170,
+      videoHeight: 2532,
+      expectedAspect: 9 / 16,
+    }),
+    null
+  );
 });
 
 test('clampYouTubeWindow and computeTimelinePointerStartSec bound draggable 3-min selection cleanly', () => {

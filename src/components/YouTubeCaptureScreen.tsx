@@ -20,8 +20,10 @@ import {
   classifyDisplayCaptureError,
   computeCaptureCropRect,
   computeTimelinePointerStartSec,
+  detectCalibrationBoxFromImageData,
   formatTimecode,
   isIosPlatform,
+  type CaptureCropRect,
 } from '../utils/youtube';
 import { ClipStudioLogo } from './ClipStudioLogo';
 import { YouTubeAudioSyncModal } from './YouTubeAudioSyncModal';
@@ -224,6 +226,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   const [clipLenSec, setClipLenSec] = useState<number>(initialClipLen);
 
   const [status, setStatus] = useState<CaptureStatus>('idle');
+  const [calibratingFrame, setCalibratingFrame] = useState(false);
   const [playerReady, setPlayerReady] = useState(false);
   const [frameMode, setFrameMode] = useState<CaptureFrameMode>(target.frameMode || '9:16');
   const [audioSource, setAudioSource] = useState<'tab' | 'none'>('none');
@@ -438,6 +441,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   );
 
   const cleanupRecordingHandles = useCallback(() => {
+    setCalibratingFrame(false);
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -758,7 +762,10 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             }
           });
 
-          const getLiveCrop = () => {
+          // Wait a tick for `status === 'starting'` layout changes (hiding timeline panel) to settle
+          await new Promise((r) => window.setTimeout(r, 90));
+
+          const computeFallbackCrop = (): CaptureCropRect => {
             const r = cropEl.getBoundingClientRect();
             const stageEl = captureRegionRef.current;
             const sr = stageEl ? stageEl.getBoundingClientRect() : null;
@@ -779,6 +786,111 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
               displaySurface: (trackSettings as { displaySurface?: string }).displaySurface,
               isIosSafari: isIosDevice,
             });
+          };
+
+          // Active Optical Frame Calibration: briefly display a pure-magenta target strictly inside
+          // `frameCropBoxRef` BEFORE MediaRecorder starts, measure its exact pixel bounds in `hiddenVideo`,
+          // then hide it and wait until it clears completely from the video feed.
+          let lockedOpticalCrop: CaptureCropRect | null = null;
+          let lockedDomRect: DOMRect | null = null;
+          const probeCanvas = document.createElement('canvas');
+          const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+
+          const runOpticalProbe = (expectedAspect: number) => {
+            if (!probeCtx || hiddenVideo.readyState < 2 || !hiddenVideo.videoWidth || !hiddenVideo.videoHeight) {
+              return null;
+            }
+            const vw = hiddenVideo.videoWidth;
+            const vh = hiddenVideo.videoHeight;
+            const maxDim = 360;
+            const scale = Math.min(1, maxDim / Math.max(vw, vh));
+            const pw = Math.max(32, Math.round(vw * scale));
+            const ph = Math.max(32, Math.round(vh * scale));
+            if (probeCanvas.width !== pw) probeCanvas.width = pw;
+            if (probeCanvas.height !== ph) probeCanvas.height = ph;
+            probeCtx.drawImage(hiddenVideo, 0, 0, pw, ph);
+            const img = probeCtx.getImageData(0, 0, pw, ph);
+            return detectCalibrationBoxFromImageData({
+              rgba: img.data,
+              probeWidth: pw,
+              probeHeight: ph,
+              videoWidth: vw,
+              videoHeight: vh,
+              expectedAspect,
+              insetVideoPx: 4,
+            });
+          };
+
+          if (probeCtx) {
+            const preRect = cropEl.getBoundingClientRect();
+            const expectedAspect = preRect.width / Math.max(1, preRect.height);
+            setCalibratingFrame(true);
+
+            let bestMatch: ReturnType<typeof runOpticalProbe> = null;
+            let stableHits = 0;
+            const calStart = Date.now();
+            while (Date.now() - calStart < 950 && displayStreamRef.current) {
+              await new Promise((r) => window.setTimeout(r, 45));
+              const detected = runOpticalProbe(expectedAspect);
+              if (detected) {
+                if (
+                  bestMatch &&
+                  Math.abs(detected.crop.sx - bestMatch.crop.sx) <= 10 &&
+                  Math.abs(detected.crop.sy - bestMatch.crop.sy) <= 10 &&
+                  Math.abs(detected.crop.sw - bestMatch.crop.sw) <= 12 &&
+                  Math.abs(detected.crop.sh - bestMatch.crop.sh) <= 12
+                ) {
+                  stableHits += 1;
+                } else {
+                  stableHits = 1;
+                }
+                if (!bestMatch || detected.confidence >= bestMatch.confidence) {
+                  bestMatch = detected;
+                }
+                if (stableHits >= 2) break;
+              }
+            }
+
+            if (bestMatch) {
+              lockedOpticalCrop = bestMatch.crop;
+              lockedDomRect = cropEl.getBoundingClientRect();
+            }
+
+            // Hide calibration overlay and wait until ZERO magenta target frames remain in `hiddenVideo`
+            setCalibratingFrame(false);
+            const clearStart = Date.now();
+            while (Date.now() - clearStart < 550 && displayStreamRef.current) {
+              await new Promise((r) => window.setTimeout(r, 40));
+              if (!runOpticalProbe(expectedAspect)) {
+                break;
+              }
+            }
+            await new Promise((r) => window.setTimeout(r, 60));
+          }
+
+          const getLiveCrop = (): CaptureCropRect => {
+            if (lockedOpticalCrop && lockedDomRect) {
+              const cur = cropEl.getBoundingClientRect();
+              const vw = hiddenVideo.videoWidth || window.innerWidth;
+              const vh = hiddenVideo.videoHeight || window.innerHeight;
+              const pxScaleX = lockedOpticalCrop.sw / Math.max(1, lockedDomRect.width);
+              const pxScaleY = lockedOpticalCrop.sh / Math.max(1, lockedDomRect.height);
+              const dx = Math.round((cur.left - lockedDomRect.left) * pxScaleX);
+              const dy = Math.round((cur.top - lockedDomRect.top) * pxScaleY);
+              const sx = Math.max(0, Math.min(vw - 2, lockedOpticalCrop.sx + dx));
+              const sy = Math.max(0, Math.min(vh - 2, lockedOpticalCrop.sy + dy));
+              const sw = Math.max(2, Math.min(vw - sx, lockedOpticalCrop.sw));
+              const sh = Math.max(2, Math.min(vh - sy, lockedOpticalCrop.sh));
+              return {
+                sx,
+                sy,
+                sw,
+                sh,
+                outWidth: Math.max(2, sw % 2 === 0 ? sw : sw - 1),
+                outHeight: Math.max(2, sh % 2 === 0 ? sh : sh - 1),
+              };
+            }
+            return computeFallbackCrop();
           };
 
           const initialCrop = getLiveCrop();
@@ -836,6 +948,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             };
           }
         } catch {
+          setCalibratingFrame(false);
           recordStream = displayStream;
         }
       }
@@ -1150,12 +1263,14 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       {/* Center Clean YouTube Frame-Record Stage */}
       <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-3 py-3 sm:px-6">
         <div className="flex w-full max-w-[min(46rem,calc(40dvh*16/9))] flex-col items-center">
-          {/* In-Webapp Record Frame Picker above the player */}
+          {/* In-Webapp Record Frame Picker above the player (visually hidden during capture while preserving vertical layout) */}
           <div
             data-testid="yt-frame-selector"
             role="radiogroup"
             aria-label="Select capture frame inside player"
-            className="mb-2.5 flex flex-wrap items-center justify-center gap-1.5"
+            className={`mb-2.5 flex flex-wrap items-center justify-center gap-1.5 transition-opacity duration-150 ${
+              hideGuidesForCleanCapture ? 'pointer-events-none opacity-0' : 'opacity-100'
+            }`}
           >
             {FRAME_MODE_OPTIONS.map((opt) => {
               const selected = frameMode === opt.id;
@@ -1204,6 +1319,13 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   : ''
               }`}
             >
+              {calibratingFrame && (
+                <div
+                  data-testid="yt-optical-calibration-target"
+                  aria-hidden="true"
+                  className="absolute inset-0 z-[35] bg-[#FF00FF]"
+                />
+              )}
               {!hideGuidesForCleanCapture && frameMode !== '16:9' && (
                 <span className="absolute left-1.5 top-1.5 rounded-md bg-[#0A84FF] px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold text-white shadow-sm">
                   {frameMode}
@@ -1365,7 +1487,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           )}
 
           {/* Controls Below Capture Frame — generous spacing & stable height keep crop 100% clean */}
-          <div className="mt-4 flex min-h-[144px] w-full max-w-md flex-col items-center justify-start text-center">
+          <div className="mt-4 flex min-h-[168px] w-full max-w-md flex-col items-center justify-start text-center">
             {status === 'recording' ? (
               <div data-testid="yt-recording-indicator" className="w-full">
                 <div className="flex items-center justify-between text-xs font-semibold">
