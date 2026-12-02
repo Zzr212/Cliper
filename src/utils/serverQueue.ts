@@ -131,6 +131,84 @@ export function canStreamCopyExportVideo(params: {
   );
 }
 
+export interface YouTubeAudioMuxPlan {
+  outExt: '.webm' | '.mp4';
+  videoArgs: string[];
+  audioCodec: 'libopus' | 'aac';
+  faststart: boolean;
+}
+
+/**
+ * Chooses the fastest valid container & video stream strategy when attaching clean YouTube audio
+ * to a recorded clip. Crucially prevents FFmpeg from trying to `-c:v copy` VP8/VP9 into `.mp4`,
+ * and avoids 60-180s software libx264 re-encoding on low-resource VPS servers.
+ */
+export function buildYouTubeAudioMuxPlan(params: {
+  mediaExt: string;
+  vCodec: string;
+  isStandard8Bit420: boolean;
+  isLowResource: boolean;
+  preserveWebmContainer?: boolean;
+  uploadScaleFilter: string;
+  x264Preset: 'ultrafast' | 'veryfast';
+  x264MemoryArgs: string[];
+}): YouTubeAudioMuxPlan {
+  const cleanExt = params.mediaExt.toLowerCase();
+  const codec = params.vCodec.toLowerCase();
+
+  if (
+    cleanExt === '.webm' &&
+    (codec === 'vp8' || codec === 'vp9' || codec === '') &&
+    (params.isLowResource || params.preserveWebmContainer)
+  ) {
+    return {
+      outExt: '.webm',
+      videoArgs: ['-c:v', 'copy'],
+      audioCodec: 'libopus',
+      faststart: false,
+    };
+  }
+
+  if (
+    canStreamCopyUploadedVideo({
+      ext: cleanExt,
+      vCodec: codec,
+      isStandard8Bit420: params.isStandard8Bit420,
+      hasMuxedYtAudio: false,
+    })
+  ) {
+    return {
+      outExt: '.mp4',
+      videoArgs: ['-c:v', 'copy'],
+      audioCodec: 'aac',
+      faststart: true,
+    };
+  }
+
+  return {
+    outExt: '.mp4',
+    videoArgs: [
+      '-vf',
+      params.uploadScaleFilter,
+      '-c:v',
+      'libx264',
+      '-profile:v',
+      'main',
+      '-level',
+      '4.1',
+      '-preset',
+      params.x264Preset,
+      '-crf',
+      params.isLowResource ? '23' : '21',
+      '-pix_fmt',
+      'yuv420p',
+      ...params.x264MemoryArgs,
+    ],
+    audioCodec: 'aac',
+    faststart: true,
+  };
+}
+
 export function sanitizeJobId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();

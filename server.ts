@@ -7,7 +7,7 @@ import path from 'path';
 import vm from 'vm';
 import { execFile, spawnSync } from 'child_process';
 import { Readable } from 'stream';
-import { finished } from 'stream/promises';
+import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
 import ffmpegStatic from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
@@ -66,6 +66,7 @@ import { computeExportDimensions, distributeWordTimings } from './src/utils/capt
 import {
   AsyncTaskQueue,
   buildUploadScaleFilter,
+  buildYouTubeAudioMuxPlan,
   canDirectAcceptWebmUpload,
   canStreamCopyExportVideo,
   canStreamCopyUploadedVideo,
@@ -74,6 +75,7 @@ import {
   sanitizeJobId,
 } from './src/utils/serverQueue';
 import {
+  downloadUrlToFileIpv4,
   formatFetchError,
   resilientServerFetch,
 } from './src/utils/resilientFetch';
@@ -1045,8 +1047,23 @@ async function startServer() {
     updatedAt: number;
   };
 
+  type SyncAudioJobRecord = {
+    id: string;
+    status: 'queued' | 'processing' | 'ready' | 'error';
+    message: string;
+    hasAudio?: boolean;
+    streamUrl?: string;
+    error?: string;
+    createdAt: number;
+    updatedAt: number;
+  };
+
   const uploadJobs = new Map<string, UploadJobRecord>();
   const exportJobs = new Map<string, ExportJobRecord>();
+  const syncJobs = new Map<string, SyncAudioJobRecord>();
+
+  // Cached authenticated Innertube TV_SIMPLY client so low-CPU servers don't re-parse 2.5MB base.js every clip
+  let cachedOAuthYtClient: { client: Innertube; createdAt: number } | null = null;
 
   // Periodic cleanup of stale temporary uploads/exports (>2h old) & finished async jobs (>30m old)
   const cleanupStaleWorkFiles = () => {
@@ -1056,6 +1073,11 @@ async function startServer() {
     for (const [jid, job] of uploadJobs.entries()) {
       if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
         uploadJobs.delete(jid);
+      }
+    }
+    for (const [jid, job] of syncJobs.entries()) {
+      if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
+        syncJobs.delete(jid);
       }
     }
     for (const [jid, job] of exportJobs.entries()) {
@@ -1295,10 +1317,18 @@ async function startServer() {
   function resolveMediaPath(videoId?: string): string | null {
     if (!videoId) return null;
     const safeId = path.basename(videoId);
-    const fromReg = mediaFileRegistry.get(safeId) ?? mediaFileRegistry.get(`${safeId}.mp4`);
+    const fromReg =
+      mediaFileRegistry.get(safeId) ??
+      mediaFileRegistry.get(`${safeId}.mp4`) ??
+      mediaFileRegistry.get(`${safeId}.webm`);
     if (fromReg && fs.existsSync(fromReg)) return fromReg;
-    const inMedia = path.join(MEDIA_DIR, safeId.endsWith('.mp4') ? safeId : `${safeId}.mp4`);
-    if (fs.existsSync(inMedia)) return inMedia;
+    const hasExt = /\.(mp4|webm|mov|m4v)$/i.test(safeId);
+    const mediaCandidates = hasExt
+      ? [path.join(MEDIA_DIR, safeId)]
+      : [path.join(MEDIA_DIR, `${safeId}.mp4`), path.join(MEDIA_DIR, `${safeId}.webm`)];
+    for (const candidate of mediaCandidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
     const inSample = path.join(SAMPLE_DIR, safeId.endsWith('.mp4') ? safeId : `${safeId}.mp4`);
     if (fs.existsSync(inSample)) return inSample;
     return null;
@@ -1435,14 +1465,18 @@ async function startServer() {
     safeDur: number,
     outAudioPath: string
   ): Promise<boolean> {
+    const reqHeaders: Record<string, string> = {
+      ...(clientUa ? { 'User-Agent': clientUa } : {}),
+      Referer: 'https://www.youtube.com/',
+      Origin: 'https://www.youtube.com',
+    };
+
     let probeOk = false;
     try {
       const probe = await resilientServerFetch(url, {
         headers: {
+          ...reqHeaders,
           Range: 'bytes=0-1024',
-          ...(clientUa ? { 'User-Agent': clientUa } : {}),
-          Referer: 'https://www.youtube.com/',
-          Origin: 'https://www.youtube.com',
         },
         signal: AbortSignal.timeout(4500),
       });
@@ -1454,11 +1488,27 @@ async function startServer() {
 
     if (!probeOk) return false;
 
+    const cleanupOut = () => {
+      if (fs.existsSync(outAudioPath)) {
+        try {
+          fs.unlinkSync(outAudioPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+    };
+
+    // Fast path 1: FFmpeg HTTP range-seek slice with strict 8s network I/O timeout
+    // (prevents 45s hangs when OS DNS tries stalled IPv6 routes on cloud VPS)
     try {
       await execFileAsync(
         'ffmpeg',
         [
           '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+          '-rw_timeout',
+          '8000000',
           ...(clientUa ? ['-user_agent', clientUa] : []),
           '-headers',
           'Referer: https://www.youtube.com/\r\nOrigin: https://www.youtube.com\r\n',
@@ -1467,7 +1517,7 @@ async function startServer() {
           '-reconnect_streamed',
           '1',
           '-reconnect_delay_max',
-          '3',
+          '2',
           '-ss',
           safeStart.toFixed(2),
           '-t',
@@ -1485,20 +1535,62 @@ async function startServer() {
           '128k',
           outAudioPath,
         ],
-        { timeout: 45000 }
+        { timeout: 18000 }
       );
 
-      if (
-        fs.existsSync(outAudioPath) &&
-        fs.statSync(outAudioPath).size > 2000 &&
-        (await probeHasAudibleAudio(outAudioPath))
-      ) {
+      if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
         return true;
       }
     } catch {
-      if (fs.existsSync(outAudioPath)) {
+      cleanupOut();
+    }
+
+    // Reliable fallback 2: stream audio directly to disk over forced IPv4 (zero RAM buffering,
+    // bypasses FFmpeg IPv6/TLS stalls on Ubuntu Oracle Cloud VPS) and slice locally with FFmpeg.
+    const rawIpv4Path = path.join(WORK_DIR, `yt-ipv4-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.bin`);
+    try {
+      const dl = await downloadUrlToFileIpv4(url, {
+        headers: reqHeaders,
+        outPath: rawIpv4Path,
+        maxBytes: 35 * 1024 * 1024,
+        timeoutMs: 18000,
+      });
+      if (dl.ok && dl.bytes > 2000 && fs.existsSync(rawIpv4Path)) {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-ss',
+            safeStart.toFixed(2),
+            '-t',
+            safeDur.toFixed(2),
+            '-i',
+            rawIpv4Path,
+            '-vn',
+            '-c:a',
+            'aac',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-b:a',
+            '128k',
+            outAudioPath,
+          ],
+          { timeout: 25000 }
+        );
+        if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
+          return true;
+        }
+      }
+    } catch {
+      cleanupOut();
+    } finally {
+      if (fs.existsSync(rawIpv4Path)) {
         try {
-          fs.unlinkSync(outAudioPath);
+          fs.unlinkSync(rawIpv4Path);
         } catch {
           // Ignore cleanup error
         }
@@ -1512,14 +1604,16 @@ async function startServer() {
     videoId: string,
     safeStart: number,
     safeDur: number,
-    outAudioPath: string
+    outAudioPath: string,
+    deadlineMs: number
   ): Promise<boolean> {
+    if (Date.now() > deadlineMs) return false;
     const accessToken = ytTv.session.oauth?.oauth2_tokens?.access_token;
     if (!accessToken) return false;
 
     const tvSamsungClient = {
       clientName: 'TVHTML5',
-      clientVersion: '5.20260707',
+      clientVersion: '7.20250401.10.00',
       deviceMake: 'Samsung',
       deviceModel: 'UKS9800',
       osName: 'Tizen',
@@ -1553,7 +1647,7 @@ async function startServer() {
             },
           },
         }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(7000),
       });
       if (!res.ok) return false;
       const raw = (await res.json()) as {
@@ -1589,7 +1683,7 @@ async function startServer() {
 
       let tried = 0;
       for (const cand of fmts) {
-        if (tried >= 4) break;
+        if (tried >= 2 || Date.now() > deadlineMs) break;
         let url = cand.url;
         if (ytTv.session.player) {
           try {
@@ -1627,8 +1721,11 @@ async function startServer() {
     videoId: string,
     safeStart: number,
     safeDur: number,
-    outAudioPath: string
+    outAudioPath: string,
+    deadlineMs: number
   ): Promise<boolean> {
+    if (Date.now() > deadlineMs) return false;
+    let hasPlayableStreams = false;
     try {
       const info = await yt.getBasicInfo(videoId);
       const fmts = [
@@ -1648,10 +1745,11 @@ async function startServer() {
           return (b.bitrate ?? 0) - (a.bitrate ?? 0);
         });
 
+      hasPlayableStreams = audioCandidates.length > 0;
       const clientUa = (yt.session.context?.client as { userAgent?: string } | undefined)?.userAgent;
       let tried = 0;
       for (const cand of audioCandidates) {
-        if (tried >= 4) break;
+        if (tried >= 2 || Date.now() > deadlineMs) break;
         let url = cand.url;
         // Always decipher when player is loaded so both signatureCipher and ?n= throttle params are transformed
         if (yt.session.player) {
@@ -1675,7 +1773,12 @@ async function startServer() {
         if (ok) return true;
       }
     } catch {
-      // Fallback to yt.download below
+      // Fallback below only if streams were playable
+    }
+
+    // Do not waste 30s calling yt.download() if getBasicInfo already reported UNPLAYABLE / 0 audio streams
+    if (!hasPlayableStreams || Date.now() > deadlineMs - 6000) {
+      return false;
     }
 
     const rawDlPath = path.join(WORK_DIR, `yt-dl-${videoId}-${Date.now()}.bin`);
@@ -1686,13 +1789,14 @@ async function startServer() {
       });
       const nodeReadable = Readable.fromWeb(webStream as never);
       const writeStream = fs.createWriteStream(rawDlPath);
-      nodeReadable.pipe(writeStream);
-      await finished(writeStream);
+      await pipeline(nodeReadable, writeStream);
       if (fs.existsSync(rawDlPath) && fs.statSync(rawDlPath).size > 2000) {
         await execFileAsync(
           'ffmpeg',
           [
             '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
             '-ss',
             safeStart.toFixed(2),
             '-t',
@@ -1710,13 +1814,9 @@ async function startServer() {
             '128k',
             outAudioPath,
           ],
-          { timeout: 45000 }
+          { timeout: 25000 }
         );
-        if (
-          fs.existsSync(outAudioPath) &&
-          fs.statSync(outAudioPath).size > 2000 &&
-          (await probeHasAudibleAudio(outAudioPath))
-        ) {
+        if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
           return true;
         }
       }
@@ -1762,6 +1862,8 @@ async function startServer() {
     }
 
     const outAudioPath = path.join(WORK_DIR, `yt-audio-${videoId}-${Date.now()}.m4a`);
+    // Strict overall budget so audio extraction never spins for minutes behind Nginx
+    const deadlineMs = Date.now() + 34000;
 
     try {
       // 1. Optional external YT audio proxy service (if configured via YT_AUDIO_PROXY_URL)
@@ -1772,7 +1874,9 @@ async function startServer() {
           proxyUrl.searchParams.set('videoId', videoId);
           proxyUrl.searchParams.set('start', safeStart.toFixed(2));
           proxyUrl.searchParams.set('duration', safeDur.toFixed(2));
-          const proxyRes = await fetch(proxyUrl.toString(), { signal: AbortSignal.timeout(25000) });
+          const proxyRes = await resilientServerFetch(proxyUrl.toString(), {
+            signal: AbortSignal.timeout(18000),
+          });
           if (proxyRes.ok) {
             const ct = (proxyRes.headers.get('content-type') || '').toLowerCase();
             let streamUrl: string | null = null;
@@ -1791,6 +1895,8 @@ async function startServer() {
                   'ffmpeg',
                   [
                     '-y',
+                    '-threads',
+                    String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
                     '-ss',
                     safeStart.toFixed(2),
                     '-t',
@@ -1808,13 +1914,9 @@ async function startServer() {
                     '128k',
                     outAudioPath,
                   ],
-                  { timeout: 45000 }
+                  { timeout: 25000 }
                 );
-                if (
-                  fs.existsSync(outAudioPath) &&
-                  fs.statSync(outAudioPath).size > 2000 &&
-                  (await probeHasAudibleAudio(outAudioPath))
-                ) {
+                if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
                   ytAudioCache.set(cacheKey, {
                     videoId,
                     startSec: safeStart,
@@ -1842,31 +1944,60 @@ async function startServer() {
 
       const { ClientType, Log } = await import('youtubei.js');
       Log.setLevel(Log.Level.NONE);
+      const sharedCache = new UniversalCache(true, YT_CACHE_DIR);
 
-      // 2. Authenticated TV OAuth2 session (1-time device link via google.com/device)
+      // 2. Authenticated TV_SIMPLY OAuth2 session (bypasses TVHTML5 "The page needs to be reloaded" error)
       const oauthTokens = loadStoredYouTubeOAuthTokens();
-      if (oauthTokens) {
+      if (oauthTokens && Date.now() < deadlineMs) {
         try {
-          const ytTv = await Innertube.create({
-            client_type: ClientType.TV,
-            retrieve_player: true,
-            cache: new UniversalCache(true, YT_CACHE_DIR),
-          });
-          ytTv.session.on('update-credentials', ({ credentials }) => {
-            saveStoredYouTubeOAuthTokens(credentials);
-          });
-          await ytTv.session.signIn(oauthTokens);
-          if (ytTv.session.oauth?.oauth2_tokens) {
-            saveStoredYouTubeOAuthTokens(ytTv.session.oauth.oauth2_tokens);
+          let ytOAuth: Innertube;
+          if (cachedOAuthYtClient && Date.now() - cachedOAuthYtClient.createdAt < 20 * 60 * 1000) {
+            ytOAuth = cachedOAuthYtClient.client;
+          } else {
+            ytOAuth = await Innertube.create({
+              client_type: ClientType.TV_SIMPLY,
+              retrieve_player: true,
+              fetch: resilientServerFetch as unknown as typeof fetch,
+              cache: sharedCache,
+            });
+            ytOAuth.session.on('update-credentials', ({ credentials }) => {
+              saveStoredYouTubeOAuthTokens(credentials);
+            });
+            await ytOAuth.session.signIn(oauthTokens);
+            if (ytOAuth.session.oauth?.oauth2_tokens) {
+              saveStoredYouTubeOAuthTokens(ytOAuth.session.oauth.oauth2_tokens);
+            }
+            cachedOAuthYtClient = { client: ytOAuth, createdAt: Date.now() };
           }
 
-          // Try tv_samsung OAuth profile first (bypasses kabuki-reload-high-error on Cobalt TV client)
-          const okSamsung = await tryDownloadAudioWithTvSamsungOAuth(
-            ytTv,
+          // Primary OAuth path: TVHTML5_SIMPLY (authenticated + deciphered)
+          const okSimply = await tryDownloadAudioWithInnertube(
+            ytOAuth,
             videoId,
             safeStart,
             safeDur,
-            outAudioPath
+            outAudioPath,
+            deadlineMs
+          );
+          if (okSimply) {
+            ytAudioCache.set(cacheKey, {
+              videoId,
+              startSec: safeStart,
+              endSec: reqEnd,
+              filePath: outAudioPath,
+              createdAt: Date.now(),
+            });
+            return outAudioPath;
+          }
+
+          // Secondary OAuth path: TV Samsung profile using refreshed Bearer token
+          const okSamsung = await tryDownloadAudioWithTvSamsungOAuth(
+            ytOAuth,
+            videoId,
+            safeStart,
+            safeDur,
+            outAudioPath,
+            deadlineMs
           );
           if (okSamsung) {
             ytAudioCache.set(cacheKey, {
@@ -1879,66 +2010,68 @@ async function startServer() {
             return outAudioPath;
           }
 
-          const okTv = await tryDownloadAudioWithInnertube(
-            ytTv,
-            videoId,
-            safeStart,
-            safeDur,
-            outAudioPath
-          );
-          if (okTv) {
-            ytAudioCache.set(cacheKey, {
-              videoId,
-              startSec: safeStart,
-              endSec: reqEnd,
-              filePath: outAudioPath,
-              createdAt: Date.now(),
+          // Tertiary OAuth path: TV_EMBEDDED signed in with same tokens
+          if (Date.now() < deadlineMs - 5000) {
+            const ytEmbedded = await Innertube.create({
+              client_type: ClientType.TV_EMBEDDED,
+              retrieve_player: true,
+              fetch: resilientServerFetch as unknown as typeof fetch,
+              cache: sharedCache,
             });
-            return outAudioPath;
+            await ytEmbedded.session.signIn(ytOAuth.session.oauth?.oauth2_tokens ?? oauthTokens);
+            const okEmbedded = await tryDownloadAudioWithInnertube(
+              ytEmbedded,
+              videoId,
+              safeStart,
+              safeDur,
+              outAudioPath,
+              deadlineMs
+            );
+            if (okEmbedded) {
+              ytAudioCache.set(cacheKey, {
+                videoId,
+                startSec: safeStart,
+                endSec: reqEnd,
+                filePath: outAudioPath,
+                createdAt: Date.now(),
+              });
+              return outAudioPath;
+            }
           }
         } catch {
-          // Continue to InnerTube / yt-dlp fallback
+          // Invalidate potentially stale cached OAuth client so next retry refreshes cleanly
+          cachedOAuthYtClient = null;
         }
       }
 
-      // 3. InnerTube multi-client sweep with player deciphering enabled
+      // 3. Fast InnerTube client fallback (fastest reliable clients first, strict deadline)
       const ytCookie = loadStoredYouTubeCookie();
       const clientsToTry = ytCookie
-        ? [
-            ClientType.TV_SIMPLY,
-            ClientType.WEB,
-            ClientType.MWEB,
-            ClientType.TV,
-            ClientType.IOS,
-            ClientType.ANDROID_VR,
-          ]
-        : [
-            ClientType.TV_SIMPLY,
-            ClientType.IOS,
-            ClientType.ANDROID_VR,
-            ClientType.VISIONOS,
-            ClientType.ANDROID,
-            ClientType.MWEB,
-            ClientType.WEB,
-          ];
+        ? [ClientType.TV_SIMPLY, ClientType.IOS, ClientType.WEB, ClientType.ANDROID_VR]
+        : oauthTokens
+        ? [ClientType.IOS, ClientType.ANDROID_VR]
+        : [ClientType.IOS, ClientType.TV_SIMPLY, ClientType.TV_EMBEDDED, ClientType.ANDROID_VR];
 
       for (const clientType of clientsToTry) {
+        if (Date.now() > deadlineMs) break;
         try {
           const yt = await Innertube.create({
             client_type: clientType,
             cookie: ytCookie,
+            fetch: resilientServerFetch as unknown as typeof fetch,
+            cache: sharedCache,
             retrieve_player:
               clientType === ClientType.TV_SIMPLY ||
-              clientType === ClientType.WEB ||
-              clientType === ClientType.MWEB ||
-              clientType === ClientType.TV,
+              clientType === ClientType.TV_EMBEDDED ||
+              clientType === ClientType.WEB,
           });
           const ok = await tryDownloadAudioWithInnertube(
             yt,
             videoId,
             safeStart,
             safeDur,
-            outAudioPath
+            outAudioPath,
+            deadlineMs
           );
           if (ok) {
             ytAudioCache.set(cacheKey, {
@@ -1955,51 +2088,55 @@ async function startServer() {
         }
       }
 
-      // 4. Native yt-dlp binary fallback (works out-of-the-box on Ubuntu VPS / dedicated servers)
-      const localYtDlp = path.resolve(process.cwd(), 'bin', 'yt-dlp');
-      const ytDlpCandidates = [
-        ...(fs.existsSync(localYtDlp) ? [localYtDlp] : []),
-        'yt-dlp',
-      ];
-      for (const bin of ytDlpCandidates) {
-        try {
-          const { stdout } = await execFileAsync(
-            bin,
-            [
-              '--no-playlist',
-              '--no-warnings',
-              '-f',
-              'bestaudio[ext=m4a]/bestaudio/best',
-              '-g',
-              `https://www.youtube.com/watch?v=${videoId}`,
-            ],
-            { timeout: 15000 }
-          );
-          const directUrl = stdout
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .find((l) => l.startsWith('http'));
-          if (directUrl) {
-            const ok = await tryDownloadStreamUrlToAudio(
-              directUrl,
-              undefined,
-              safeStart,
-              safeDur,
-              outAudioPath
+      // 4. Native yt-dlp binary fallback with forced IPv4 (fast on Ubuntu VPS when installed)
+      if (Date.now() < deadlineMs) {
+        const localYtDlp = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+        const ytDlpCandidates = [
+          ...(fs.existsSync(localYtDlp) ? [localYtDlp] : []),
+          'yt-dlp',
+        ];
+        for (const bin of ytDlpCandidates) {
+          if (Date.now() > deadlineMs) break;
+          try {
+            const { stdout } = await execFileAsync(
+              bin,
+              [
+                '--force-ipv4',
+                '--no-playlist',
+                '--no-warnings',
+                '-f',
+                'bestaudio[ext=m4a]/bestaudio/best',
+                '-g',
+                `https://www.youtube.com/watch?v=${videoId}`,
+              ],
+              { timeout: 12000 }
             );
-            if (ok) {
-              ytAudioCache.set(cacheKey, {
-                videoId,
-                startSec: safeStart,
-                endSec: reqEnd,
-                filePath: outAudioPath,
-                createdAt: Date.now(),
-              });
-              return outAudioPath;
+            const directUrl = stdout
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l.startsWith('http'));
+            if (directUrl) {
+              const ok = await tryDownloadStreamUrlToAudio(
+                directUrl,
+                undefined,
+                safeStart,
+                safeDur,
+                outAudioPath
+              );
+              if (ok) {
+                ytAudioCache.set(cacheKey, {
+                  videoId,
+                  startSec: safeStart,
+                  endSec: reqEnd,
+                  filePath: outAudioPath,
+                  createdAt: Date.now(),
+                });
+                return outAudioPath;
+              }
             }
+          } catch {
+            // Try next candidate
           }
-        } catch {
-          // Try next candidate
         }
       }
     } catch {
@@ -2158,67 +2295,66 @@ async function startServer() {
     const canStreamCopyAudio = !aCodec || aCodec === 'aac' || aCodec === 'mp3';
     const uploadScaleFilter = buildUploadScaleFilter(SERVER_RESOURCE_PROFILE.maxUploadDimension);
 
-    const finalExt = canDirectAcceptWebm ? '.webm' : '.mp4';
+    const ytMuxPlan = muxedYtAudioPath
+      ? buildYouTubeAudioMuxPlan({
+          mediaExt: ext,
+          vCodec,
+          isStandard8Bit420,
+          isLowResource: SERVER_RESOURCE_PROFILE.isLowResource,
+          uploadScaleFilter,
+          x264Preset: SERVER_RESOURCE_PROFILE.x264Preset,
+          x264MemoryArgs: SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+        })
+      : null;
+
+    const finalExt = ytMuxPlan
+      ? ytMuxPlan.outExt
+      : canDirectAcceptWebm
+      ? '.webm'
+      : '.mp4';
     const finalFileName = `${id}${finalExt}`;
     const finalPath = path.join(MEDIA_DIR, finalFileName);
     let finalHasAudio = rawHasAudibleAudio;
 
     try {
-      if (muxedYtAudioPath) {
-        const videoArgs = canStreamCopyUploadedVideo({
-          ext,
-          vCodec,
-          isStandard8Bit420,
-          hasMuxedYtAudio: false,
-        })
-          ? ['-c:v', 'copy']
-          : [
-              '-vf',
-              uploadScaleFilter,
-              '-c:v',
-              'libx264',
-              '-profile:v',
-              'main',
-              '-level',
-              '4.1',
-              '-preset',
-              SERVER_RESOURCE_PROFILE.x264Preset,
-              '-crf',
-              SERVER_RESOURCE_PROFILE.isLowResource ? '23' : '21',
-              '-pix_fmt',
-              'yuv420p',
-              ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
-            ];
-        await execFileAsync(
-          'ffmpeg',
-          [
-            '-y',
-            '-i',
-            rawPath,
-            '-i',
-            muxedYtAudioPath,
-            '-filter_complex',
-            '[1:a]apad=pad_dur=0.5[aout]',
-            '-map',
-            '0:v:0',
-            '-map',
-            '[aout]',
-            ...videoArgs,
-            '-c:a',
-            'aac',
-            '-ar',
-            '44100',
-            '-ac',
-            '2',
-            '-b:a',
-            '128k',
-            '-shortest',
-            '-movflags',
-            '+faststart',
-            finalPath,
-          ],
-          { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs }
-        );
+      if (muxedYtAudioPath && ytMuxPlan) {
+        const buildMuxArgs = (audioCodec: 'libopus' | 'libvorbis' | 'aac') => [
+          '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+          '-i',
+          rawPath,
+          '-i',
+          muxedYtAudioPath,
+          '-filter_complex',
+          '[1:a]apad=pad_dur=0.5[aout]',
+          '-map',
+          '0:v:0',
+          '-map',
+          '[aout]',
+          ...ytMuxPlan.videoArgs,
+          ...(audioCodec === 'libopus'
+            ? ['-c:a', 'libopus', '-ar', '48000', '-ac', '2', '-b:a', '128k']
+            : audioCodec === 'libvorbis'
+            ? ['-c:a', 'libvorbis', '-ar', '44100', '-ac', '2', '-b:a', '128k']
+            : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k']),
+          '-shortest',
+          ...(ytMuxPlan.faststart ? ['-movflags', '+faststart'] : []),
+          finalPath,
+        ];
+        try {
+          await execFileAsync('ffmpeg', buildMuxArgs(ytMuxPlan.audioCodec), {
+            timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+          });
+        } catch (muxErr) {
+          if (ytMuxPlan.audioCodec === 'libopus') {
+            await execFileAsync('ffmpeg', buildMuxArgs('libvorbis'), {
+              timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+            });
+          } else {
+            throw muxErr;
+          }
+        }
         finalHasAudio = true;
         if (rawPath !== finalPath && fs.existsSync(rawPath)) {
           fs.unlinkSync(rawPath);
@@ -2675,6 +2811,7 @@ async function startServer() {
             // Disk file YT_OAUTH_FILE already holds tokens
           }
           ytAudioCache.clear();
+          cachedOAuthYtClient = null;
           if (pendingYtDeviceAuth) {
             pendingYtDeviceAuth = {
               ...pendingYtDeviceAuth,
@@ -2745,6 +2882,7 @@ async function startServer() {
   app.post('/api/youtube/auth/disconnect', async (_req, res) => {
     pendingYtDeviceAuth = null;
     ytAudioCache.clear();
+    cachedOAuthYtClient = null;
     for (const f of [YT_OAUTH_FILE, YT_COOKIE_FILE, path.join(YT_CACHE_DIR, 'youtubei_oauth_credentials')]) {
       if (fs.existsSync(f)) {
         try {
@@ -2757,7 +2895,156 @@ async function startServer() {
     res.json({ ok: true, status: getYouTubeAuthStatus() });
   });
 
+  async function executeSyncYouTubeAudio(params: {
+    safeId: string;
+    mediaPath: string;
+    rawYtId: string;
+    clipStartOffset: number;
+  }): Promise<{ ok: boolean; hasAudio: boolean; streamUrl?: string; error?: string }> {
+    const { safeId, mediaPath, rawYtId, clipStartOffset } = params;
+    const mediaExt = path.extname(mediaPath).toLowerCase() || '.mp4';
+    const baseId = safeId.replace(/\.(mp4|webm|mov|m4v)$/i, '');
+
+    let vCodec = '';
+    let pixFmt = '';
+    let vProfile = '';
+    let colorTransfer = '';
+    let dur = 15;
+    try {
+      const { stdout } = await execFileAsync('ffprobe', [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration:stream=codec_type,codec_name,pix_fmt,profile,color_transfer',
+        '-of',
+        'json',
+        mediaPath,
+      ]);
+      const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
+        streams?: {
+          codec_type?: string;
+          codec_name?: string;
+          pix_fmt?: string;
+          profile?: string;
+          color_transfer?: string;
+        }[];
+      };
+      const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+      vCodec = (vStream?.codec_name ?? '').toLowerCase();
+      pixFmt = (vStream?.pix_fmt ?? '').toLowerCase();
+      vProfile = (vStream?.profile ?? '').toLowerCase();
+      colorTransfer = (vStream?.color_transfer ?? '').toLowerCase();
+      const parsedDur = Number.parseFloat(parsed.format?.duration ?? '');
+      if (Number.isFinite(parsedDur) && parsedDur > 0) {
+        dur = Math.round(parsedDur * 10) / 10;
+      }
+    } catch {
+      dur = await probeDuration(mediaPath, 15);
+    }
+
+    const targetAudioDur = Math.min(240, Math.max(dur, 5) + 2);
+    const ytAudioPath = await extractYouTubeAudioSlice(rawYtId, clipStartOffset, targetAudioDur);
+    if (!ytAudioPath) {
+      return {
+        ok: false,
+        hasAudio: false,
+        error:
+          'YouTube blocked audio extraction for this video session. Try Relink Device in Audio Sync and retry.',
+      };
+    }
+
+    const isStandard8Bit420 =
+      Boolean(vCodec) &&
+      pixFmt === 'yuv420p' &&
+      !vProfile.includes('10') &&
+      !colorTransfer.includes('arib') &&
+      !colorTransfer.includes('smpte2084');
+
+    const muxPlan = buildYouTubeAudioMuxPlan({
+      mediaExt,
+      vCodec,
+      isStandard8Bit420,
+      isLowResource: SERVER_RESOURCE_PROFILE.isLowResource,
+      preserveWebmContainer: mediaExt === '.webm',
+      uploadScaleFilter: buildUploadScaleFilter(SERVER_RESOURCE_PROFILE.maxUploadDimension),
+      x264Preset: SERVER_RESOURCE_PROFILE.x264Preset,
+      x264MemoryArgs: SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+    });
+
+    const tempMuxPath = path.join(MEDIA_DIR, `${baseId}.syncing-${Date.now()}${muxPlan.outExt}`);
+    const finalFileName = `${baseId}${muxPlan.outExt}`;
+    const finalPath = path.join(MEDIA_DIR, finalFileName);
+
+    const buildMuxArgs = (audioCodec: 'libopus' | 'libvorbis' | 'aac') => [
+      '-y',
+      '-threads',
+      String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+      '-i',
+      mediaPath,
+      '-i',
+      ytAudioPath,
+      '-filter_complex',
+      '[1:a]apad=pad_dur=0.5[aout]',
+      '-map',
+      '0:v:0',
+      '-map',
+      '[aout]',
+      ...muxPlan.videoArgs,
+      ...(audioCodec === 'libopus'
+        ? ['-c:a', 'libopus', '-ar', '48000', '-ac', '2', '-b:a', '128k']
+        : audioCodec === 'libvorbis'
+        ? ['-c:a', 'libvorbis', '-ar', '44100', '-ac', '2', '-b:a', '128k']
+        : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k']),
+      '-shortest',
+      ...(muxPlan.faststart ? ['-movflags', '+faststart'] : []),
+      tempMuxPath,
+    ];
+
+    try {
+      try {
+        await execFileAsync('ffmpeg', buildMuxArgs(muxPlan.audioCodec), {
+          timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+        });
+      } catch (muxErr) {
+        if (muxPlan.audioCodec === 'libopus') {
+          await execFileAsync('ffmpeg', buildMuxArgs('libvorbis'), {
+            timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+          });
+        } else {
+          throw muxErr;
+        }
+      }
+      fs.renameSync(tempMuxPath, finalPath);
+      if (mediaPath !== finalPath && fs.existsSync(mediaPath)) {
+        try {
+          fs.unlinkSync(mediaPath);
+        } catch {
+          // Ignore cleanup
+        }
+      }
+      mediaFileRegistry.set(baseId, finalPath);
+      mediaFileRegistry.set(finalFileName, finalPath);
+    } finally {
+      if (fs.existsSync(tempMuxPath)) {
+        try {
+          fs.unlinkSync(tempMuxPath);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
+
+    const hasAudio = await probeHasAudibleAudio(finalPath);
+    return {
+      ok: hasAudio,
+      hasAudio,
+      streamUrl: `/api/media/${finalFileName}?v=${Date.now()}`,
+    };
+  }
+
   // Retroactively attach clean YouTube audio to an already-recorded silent clip
+  // Supports ?async=1 polling so Nginx/reverse proxies never return 504 Gateway Timeout
   app.post('/api/media/:id/sync-youtube-audio', async (req, res) => {
     try {
       const safeId = path.basename(req.params.id);
@@ -2774,74 +3061,111 @@ async function startServer() {
       }
 
       const clipStartOffset = Math.max(0, Number(req.body?.clipStartOffset ?? 0) || 0);
-      const dur = await probeDuration(mediaPath, 15);
-      const targetAudioDur = Math.min(240, Math.max(dur, 5) + 2);
-      const ytAudioPath = await extractYouTubeAudioSlice(rawYtId, clipStartOffset, targetAudioDur);
-      if (!ytAudioPath) {
+      const isAsync = req.query.async === '1' || req.body?.async === true;
+
+      if (isAsync) {
+        const jobId = `sjob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const ahead = ffmpegQueue.totalCount;
+        const now = Date.now();
+        const job: SyncAudioJobRecord = {
+          id: jobId,
+          status: ahead > 0 ? 'queued' : 'processing',
+          message: ahead > 0 ? 'Queued for YouTube audio sync...' : 'Syncing clean YouTube audio...',
+          createdAt: now,
+          updatedAt: now,
+        };
+        syncJobs.set(jobId, job);
+
+        void ffmpegQueue.enqueueWithId(jobId, async () => {
+          job.status = 'processing';
+          job.message = 'Syncing clean YouTube audio...';
+          job.updatedAt = Date.now();
+          try {
+            const result = await executeSyncYouTubeAudio({
+              safeId,
+              mediaPath,
+              rawYtId,
+              clipStartOffset,
+            });
+            if (result.ok && result.hasAudio) {
+              job.status = 'ready';
+              job.hasAudio = true;
+              job.streamUrl = result.streamUrl;
+              job.message = 'Audio synced';
+            } else {
+              job.status = 'error';
+              job.hasAudio = false;
+              job.error =
+                result.error ||
+                'YouTube blocked audio download for this session. Try Relink Device and retry.';
+            }
+            job.updatedAt = Date.now();
+          } catch (err) {
+            job.status = 'error';
+            job.hasAudio = false;
+            job.error = extractCleanErrorMessage(err);
+            job.updatedAt = Date.now();
+          }
+        });
+
+        res.status(202).json({
+          jobId,
+          status: job.status,
+          message: job.message,
+        });
+        return;
+      }
+
+      const result = await ffmpegQueue.enqueue(() =>
+        executeSyncYouTubeAudio({
+          safeId,
+          mediaPath,
+          rawYtId,
+          clipStartOffset,
+        })
+      );
+      if (!result.ok || !result.hasAudio) {
         res.status(422).json({
           error:
+            result.error ||
             'YouTube blocked audio download for this session. Connect YouTube Audio Sync first and try again.',
           authStatus: getYouTubeAuthStatus(),
         });
         return;
       }
 
-      const tempMuxPath = path.join(MEDIA_DIR, `${safeId}.syncing-${Date.now()}.mp4`);
-      try {
-        await execFileAsync(
-          'ffmpeg',
-          [
-            '-y',
-            '-i',
-            mediaPath,
-            '-i',
-            ytAudioPath,
-            '-filter_complex',
-            '[1:a]apad=pad_dur=0.5[aout]',
-            '-map',
-            '0:v:0',
-            '-map',
-            '[aout]',
-            '-c:v',
-            'copy',
-            '-c:a',
-            'aac',
-            '-ar',
-            '44100',
-            '-ac',
-            '2',
-            '-b:a',
-            '128k',
-            '-shortest',
-            '-movflags',
-            '+faststart',
-            tempMuxPath,
-          ],
-          { timeout: 120000 }
-        );
-        fs.renameSync(tempMuxPath, mediaPath);
-      } finally {
-        if (fs.existsSync(tempMuxPath)) {
-          try {
-            fs.unlinkSync(tempMuxPath);
-          } catch {
-            // Ignore cleanup failure
-          }
-        }
-      }
-
-      const hasAudio = await probeHasAudibleAudio(mediaPath);
-      const baseId = safeId.replace(/\.mp4$/i, '');
       res.json({
-        ok: hasAudio,
-        hasAudio,
-        streamUrl: `/api/media/${baseId}.mp4?v=${Date.now()}`,
+        ok: true,
+        hasAudio: true,
+        streamUrl: result.streamUrl,
       });
     } catch (err) {
       res.status(500).json({
         error: extractCleanErrorMessage(err),
       });
     }
+  });
+
+  app.get('/api/media/sync-status/:jobId', (req, res) => {
+    const jobId = sanitizeJobId(req.params.jobId);
+    if (!jobId) {
+      res.status(400).json({ error: 'Invalid audio sync job ID.' });
+      return;
+    }
+    const job = syncJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Audio sync job expired or not found.' });
+      return;
+    }
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      message: job.message,
+      hasAudio: Boolean(job.hasAudio),
+      ...(job.streamUrl ? { streamUrl: job.streamUrl } : {}),
+      ...(job.error ? { error: job.error } : {}),
+      authStatus: getYouTubeAuthStatus(),
+    });
   });
 
   app.get('/api/youtube/meta', async (req, res) => {

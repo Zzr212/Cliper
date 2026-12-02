@@ -1,3 +1,4 @@
+import fs from 'fs';
 import http from 'http';
 import https from 'https';
 import zlib from 'zlib';
@@ -155,10 +156,13 @@ export async function ipv4NodeFetch(
         let stream: NodeJS.ReadableStream = res;
         if (!nullBodyStatus) {
           if (encoding === 'gzip') {
+            res.on('error', reject);
             stream = res.pipe(zlib.createGunzip());
           } else if (encoding === 'deflate') {
+            res.on('error', reject);
             stream = res.pipe(zlib.createInflate());
           } else if (encoding === 'br') {
+            res.on('error', reject);
             stream = res.pipe(zlib.createBrotliDecompress());
           }
         }
@@ -253,4 +257,146 @@ export async function resilientServerFetch(
       );
     }
   }
+}
+
+export interface DownloadUrlToFileOptions {
+  headers?: Record<string, string>;
+  outPath: string;
+  maxBytes?: number;
+  timeoutMs?: number;
+  maxRedirects?: number;
+}
+
+/**
+ * Streams a remote URL straight to disk over forced IPv4 with a 512 KB header limit,
+ * keeping RAM usage flat on 1 GB VPS servers and bypassing FFmpeg IPv6 stalls.
+ */
+export async function downloadUrlToFileIpv4(
+  url: string,
+  opts: DownloadUrlToFileOptions,
+  redirectCount = 0
+): Promise<{ ok: boolean; bytes: number; status: number }> {
+  const maxBytes = opts.maxBytes ?? 35 * 1024 * 1024;
+  const timeoutMs = opts.timeoutMs ?? 20000;
+  const maxRedirects = opts.maxRedirects ?? 5;
+  const parsedUrl = new URL(url);
+  const transport = parsedUrl.protocol === 'http:' ? http : https;
+
+  return await new Promise<{ ok: boolean; bytes: number; status: number }>((resolve) => {
+    let settled = false;
+    let wallTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (result: { ok: boolean; bytes: number; status: number }) => {
+      if (settled) return;
+      settled = true;
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = null;
+      }
+      resolve(result);
+    };
+
+    const cleanupFile = () => {
+      try {
+        if (fs.existsSync(opts.outPath)) fs.unlinkSync(opts.outPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    };
+
+    const req = transport.request(
+      parsedUrl,
+      {
+        method: 'GET',
+        headers: {
+          Connection: 'close',
+          ...(opts.headers ?? {}),
+        },
+        family: 4,
+        timeout: timeoutMs,
+        maxHeaderSize: DEFAULT_MAX_HEADER_SIZE,
+      },
+      (res) => {
+        const status = res.statusCode || 500;
+        const location = res.headers.location;
+        if (
+          location &&
+          redirectCount < maxRedirects &&
+          (status === 301 ||
+            status === 302 ||
+            status === 303 ||
+            status === 307 ||
+            status === 308)
+        ) {
+          res.resume();
+          if (wallTimer) {
+            clearTimeout(wallTimer);
+            wallTimer = null;
+          }
+          const nextUrl = new URL(location, parsedUrl).toString();
+          void downloadUrlToFileIpv4(nextUrl, opts, redirectCount + 1).then(finish);
+          return;
+        }
+
+        if (status < 200 || status >= 300) {
+          res.resume();
+          cleanupFile();
+          finish({ ok: false, bytes: 0, status });
+          return;
+        }
+
+        const ws = fs.createWriteStream(opts.outPath);
+        let bytes = 0;
+        let overflowed = false;
+
+        res.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > maxBytes) {
+            overflowed = true;
+            req.destroy();
+            ws.destroy();
+            cleanupFile();
+            finish({ ok: false, bytes, status });
+          }
+        });
+
+        res.on('error', () => {
+          ws.destroy();
+          cleanupFile();
+          finish({ ok: false, bytes, status });
+        });
+
+        ws.on('error', () => {
+          req.destroy();
+          cleanupFile();
+          finish({ ok: false, bytes, status });
+        });
+
+        ws.on('finish', () => {
+          if (overflowed) return;
+          finish({ ok: bytes > 0, bytes, status });
+        });
+
+        res.pipe(ws);
+      }
+    );
+
+    wallTimer = setTimeout(() => {
+      req.destroy();
+      cleanupFile();
+      finish({ ok: false, bytes: 0, status: 408 });
+    }, timeoutMs);
+
+    req.on('timeout', () => {
+      req.destroy();
+      cleanupFile();
+      finish({ ok: false, bytes: 0, status: 408 });
+    });
+
+    req.on('error', () => {
+      cleanupFile();
+      finish({ ok: false, bytes: 0, status: 0 });
+    });
+
+    req.end();
+  });
 }

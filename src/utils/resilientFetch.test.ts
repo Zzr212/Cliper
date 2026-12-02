@@ -1,8 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import {
+  downloadUrlToFileIpv4,
   formatFetchError,
   ipv4NodeFetch,
   resilientServerFetch,
@@ -94,4 +98,45 @@ test('formatFetchError unwraps cause code and message cleanly', () => {
     formatFetchError(err),
     'fetch failed (UND_ERR_HEADERS_OVERFLOW): Headers Overflow Error'
   );
+});
+
+test('downloadUrlToFileIpv4 streams redirected binary audio to disk and enforces maxBytes cap', async () => {
+  const payload = Buffer.alloc(64 * 1024, 0xab);
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redir') {
+      res.writeHead(302, { Location: '/audio.m4a' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'audio/mp4' });
+    res.end(payload);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const outPath = path.join(os.tmpdir(), `ipv4-dl-test-${Date.now()}.m4a`);
+
+  try {
+    const okRes = await downloadUrlToFileIpv4(`${baseUrl}/redir`, {
+      outPath,
+      maxBytes: 128 * 1024,
+      timeoutMs: 5000,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.bytes, payload.length);
+    assert.deepEqual(fs.readFileSync(outPath), payload);
+
+    const cappedRes = await downloadUrlToFileIpv4(`${baseUrl}/audio.m4a`, {
+      outPath,
+      maxBytes: 1024,
+      timeoutMs: 5000,
+    });
+    assert.equal(cappedRes.ok, false);
+  } finally {
+    if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

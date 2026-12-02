@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   AsyncTaskQueue,
   buildUploadScaleFilter,
+  buildYouTubeAudioMuxPlan,
   canDirectAcceptWebmUpload,
   canStreamCopyExportVideo,
   canStreamCopyUploadedVideo,
@@ -145,6 +146,49 @@ test('buildUploadScaleFilter caps large resolutions cleanly and preserves even d
   assert.ok(f.includes('min(1280,ih)'));
   assert.ok(f.includes('force_original_aspect_ratio=decrease'));
   assert.ok(f.includes('format=yuv420p'));
+});
+
+test('buildYouTubeAudioMuxPlan preserves zero-CPU WebM muxing for VP8/VP9 and MP4 copy for H.264', () => {
+  const webmPlan = buildYouTubeAudioMuxPlan({
+    mediaExt: '.webm',
+    vCodec: 'vp8',
+    isStandard8Bit420: true,
+    isLowResource: true,
+    uploadScaleFilter: 'scale=1280:720',
+    x264Preset: 'ultrafast',
+    x264MemoryArgs: ['-threads', '1'],
+  });
+  assert.equal(webmPlan.outExt, '.webm');
+  assert.deepEqual(webmPlan.videoArgs, ['-c:v', 'copy']);
+  assert.equal(webmPlan.audioCodec, 'libopus');
+  assert.equal(webmPlan.faststart, false);
+
+  const mp4Plan = buildYouTubeAudioMuxPlan({
+    mediaExt: '.mp4',
+    vCodec: 'h264',
+    isStandard8Bit420: true,
+    isLowResource: true,
+    uploadScaleFilter: 'scale=1280:720',
+    x264Preset: 'ultrafast',
+    x264MemoryArgs: ['-threads', '1'],
+  });
+  assert.equal(mp4Plan.outExt, '.mp4');
+  assert.deepEqual(mp4Plan.videoArgs, ['-c:v', 'copy']);
+  assert.equal(mp4Plan.audioCodec, 'aac');
+  assert.equal(mp4Plan.faststart, true);
+
+  const hevcPlan = buildYouTubeAudioMuxPlan({
+    mediaExt: '.mov',
+    vCodec: 'hevc',
+    isStandard8Bit420: false,
+    isLowResource: true,
+    uploadScaleFilter: 'scale=1280:720',
+    x264Preset: 'ultrafast',
+    x264MemoryArgs: ['-threads', '1'],
+  });
+  assert.equal(hevcPlan.outExt, '.mp4');
+  assert.ok(hevcPlan.videoArgs.includes('libx264'));
+  assert.equal(hevcPlan.audioCodec, 'aac');
 });
 
 test('sanitizeJobId rejects path traversal and invalid characters', () => {

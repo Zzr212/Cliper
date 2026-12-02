@@ -1286,22 +1286,84 @@ export default function App() {
     setSyncingYtAudio(true);
     setYtSyncError(null);
     try {
-      const res = await fetch(`/api/media/${encodeURIComponent(targetSource.id)}/sync-youtube-audio`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          youtubeId: targetSource.youtubeId,
-          clipStartOffset: targetSource.clipStartOffset ?? 0,
-        }),
-      });
-      const data = (await res.json()) as {
+      const res = await fetch(
+        `/api/media/${encodeURIComponent(targetSource.id)}/sync-youtube-audio?async=1`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            youtubeId: targetSource.youtubeId,
+            clipStartOffset: targetSource.clipStartOffset ?? 0,
+            async: true,
+          }),
+        }
+      );
+      const data = await safeJson<{
         ok?: boolean;
+        jobId?: string;
+        status?: 'queued' | 'processing' | 'ready' | 'error';
         hasAudio?: boolean;
         streamUrl?: string;
         error?: string;
-      };
-      if (res.ok && data.hasAudio) {
-        const nextStream = data.streamUrl || targetSource.streamUrl;
+      }>(res);
+
+      let finalHasAudio = Boolean(res.ok && data.hasAudio);
+      let finalStreamUrl = data.streamUrl;
+      let finalError = data.error;
+
+      if (res.ok && data.jobId && !finalHasAudio) {
+        const startedAt = Date.now();
+        let netErrors = 0;
+        while (Date.now() - startedAt < 3 * 60 * 1000) {
+          await new Promise((r) => window.setTimeout(r, 800));
+          let pollRes: Response;
+          try {
+            pollRes = await fetch(
+              `/api/media/sync-status/${encodeURIComponent(data.jobId)}`,
+              { cache: 'no-store' }
+            );
+            netErrors = 0;
+          } catch {
+            netErrors += 1;
+            if (netErrors >= 8) {
+              finalError = 'Connection interrupted while syncing YouTube audio. Please try again.';
+              break;
+            }
+            continue;
+          }
+
+          if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504) {
+            netErrors += 1;
+            if (netErrors >= 8) {
+              finalError = `Server temporarily busy (${pollRes.status}). Please retry audio sync.`;
+              break;
+            }
+            continue;
+          }
+
+          const pollData = await safeJson<{
+            status?: 'queued' | 'processing' | 'ready' | 'error';
+            hasAudio?: boolean;
+            streamUrl?: string;
+            error?: string;
+          }>(pollRes);
+
+          if (!pollRes.ok || pollData.status === 'error') {
+            finalError =
+              pollData.error ||
+              'YouTube temporarily blocked audio extraction for this video. Try Relink Device and retry.';
+            break;
+          }
+          if (pollData.status === 'ready' && pollData.hasAudio) {
+            finalHasAudio = true;
+            finalStreamUrl = pollData.streamUrl;
+            break;
+          }
+        }
+      }
+
+      if (finalHasAudio) {
+        const nextStream = finalStreamUrl || targetSource.streamUrl;
         setSource((prev) =>
           prev && prev.id === targetSource.id
             ? { ...prev, hasAudio: true, streamUrl: nextStream }
@@ -1318,12 +1380,16 @@ export default function App() {
         return true;
       }
       setYtSyncError(
-        data.error ||
+        finalError ||
           'YouTube temporarily blocked audio extraction for this video. Try clicking Retry Sync Audio or Relink Device.'
       );
       return false;
-    } catch {
-      setYtSyncError('Could not connect to server to sync YouTube audio. Please try again.');
+    } catch (err) {
+      setYtSyncError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not connect to server to sync YouTube audio. Please try again.'
+      );
       return false;
     } finally {
       setSyncingYtAudio(false);
