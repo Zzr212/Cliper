@@ -19,6 +19,7 @@ interface LandingScreenProps {
   onClipYouTube: (url: string, startSec: number, endSec: number) => void | Promise<void>;
   onEnterStudio: () => void;
   onResetUpload: () => void;
+  onCancelUpload?: () => void;
   samples: SampleClip[];
   onLoadSample: (sample: SampleClip) => Promise<void>;
   syncingYtAudio?: boolean;
@@ -43,6 +44,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   onClipYouTube,
   onEnterStudio,
   onResetUpload,
+  onCancelUpload,
   samples,
   onLoadSample,
   syncingYtAudio = false,
@@ -374,6 +376,17 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                   </p>
                 )}
               </>
+            )}
+
+            {onCancelUpload && (
+              <button
+                type="button"
+                data-testid="cancel-upload-btn"
+                onClick={onCancelUpload}
+                className="mt-6 inline-flex h-9 items-center justify-center rounded-full border border-black/[0.1] bg-white px-4 text-xs font-semibold text-[#6E6E73] transition-colors hover:bg-black/[0.04] hover:text-[#1D1D1F] cursor-pointer"
+              >
+                Cancel upload
+              </button>
             )}
           </div>
 

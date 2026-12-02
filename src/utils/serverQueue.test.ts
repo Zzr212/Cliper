@@ -258,3 +258,47 @@ test('AsyncTaskQueue enforces maxConcurrency=1 strictly in FIFO order and report
   assert.equal(queue.pendingCount, 0);
   assert.equal(queue.getQueuePosition('job-1'), null);
 });
+
+test('AsyncTaskQueue.cancel removes waiting tasks immediately and invokes onAbort on active tasks', async () => {
+  const queue = new AsyncTaskQueue(1);
+  let activeAborted = false;
+  let releaseFirst!: () => void;
+  const firstDone = new Promise<void>((r) => {
+    releaseFirst = r;
+  });
+
+  const p1 = queue.enqueueWithId(
+    'job-a',
+    async () => {
+      await firstDone;
+      return 'done-a';
+    },
+    {
+      onAbort: () => {
+        activeAborted = true;
+        releaseFirst();
+      },
+    }
+  );
+
+  let jobBRan = false;
+  const p2 = queue.enqueueWithId('job-b', async () => {
+    jobBRan = true;
+    return 'done-b';
+  });
+
+  const p3 = queue.enqueueWithId('job-c', async () => 'done-c');
+
+  // Cancel job-b while queued: it must never run and job-c moves up to position 2/2
+  assert.equal(queue.cancel('job-b'), 'queued');
+  await assert.rejects(() => p2, (err: unknown) => (err as Error)?.name === 'AbortError');
+  assert.equal(jobBRan, false);
+  assert.deepEqual(queue.getQueuePosition('job-c'), { waiting: true, position: 2, total: 2 });
+
+  // Cancel active job-a: onAbort fires immediately and lets job-c finish
+  assert.equal(queue.cancel('job-a'), 'active');
+  assert.equal(activeAborted, true);
+  assert.equal(await p1, 'done-a');
+  assert.equal(await p3, 'done-c');
+  assert.equal(queue.totalCount, 0);
+});

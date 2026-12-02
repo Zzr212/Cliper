@@ -27,6 +27,7 @@ interface FullscreenExportModalProps {
   exportError: string | null;
   downloadResult: { url: string; filename: string; audioStatus?: 'included' | 'missing' } | null;
   onStartExport: () => Promise<void>;
+  onCancelExport?: () => void;
   onDownloadSrt: () => void;
 }
 
@@ -58,6 +59,7 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
   exportError,
   downloadResult,
   onStartExport,
+  onCancelExport,
   onDownloadSrt,
 }) => {
   if (!isOpen) return null;
@@ -90,10 +92,15 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
 
         <button
           type="button"
-          onClick={onClose}
-          disabled={exporting}
-          aria-label="Close export modal"
-          className="flex h-10 w-10 items-center justify-center rounded-full border border-black/[0.08] bg-[#F5F5F7] text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-40 cursor-pointer"
+          onClick={() => {
+            if (exporting && onCancelExport) {
+              onCancelExport();
+            } else {
+              onClose();
+            }
+          }}
+          aria-label={exporting ? 'Cancel export' : 'Close export modal'}
+          className="flex h-10 w-10 items-center justify-center rounded-full border border-black/[0.08] bg-[#F5F5F7] text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] cursor-pointer"
         >
           <X className="h-4 w-4" />
         </button>
@@ -162,6 +169,17 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
                     {dims.width} × {dims.height} px · {settings.format.toUpperCase()} · {settings.fps} fps
                   </p>
                 </>
+              )}
+
+              {onCancelExport && (
+                <button
+                  type="button"
+                  data-testid="cancel-export-btn"
+                  onClick={onCancelExport}
+                  className="mt-6 inline-flex h-9 items-center justify-center rounded-full border border-black/[0.1] bg-white px-4 text-xs font-semibold text-[#6E6E73] transition-colors hover:bg-black/[0.04] hover:text-[#1D1D1F] cursor-pointer"
+                >
+                  Cancel export
+                </button>
               )}
             </div>
 

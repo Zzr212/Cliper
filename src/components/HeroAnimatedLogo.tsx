@@ -72,15 +72,26 @@ export const HeroAnimatedLogo: React.FC<HeroAnimatedLogoProps> = ({ className = 
     return () => window.clearTimeout(timer);
   }, [stepIdx]);
 
-  // Keep muted looping videos playing smoothly without stalling
+  // Only decode/play the currently visible facet video (and pause all when tab is backgrounded)
   useEffect(() => {
-    videoRefs.current.forEach((v) => {
-      if (!v) return;
-      if (v.paused) {
-        void v.play().catch(() => {});
-      }
-    });
-  }, [stepIdx]);
+    const syncPlayback = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const visibleFacet = currentPhase.mode === 'video' ? currentPhase.facet : null;
+      videoRefs.current.forEach((v, idx) => {
+        if (!v) return;
+        if (!hidden && visibleFacet === idx) {
+          if (v.paused) void v.play().catch(() => {});
+        } else if (!v.paused) {
+          v.pause();
+        }
+      });
+    };
+    syncPlayback();
+    document.addEventListener('visibilitychange', syncPlayback);
+    return () => {
+      document.removeEventListener('visibilitychange', syncPlayback);
+    };
+  }, [currentPhase]);
 
   const activeFacet = currentPhase.mode === 'video' ? currentPhase.facet : null;
 

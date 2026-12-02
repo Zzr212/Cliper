@@ -85,7 +85,6 @@ import {
   SlidingWindowRateLimiter,
 } from './src/utils/userDb';
 
-const rawExecFileAsync = promisify(execFile);
 
 const SERVER_RESOURCE_PROFILE = computeFfmpegResourceProfile({
   totalMemMb: os.totalmem() / (1024 * 1024),
@@ -132,16 +131,88 @@ function resolveMediaBinary(
 const FFMPEG_BIN = resolveMediaBinary('ffmpeg', ffmpegStatic);
 const FFPROBE_BIN = resolveMediaBinary('ffprobe', ffprobeStatic?.path);
 
+function createServerAbortError(message = 'Process canceled by client.'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function isServerAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: string };
+  return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+}
+
 function execFileAsync(
   file: string,
   args: readonly string[],
-  options?: { timeout?: number; maxBuffer?: number }
+  options?: { timeout?: number; maxBuffer?: number; signal?: AbortSignal }
 ): Promise<{ stdout: string; stderr: string }> {
   const resolvedBin =
     file === 'ffmpeg' ? FFMPEG_BIN : file === 'ffprobe' ? FFPROBE_BIN : file;
-  return rawExecFileAsync(resolvedBin, args, {
-    maxBuffer: 15 * 1024 * 1024,
-    ...options,
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(createServerAbortError());
+  }
+
+  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    let settled = false;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const child = execFile(
+      resolvedBin,
+      args,
+      {
+        maxBuffer: options?.maxBuffer ?? 15 * 1024 * 1024,
+        timeout: options?.timeout,
+      },
+      (err, stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (signal?.aborted) {
+          reject(createServerAbortError());
+          return;
+        }
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+      }
+    );
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore kill race
+      }
+      killEscalationTimer = setTimeout(() => {
+        try {
+          if (!child.killed && child.exitCode === null) {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          // Ignore kill race
+        }
+      }, 1500);
+      killEscalationTimer.unref?.();
+      reject(createServerAbortError());
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -1023,20 +1094,32 @@ async function startServer() {
 
   app.use(express.json({ limit: '15mb' }));
 
+  type UploadSessionRecord = {
+    uploadId: string;
+    rawPath: string;
+    createdAt: number;
+    lastActivityAt: number;
+    aborted: boolean;
+  };
+
   type UploadJobRecord = {
     id: string;
-    status: 'queued' | 'processing' | 'ready' | 'error';
+    status: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
     progressPct: number;
     message: string;
     source?: VideoSource;
     error?: string;
     createdAt: number;
     updatedAt: number;
+    lastPollAt: number;
+    abortController: AbortController;
+    cleanupPaths: string[];
+    uploadId?: string;
   };
 
   type ExportJobRecord = {
     id: string;
-    status: 'queued' | 'processing' | 'ready' | 'error';
+    status: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
     progressPct: number;
     message: string;
     outPath?: string;
@@ -1046,30 +1129,155 @@ async function startServer() {
     error?: string;
     createdAt: number;
     updatedAt: number;
+    lastPollAt: number;
+    downloadedAt?: number;
+    abortController: AbortController;
+    cleanupPaths: string[];
   };
 
   type SyncAudioJobRecord = {
     id: string;
-    status: 'queued' | 'processing' | 'ready' | 'error';
+    status: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
     message: string;
     hasAudio?: boolean;
     streamUrl?: string;
     error?: string;
     createdAt: number;
     updatedAt: number;
+    lastPollAt: number;
+    abortController: AbortController;
   };
 
+  const uploadSessions = new Map<string, UploadSessionRecord>();
   const uploadJobs = new Map<string, UploadJobRecord>();
   const exportJobs = new Map<string, ExportJobRecord>();
   const syncJobs = new Map<string, SyncAudioJobRecord>();
 
+  const safeUnlinkQuiet = (filePath?: string | null) => {
+    if (!filePath) return;
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // Ignore cleanup race
+    }
+  };
+
+  const cancelUploadSession = (uploadId: string): boolean => {
+    const cleanId = sanitizeJobId(uploadId);
+    if (!cleanId) return false;
+    const session = uploadSessions.get(cleanId);
+    const rawPath = session?.rawPath ?? resolveUploadRawPath(cleanId);
+    if (session) {
+      session.aborted = true;
+      uploadSessions.delete(cleanId);
+    }
+    mediaFileRegistry.delete(`raw-${cleanId}`);
+    if (rawPath) {
+      const resolvedMediaDir = path.resolve(MEDIA_DIR);
+      const resolvedRaw = path.resolve(rawPath);
+      if (resolvedRaw.startsWith(resolvedMediaDir + path.sep)) {
+        safeUnlinkQuiet(resolvedRaw);
+      }
+      return true;
+    }
+    return Boolean(session);
+  };
+
+  const cancelJobById = (jobId: string, reason = 'Canceled because you left the page.'): boolean => {
+    const cleanId = sanitizeJobId(jobId);
+    if (!cleanId) return false;
+
+    const uJob = uploadJobs.get(cleanId);
+    if (uJob && (uJob.status === 'queued' || uJob.status === 'processing')) {
+      uJob.status = 'canceled';
+      uJob.error = reason;
+      uJob.updatedAt = Date.now();
+      uJob.abortController.abort();
+      ffmpegQueue.cancel(cleanId);
+      if (uJob.uploadId) mediaFileRegistry.delete(`raw-${uJob.uploadId}`);
+      for (const p of uJob.cleanupPaths) safeUnlinkQuiet(p);
+      return true;
+    }
+
+    const eJob = exportJobs.get(cleanId);
+    if (eJob && (eJob.status === 'queued' || eJob.status === 'processing')) {
+      eJob.status = 'canceled';
+      eJob.error = reason;
+      eJob.updatedAt = Date.now();
+      eJob.abortController.abort();
+      ffmpegQueue.cancel(cleanId);
+      for (const p of eJob.cleanupPaths) safeUnlinkQuiet(p);
+      safeUnlinkQuiet(eJob.outPath);
+      return true;
+    }
+
+    const sJob = syncJobs.get(cleanId);
+    if (sJob && (sJob.status === 'queued' || sJob.status === 'processing')) {
+      sJob.status = 'canceled';
+      sJob.error = reason;
+      sJob.updatedAt = Date.now();
+      sJob.abortController.abort();
+      ffmpegQueue.cancel(cleanId);
+      return true;
+    }
+
+    return false;
+  };
+
+  // Dead-client watchdog (every 5s): immediately aborts FFmpeg & frees queue slots if a browser tab
+  // closed/disconnected without sending a cancel beacon (crucial for iOS Safari / weak VPS).
+  const CLIENT_POLL_ABANDON_MS = 22_000;
+  const UPLOAD_CHUNK_IDLE_ABANDON_MS = 90_000;
+  const EXPORT_POST_DOWNLOAD_TTL_MS = 60_000;
+
+  const reapAbandonedJobs = () => {
+    const now = Date.now();
+    for (const [uid, session] of uploadSessions.entries()) {
+      if (now - session.lastActivityAt > UPLOAD_CHUNK_IDLE_ABANDON_MS) {
+        cancelUploadSession(uid);
+      }
+    }
+    for (const [jid, job] of uploadJobs.entries()) {
+      if (
+        (job.status === 'queued' || job.status === 'processing') &&
+        now - job.lastPollAt > CLIENT_POLL_ABANDON_MS
+      ) {
+        cancelJobById(jid, 'Upload canceled because connection closed.');
+      }
+    }
+    for (const [jid, job] of exportJobs.entries()) {
+      if (
+        (job.status === 'queued' || job.status === 'processing') &&
+        now - job.lastPollAt > CLIENT_POLL_ABANDON_MS
+      ) {
+        cancelJobById(jid, 'Export canceled because connection closed.');
+      } else if (
+        job.status === 'ready' &&
+        job.downloadedAt &&
+        now - job.downloadedAt > EXPORT_POST_DOWNLOAD_TTL_MS
+      ) {
+        safeUnlinkQuiet(job.outPath);
+        exportJobs.delete(jid);
+      }
+    }
+    for (const [jid, job] of syncJobs.entries()) {
+      if (
+        (job.status === 'queued' || job.status === 'processing') &&
+        now - job.lastPollAt > CLIENT_POLL_ABANDON_MS
+      ) {
+        cancelJobById(jid, 'Audio sync canceled because connection closed.');
+      }
+    }
+  };
+  setInterval(reapAbandonedJobs, 5000).unref();
+
   // Cached authenticated Innertube TV_SIMPLY client so low-CPU servers don't re-parse 2.5MB base.js every clip
   let cachedOAuthYtClient: { client: Innertube; createdAt: number } | null = null;
 
-  // Periodic cleanup of stale temporary uploads/exports (>2h old) & finished async jobs (>30m old)
+  // Periodic cleanup of stale temporary uploads/exports (>2h old) & finished async jobs (>20m old)
   const cleanupStaleWorkFiles = () => {
     const maxAgeMs = 2 * 60 * 60 * 1000;
-    const jobTtlMs = 30 * 60 * 1000;
+    const jobTtlMs = 20 * 60 * 1000;
     const now = Date.now();
     for (const [jid, job] of uploadJobs.entries()) {
       if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
@@ -1083,13 +1291,7 @@ async function startServer() {
     }
     for (const [jid, job] of exportJobs.entries()) {
       if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
-        if (job.outPath && fs.existsSync(job.outPath)) {
-          try {
-            fs.unlinkSync(job.outPath);
-          } catch {
-            // Ignore race
-          }
-        }
+        safeUnlinkQuiet(job.outPath);
         exportJobs.delete(jid);
       }
     }
@@ -1111,7 +1313,32 @@ async function startServer() {
       }
     }
   };
-  setInterval(cleanupStaleWorkFiles, 15 * 60 * 1000).unref();
+  setInterval(cleanupStaleWorkFiles, 10 * 60 * 1000).unref();
+
+  // Instant cancel endpoint supporting both normal JSON fetch and navigator.sendBeacon (text/plain or application/json)
+  app.post(
+    '/api/jobs/cancel',
+    express.text({ type: 'text/plain', limit: '16kb' }),
+    (req, res) => {
+      let payload: { uploadId?: unknown; jobId?: unknown } = {};
+      if (typeof req.body === 'string' && req.body.trim()) {
+        try {
+          payload = JSON.parse(req.body) as { uploadId?: unknown; jobId?: unknown };
+        } catch {
+          payload = {};
+        }
+      } else if (req.body && typeof req.body === 'object') {
+        payload = req.body as { uploadId?: unknown; jobId?: unknown };
+      }
+
+      const uploadId = typeof payload.uploadId === 'string' ? payload.uploadId : '';
+      const jobId = typeof payload.jobId === 'string' ? payload.jobId : '';
+      const canceledUpload = uploadId ? cancelUploadSession(uploadId) : false;
+      const canceledJob = jobId ? cancelJobById(jobId) : false;
+
+      res.json({ ok: true, canceledUpload, canceledJob });
+    }
+  );
 
   const extractBearerToken = (req: express.Request): string | null => {
     const authHeader = req.headers.authorization;
@@ -2177,8 +2404,10 @@ async function startServer() {
     rawPath: string,
     origName: string,
     id: string,
-    youtubeAudio?: { videoId?: string; startSec?: number; endSec?: number }
+    youtubeAudio?: { videoId?: string; startSec?: number; endSec?: number },
+    signal?: AbortSignal
   ): Promise<VideoSource> {
+    if (signal?.aborted) throw createServerAbortError();
     if (!fs.existsSync(rawPath) || fs.statSync(rawPath).size < 64) {
       throw new Error(
         'Prijenos video fajla nije uspio (primljen prazan fajl). Provjerite konekciju i pokušajte ponovo.'
@@ -2201,15 +2430,19 @@ async function startServer() {
     let probedFormatDuration = 0;
 
     try {
-      const { stdout } = await execFileAsync('ffprobe', [
-        '-v',
-        'error',
-        '-show_entries',
-        'format=duration:stream=codec_type,codec_name,pix_fmt,profile,color_transfer',
-        '-of',
-        'json',
-        rawPath,
-      ]);
+      const { stdout } = await execFileAsync(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-show_entries',
+          'format=duration:stream=codec_type,codec_name,pix_fmt,profile,color_transfer',
+          '-of',
+          'json',
+          rawPath,
+        ],
+        { signal }
+      );
       const parsed = JSON.parse(stdout) as {
         format?: { duration?: string };
         streams?: {
@@ -2346,11 +2579,14 @@ async function startServer() {
         try {
           await execFileAsync('ffmpeg', buildMuxArgs(ytMuxPlan.audioCodec), {
             timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+            signal,
           });
         } catch (muxErr) {
+          if (isServerAbortError(muxErr) || signal?.aborted) throw createServerAbortError();
           if (ytMuxPlan.audioCodec === 'libopus') {
             await execFileAsync('ffmpeg', buildMuxArgs('libvorbis'), {
               timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+              signal,
             });
           } else {
             throw muxErr;
@@ -2365,11 +2601,13 @@ async function startServer() {
         try {
           await execFileAsync('ffmpeg', ['-y', '-i', rawPath, '-c', 'copy', finalPath], {
             timeout: 60000,
+            signal,
           });
           if (rawPath !== finalPath && fs.existsSync(rawPath)) {
             fs.unlinkSync(rawPath);
           }
-        } catch {
+        } catch (remuxErr) {
+          if (isServerAbortError(remuxErr) || signal?.aborted) throw createServerAbortError();
           if (rawPath !== finalPath) {
             fs.renameSync(rawPath, finalPath);
           }
@@ -2401,11 +2639,12 @@ async function startServer() {
                   finalPath,
                 ]
               : ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', finalPath];
-          await execFileAsync('ffmpeg', remuxArgs, { timeout: 120000 });
+          await execFileAsync('ffmpeg', remuxArgs, { timeout: 120000, signal });
           if (rawPath !== finalPath && fs.existsSync(rawPath)) {
             fs.unlinkSync(rawPath);
           }
-        } catch {
+        } catch (remuxErr) {
+          if (isServerAbortError(remuxErr) || signal?.aborted) throw createServerAbortError();
           if (rawPath !== finalPath) {
             fs.renameSync(rawPath, finalPath);
           }
@@ -2457,15 +2696,16 @@ async function startServer() {
               '+faststart',
               finalPath,
             ],
-            { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs }
+            { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs, signal }
           );
-        } catch {
+        } catch (encErr) {
+          if (isServerAbortError(encErr) || signal?.aborted) throw createServerAbortError();
           transcodedAudioOk = false;
           // Retry video-only if an unusual or empty mobile audio track caused audio encoder failure
           await execFileAsync(
             'ffmpeg',
             [...baseVideoArgs, '-an', '-movflags', '+faststart', finalPath],
-            { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs }
+            { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs, signal }
           );
         }
         if (rawPath !== finalPath && fs.existsSync(rawPath)) {
@@ -2473,7 +2713,12 @@ async function startServer() {
         }
         finalHasAudio = transcodedAudioOk && rawHasAudibleAudio;
       }
-    } catch {
+    } catch (err) {
+      if (isServerAbortError(err) || signal?.aborted) {
+        safeUnlinkQuiet(finalPath);
+        throw createServerAbortError();
+      }
+      safeUnlinkQuiet(finalPath);
       throw new Error(
         'Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.'
       );
@@ -2541,23 +2786,44 @@ async function startServer() {
     };
   }
 
-  app.post('/api/upload/init', (req, res) => {
-    const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const origName = String(req.body?.filename ?? 'video.mp4');
-    const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
-    const rawPath = path.join(MEDIA_DIR, `${uploadId}.raw${safeExt}`);
-    fs.writeFileSync(rawPath, Buffer.alloc(0));
-    mediaFileRegistry.set(`raw-${uploadId}`, rawPath);
-    res.json({ uploadId });
+  app.post('/api/upload/init', async (req, res) => {
+    try {
+      const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const origName = String(req.body?.filename ?? 'video.mp4');
+      const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+      const rawPath = path.join(MEDIA_DIR, `${uploadId}.raw${safeExt}`);
+      await fs.promises.writeFile(rawPath, Buffer.alloc(0));
+      mediaFileRegistry.set(`raw-${uploadId}`, rawPath);
+      const now = Date.now();
+      uploadSessions.set(uploadId, {
+        uploadId,
+        rawPath,
+        createdAt: now,
+        lastActivityAt: now,
+        aborted: false,
+      });
+      res.json({ uploadId });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not initialize upload.' });
+    }
   });
 
   app.post(
     '/api/upload/chunk',
-    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+    express.raw({ type: '*/*', limit: '10mb' }),
     async (req, res) => {
       try {
-        const uploadId = path.basename(String(req.query.uploadId ?? ''));
-        const rawPath = resolveUploadRawPath(uploadId);
+        const uploadId = sanitizeJobId(req.query.uploadId) ?? '';
+        if (!uploadId) {
+          res.status(400).json({ error: 'Invalid upload session ID.' });
+          return;
+        }
+        const session = uploadSessions.get(uploadId);
+        if (session?.aborted) {
+          res.status(409).json({ error: 'Upload was canceled.' });
+          return;
+        }
+        const rawPath = session?.rawPath ?? resolveUploadRawPath(uploadId);
         if (!rawPath || !fs.existsSync(rawPath)) {
           res.status(404).json({ error: 'Upload session not found.' });
           return;
@@ -2576,6 +2842,7 @@ async function startServer() {
           res.status(400).json({ error: 'Empty file chunk.' });
           return;
         }
+        if (session) session.lastActivityAt = Date.now();
         const offsetRaw = req.query.offset;
         const offset =
           typeof offsetRaw === 'string' && /^\d+$/.test(offsetRaw)
@@ -2592,6 +2859,7 @@ async function startServer() {
         } else {
           await fs.promises.appendFile(rawPath, buf);
         }
+        if (session) session.lastActivityAt = Date.now();
         res.json({ ok: true, bytes: buf.length });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to upload file chunk.' });
@@ -2600,7 +2868,7 @@ async function startServer() {
   );
 
   app.post('/api/upload/complete', async (req, res) => {
-    const uploadId = path.basename(String(req.body?.uploadId ?? ''));
+    const uploadId = sanitizeJobId(req.body?.uploadId) ?? '';
     const origName = String(req.body?.filename ?? 'video.mp4');
     const isAsync = req.query.async === '1' || req.body?.async === true;
     const youtubeAudio =
@@ -2614,16 +2882,23 @@ async function startServer() {
             endSec: Number(req.body.youtubeAudio.endSec ?? 0),
           }
         : undefined;
-    const rawPath = resolveUploadRawPath(uploadId);
+    const session = uploadId ? uploadSessions.get(uploadId) : undefined;
+    if (session?.aborted) {
+      res.status(409).json({ error: 'Upload was canceled.' });
+      return;
+    }
+    const rawPath = uploadId ? session?.rawPath ?? resolveUploadRawPath(uploadId) : null;
     if (!rawPath || !fs.existsSync(rawPath)) {
       res.status(404).json({ error: 'Uploaded file was not found on the server.' });
       return;
     }
+    if (uploadId) uploadSessions.delete(uploadId);
 
     if (isAsync) {
       const jobId = `ujob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const ahead = ffmpegQueue.totalCount;
       const now = Date.now();
+      const abortController = new AbortController();
       const job: UploadJobRecord = {
         id: jobId,
         status: ahead > 0 ? 'queued' : 'processing',
@@ -2634,38 +2909,74 @@ async function startServer() {
             : 'Optimizing video format on server...',
         createdAt: now,
         updatedAt: now,
+        lastPollAt: now,
+        abortController,
+        cleanupPaths: [rawPath],
+        uploadId,
       };
       uploadJobs.set(jobId, job);
 
-      void ffmpegQueue.enqueueWithId(jobId, async () => {
-        job.status = 'processing';
-        job.progressPct = 90;
-        job.message = 'Optimizing video & audio on server...';
-        job.updatedAt = Date.now();
-        try {
-          const id = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          const source = await finalizeUploadedMedia(rawPath, origName, id, youtubeAudio);
-          mediaFileRegistry.delete(`raw-${uploadId}`);
-          job.status = 'ready';
-          job.progressPct = 100;
-          job.message = 'Ready';
-          job.source = source;
-          job.updatedAt = Date.now();
-        } catch (err) {
-          if (fs.existsSync(rawPath)) {
-            try {
-              fs.unlinkSync(rawPath);
-            } catch {
-              // Ignore cleanup error
+      void ffmpegQueue
+        .enqueueWithId(
+          jobId,
+          async () => {
+            if (abortController.signal.aborted || job.status === 'canceled') {
+              safeUnlinkQuiet(rawPath);
+              mediaFileRegistry.delete(`raw-${uploadId}`);
+              return;
             }
+            job.status = 'processing';
+            job.progressPct = 90;
+            job.message = 'Optimizing video & audio on server...';
+            job.updatedAt = Date.now();
+            try {
+              const id = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+              const source = await finalizeUploadedMedia(
+                rawPath,
+                origName,
+                id,
+                youtubeAudio,
+                abortController.signal
+              );
+              if (abortController.signal.aborted) {
+                safeUnlinkQuiet(rawPath);
+                mediaFileRegistry.delete(`raw-${uploadId}`);
+                return;
+              }
+              mediaFileRegistry.delete(`raw-${uploadId}`);
+              job.status = 'ready';
+              job.progressPct = 100;
+              job.message = 'Ready';
+              job.source = source;
+              job.updatedAt = Date.now();
+            } catch (err) {
+              safeUnlinkQuiet(rawPath);
+              mediaFileRegistry.delete(`raw-${uploadId}`);
+              if (abortController.signal.aborted || isServerAbortError(err)) {
+                job.status = 'canceled';
+                job.error = 'Upload canceled.';
+              } else {
+                job.status = 'error';
+                job.error =
+                  err instanceof Error ? err.message : 'Unable to process this video format.';
+              }
+              job.updatedAt = Date.now();
+            }
+          },
+          {
+            signal: abortController.signal,
+            onAbort: () => {
+              abortController.abort();
+              safeUnlinkQuiet(rawPath);
+              mediaFileRegistry.delete(`raw-${uploadId}`);
+            },
           }
+        )
+        .catch(() => {
+          // Handled via job.status = 'canceled'
+          safeUnlinkQuiet(rawPath);
           mediaFileRegistry.delete(`raw-${uploadId}`);
-          job.status = 'error';
-          job.error =
-            err instanceof Error ? err.message : 'Unable to process this video format.';
-          job.updatedAt = Date.now();
-        }
-      });
+        });
 
       const qPos = ffmpegQueue.getQueuePosition(jobId);
       res.status(202).json({
@@ -2678,17 +2989,27 @@ async function startServer() {
       return;
     }
 
+    const syncAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) syncAbort.abort();
+    });
+
     try {
       const id = `upload-${Date.now()}`;
-      const source = await ffmpegQueue.enqueue(() =>
-        finalizeUploadedMedia(rawPath, origName, id, youtubeAudio)
+      const source = await ffmpegQueue.enqueue(
+        () => finalizeUploadedMedia(rawPath, origName, id, youtubeAudio, syncAbort.signal),
+        { signal: syncAbort.signal, onAbort: () => syncAbort.abort() }
       );
       mediaFileRegistry.delete(`raw-${uploadId}`);
-      res.json({ source });
+      if (!res.writableEnded) res.json({ source });
     } catch (err) {
-      if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath);
+      safeUnlinkQuiet(rawPath);
       mediaFileRegistry.delete(`raw-${uploadId}`);
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to process this video format.' });
+      if (!res.writableEnded) {
+        res.status(isServerAbortError(err) ? 499 : 400).json({
+          error: err instanceof Error ? err.message : 'Unable to process this video format.',
+        });
+      }
     }
   });
 
@@ -2703,6 +3024,7 @@ async function startServer() {
       res.status(404).json({ error: 'Upload processing job expired or not found.' });
       return;
     }
+    job.lastPollAt = Date.now();
     const qPos = ffmpegQueue.getQueuePosition(jobId);
     res.json({
       jobId: job.id,
@@ -3068,46 +3390,57 @@ async function startServer() {
         const jobId = `sjob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const ahead = ffmpegQueue.totalCount;
         const now = Date.now();
+        const abortController = new AbortController();
         const job: SyncAudioJobRecord = {
           id: jobId,
           status: ahead > 0 ? 'queued' : 'processing',
           message: ahead > 0 ? 'Queued for YouTube audio sync...' : 'Syncing clean YouTube audio...',
           createdAt: now,
           updatedAt: now,
+          lastPollAt: now,
+          abortController,
         };
         syncJobs.set(jobId, job);
 
-        void ffmpegQueue.enqueueWithId(jobId, async () => {
-          job.status = 'processing';
-          job.message = 'Syncing clean YouTube audio...';
-          job.updatedAt = Date.now();
-          try {
-            const result = await executeSyncYouTubeAudio({
-              safeId,
-              mediaPath,
-              rawYtId,
-              clipStartOffset,
-            });
-            if (result.ok && result.hasAudio) {
-              job.status = 'ready';
-              job.hasAudio = true;
-              job.streamUrl = result.streamUrl;
-              job.message = 'Audio synced';
-            } else {
-              job.status = 'error';
-              job.hasAudio = false;
-              job.error =
-                result.error ||
-                'YouTube blocked audio download for this session. Try Relink Device and retry.';
-            }
-            job.updatedAt = Date.now();
-          } catch (err) {
-            job.status = 'error';
-            job.hasAudio = false;
-            job.error = extractCleanErrorMessage(err);
-            job.updatedAt = Date.now();
-          }
-        });
+        void ffmpegQueue
+          .enqueueWithId(
+            jobId,
+            async () => {
+              if (abortController.signal.aborted || job.status === 'canceled') return;
+              job.status = 'processing';
+              job.message = 'Syncing clean YouTube audio...';
+              job.updatedAt = Date.now();
+              try {
+                const result = await executeSyncYouTubeAudio({
+                  safeId,
+                  mediaPath,
+                  rawYtId,
+                  clipStartOffset,
+                });
+                if (abortController.signal.aborted) return;
+                if (result.ok && result.hasAudio) {
+                  job.status = 'ready';
+                  job.hasAudio = true;
+                  job.streamUrl = result.streamUrl;
+                  job.message = 'Audio synced';
+                } else {
+                  job.status = 'error';
+                  job.hasAudio = false;
+                  job.error =
+                    result.error ||
+                    'YouTube blocked audio download for this session. Try Relink Device and retry.';
+                }
+                job.updatedAt = Date.now();
+              } catch (err) {
+                job.status = abortController.signal.aborted ? 'canceled' : 'error';
+                job.hasAudio = false;
+                job.error = extractCleanErrorMessage(err);
+                job.updatedAt = Date.now();
+              }
+            },
+            { signal: abortController.signal, onAbort: () => abortController.abort() }
+          )
+          .catch(() => {});
 
         res.status(202).json({
           jobId,
@@ -3158,6 +3491,7 @@ async function startServer() {
       res.status(404).json({ error: 'Audio sync job expired or not found.' });
       return;
     }
+    job.lastPollAt = Date.now();
     res.json({
       jobId: job.id,
       status: job.status,
@@ -3978,8 +4312,10 @@ async function startServer() {
     platform: ExportPlatform;
     fps: number;
     audioPlan: ReturnType<typeof parseExportAudioPlanHeader>;
+    signal?: AbortSignal;
   }): Promise<{ audioStatus: 'included' | 'missing'; mime: string }> {
-    const { inPath, outPath, safeExt, quality, platform, fps, audioPlan } = params;
+    const { inPath, outPath, safeExt, quality, platform, fps, audioPlan, signal } = params;
+    if (signal?.aborted) throw createServerAbortError();
     const dims = computeExportDimensions(platform, quality);
     const scaleFilter = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`;
 
@@ -3993,15 +4329,19 @@ async function startServer() {
     let inHeight = 0;
     let inACodec = '';
     try {
-      const { stdout } = await execFileAsync('ffprobe', [
-        '-v',
-        'error',
-        '-show_entries',
-        'stream=codec_type,codec_name,pix_fmt,profile,color_transfer,width,height',
-        '-of',
-        'json',
-        inPath,
-      ]);
+      const { stdout } = await execFileAsync(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-show_entries',
+          'stream=codec_type,codec_name,pix_fmt,profile,color_transfer,width,height',
+          '-of',
+          'json',
+          inPath,
+        ],
+        { signal }
+      );
       const parsed = JSON.parse(stdout) as {
         streams?: {
           codec_type?: string;
@@ -4281,7 +4621,10 @@ async function startServer() {
       ];
     }
 
-    await execFileAsync('ffmpeg', args, { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs });
+    await execFileAsync('ffmpeg', args, {
+      timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+      signal,
+    });
 
     const mime =
       safeExt === 'webm'
@@ -4335,10 +4678,13 @@ async function startServer() {
         return;
       }
 
+      if (uploadId) uploadSessions.delete(uploadId);
+
       if (isAsync) {
         const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const ahead = ffmpegQueue.totalCount;
         const now = Date.now();
+        const abortController = new AbortController();
         const job: ExportJobRecord = {
           id: jobId,
           status: ahead > 0 ? 'queued' : 'processing',
@@ -4349,41 +4695,75 @@ async function startServer() {
               : `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`,
           createdAt: now,
           updatedAt: now,
+          lastPollAt: now,
+          abortController,
+          cleanupPaths: [inPath, outPath],
         };
         exportJobs.set(jobId, job);
 
-        void ffmpegQueue.enqueueWithId(jobId, async () => {
-          job.status = 'processing';
-          job.progressPct = 88;
-          job.message = `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`;
-          job.updatedAt = Date.now();
-          try {
-            const { audioStatus, mime } = await executeCanvasExport({
-              inPath,
-              outPath,
-              safeExt,
-              quality,
-              platform,
-              fps,
-              audioPlan,
-            });
-            if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
-            job.status = 'ready';
-            job.progressPct = 98;
-            job.message = 'Downloading rendered video...';
-            job.outPath = outPath;
-            job.mimeType = mime;
-            job.filename = downloadName;
-            job.audioStatus = audioStatus;
-            job.updatedAt = Date.now();
-          } catch (err) {
-            if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
-            if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
-            job.status = 'error';
-            job.error = extractCleanErrorMessage(err);
-            job.updatedAt = Date.now();
-          }
-        });
+        void ffmpegQueue
+          .enqueueWithId(
+            jobId,
+            async () => {
+              if (abortController.signal.aborted || job.status === 'canceled') {
+                safeUnlinkQuiet(inPath);
+                safeUnlinkQuiet(outPath);
+                return;
+              }
+              job.status = 'processing';
+              job.progressPct = 88;
+              job.message = `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`;
+              job.updatedAt = Date.now();
+              try {
+                const { audioStatus, mime } = await executeCanvasExport({
+                  inPath,
+                  outPath,
+                  safeExt,
+                  quality,
+                  platform,
+                  fps,
+                  audioPlan,
+                  signal: abortController.signal,
+                });
+                safeUnlinkQuiet(inPath);
+                if (abortController.signal.aborted) {
+                  safeUnlinkQuiet(outPath);
+                  return;
+                }
+                job.status = 'ready';
+                job.progressPct = 98;
+                job.message = 'Downloading rendered video...';
+                job.outPath = outPath;
+                job.mimeType = mime;
+                job.filename = downloadName;
+                job.audioStatus = audioStatus;
+                job.updatedAt = Date.now();
+              } catch (err) {
+                safeUnlinkQuiet(inPath);
+                safeUnlinkQuiet(outPath);
+                if (abortController.signal.aborted || isServerAbortError(err)) {
+                  job.status = 'canceled';
+                  job.error = 'Export canceled.';
+                } else {
+                  job.status = 'error';
+                  job.error = extractCleanErrorMessage(err);
+                }
+                job.updatedAt = Date.now();
+              }
+            },
+            {
+              signal: abortController.signal,
+              onAbort: () => {
+                abortController.abort();
+                safeUnlinkQuiet(inPath);
+                safeUnlinkQuiet(outPath);
+              },
+            }
+          )
+          .catch(() => {
+            safeUnlinkQuiet(inPath);
+            safeUnlinkQuiet(outPath);
+          });
 
         const qPos = ffmpegQueue.getQueuePosition(jobId);
         res.status(202).json({
@@ -4396,35 +4776,50 @@ async function startServer() {
         return;
       }
 
+      const syncAbort = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) syncAbort.abort();
+      });
+
       try {
-        const { audioStatus, mime } = await ffmpegQueue.enqueue(() =>
-          executeCanvasExport({
-            inPath,
-            outPath,
-            safeExt,
-            quality,
-            platform,
-            fps,
-            audioPlan,
-          })
+        const { audioStatus, mime } = await ffmpegQueue.enqueue(
+          () =>
+            executeCanvasExport({
+              inPath,
+              outPath,
+              safeExt,
+              quality,
+              platform,
+              fps,
+              audioPlan,
+              signal: syncAbort.signal,
+            }),
+          { signal: syncAbort.signal, onAbort: () => syncAbort.abort() }
         );
 
+        if (res.writableEnded || syncAbort.signal.aborted) {
+          safeUnlinkQuiet(inPath);
+          safeUnlinkQuiet(outPath);
+          return;
+        }
         res.setHeader('Content-Type', mime);
         res.setHeader('X-Export-Audio-Status', audioStatus);
         res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
         res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
         const stream = fs.createReadStream(outPath);
         stream.on('close', () => {
-          if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
-          if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+          safeUnlinkQuiet(inPath);
+          safeUnlinkQuiet(outPath);
         });
         stream.pipe(res);
       } catch (err) {
-        if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
-        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
-        res.status(500).json({
-          error: extractCleanErrorMessage(err),
-        });
+        safeUnlinkQuiet(inPath);
+        safeUnlinkQuiet(outPath);
+        if (!res.writableEnded) {
+          res.status(isServerAbortError(err) ? 499 : 500).json({
+            error: extractCleanErrorMessage(err),
+          });
+        }
       }
     }
   );
@@ -4440,6 +4835,7 @@ async function startServer() {
       res.status(404).json({ error: 'Export job expired or not found.' });
       return;
     }
+    job.lastPollAt = Date.now();
     const qPos = ffmpegQueue.getQueuePosition(jobId);
     res.json({
       jobId: job.id,
@@ -4485,6 +4881,9 @@ async function startServer() {
       'Content-Disposition',
       `attachment; filename="${job.filename || 'klipstudio-export.mp4'}"`
     );
+    res.on('finish', () => {
+      job.downloadedAt = Date.now();
+    });
     fs.createReadStream(resolvedOutPath).pipe(res);
   });
 
@@ -4550,10 +4949,13 @@ async function startServer() {
     const outPath = path.join(EXPORT_DIR, `server-${stamp}.${safeExt}`);
     const downloadName = `klipstudio-${platform}-${safeQuality}.${safeExt}`;
 
-    const runDirectServerExport = async (): Promise<{
+    const runDirectServerExport = async (
+      signal?: AbortSignal
+    ): Promise<{
       audioStatus: 'included' | 'missing';
       mime: string;
     }> => {
+      if (signal?.aborted) throw createServerAbortError();
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 0.5, Number(endTime) || start + 5);
       const dims = computeExportDimensions(platform, safeQuality);
@@ -4784,8 +5186,11 @@ ${lines}
         ];
       }
 
-      await execFileAsync('ffmpeg', args, { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs });
-      if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
+      await execFileAsync('ffmpeg', args, {
+        timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+        signal,
+      });
+      safeUnlinkQuiet(assPath);
       const mime =
         safeExt === 'webm'
           ? 'video/webm'
@@ -4799,6 +5204,7 @@ ${lines}
       const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const ahead = ffmpegQueue.totalCount;
       const now = Date.now();
+      const abortController = new AbortController();
       const job: ExportJobRecord = {
         id: jobId,
         status: ahead > 0 ? 'queued' : 'processing',
@@ -4809,32 +5215,66 @@ ${lines}
             : `Rendering ${safeExt.toUpperCase()} (${safeQuality}) on server...`,
         createdAt: now,
         updatedAt: now,
+        lastPollAt: now,
+        abortController,
+        cleanupPaths: [assPath, outPath],
       };
       exportJobs.set(jobId, job);
 
-      void ffmpegQueue.enqueueWithId(jobId, async () => {
-        job.status = 'processing';
-        job.progressPct = 70;
-        job.message = `Rendering ${safeExt.toUpperCase()} (${safeQuality}) on server...`;
-        job.updatedAt = Date.now();
-        try {
-          const { audioStatus, mime } = await runDirectServerExport();
-          job.status = 'ready';
-          job.progressPct = 98;
-          job.message = 'Downloading rendered video...';
-          job.outPath = outPath;
-          job.mimeType = mime;
-          job.filename = downloadName;
-          job.audioStatus = audioStatus;
-          job.updatedAt = Date.now();
-        } catch (err) {
-          if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
-          if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
-          job.status = 'error';
-          job.error = extractCleanErrorMessage(err);
-          job.updatedAt = Date.now();
-        }
-      });
+      void ffmpegQueue
+        .enqueueWithId(
+          jobId,
+          async () => {
+            if (abortController.signal.aborted || job.status === 'canceled') {
+              safeUnlinkQuiet(assPath);
+              safeUnlinkQuiet(outPath);
+              return;
+            }
+            job.status = 'processing';
+            job.progressPct = 70;
+            job.message = `Rendering ${safeExt.toUpperCase()} (${safeQuality}) on server...`;
+            job.updatedAt = Date.now();
+            try {
+              const { audioStatus, mime } = await runDirectServerExport(abortController.signal);
+              if (abortController.signal.aborted) {
+                safeUnlinkQuiet(assPath);
+                safeUnlinkQuiet(outPath);
+                return;
+              }
+              job.status = 'ready';
+              job.progressPct = 98;
+              job.message = 'Downloading rendered video...';
+              job.outPath = outPath;
+              job.mimeType = mime;
+              job.filename = downloadName;
+              job.audioStatus = audioStatus;
+              job.updatedAt = Date.now();
+            } catch (err) {
+              safeUnlinkQuiet(assPath);
+              safeUnlinkQuiet(outPath);
+              if (abortController.signal.aborted || isServerAbortError(err)) {
+                job.status = 'canceled';
+                job.error = 'Export canceled.';
+              } else {
+                job.status = 'error';
+                job.error = extractCleanErrorMessage(err);
+              }
+              job.updatedAt = Date.now();
+            }
+          },
+          {
+            signal: abortController.signal,
+            onAbort: () => {
+              abortController.abort();
+              safeUnlinkQuiet(assPath);
+              safeUnlinkQuiet(outPath);
+            },
+          }
+        )
+        .catch(() => {
+          safeUnlinkQuiet(assPath);
+          safeUnlinkQuiet(outPath);
+        });
 
       const qPos = ffmpegQueue.getQueuePosition(jobId);
       res.status(202).json({
@@ -4847,23 +5287,38 @@ ${lines}
       return;
     }
 
-    try {
-      const { audioStatus, mime } = await ffmpegQueue.enqueue(runDirectServerExport);
+    const syncAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) syncAbort.abort();
+    });
 
+    try {
+      const { audioStatus, mime } = await ffmpegQueue.enqueue(
+        () => runDirectServerExport(syncAbort.signal),
+        { signal: syncAbort.signal, onAbort: () => syncAbort.abort() }
+      );
+
+      if (res.writableEnded || syncAbort.signal.aborted) {
+        safeUnlinkQuiet(assPath);
+        safeUnlinkQuiet(outPath);
+        return;
+      }
       res.setHeader('Content-Type', mime);
       res.setHeader('X-Export-Audio-Status', audioStatus);
       res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
       const stream = fs.createReadStream(outPath);
       stream.on('close', () => {
-        if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
-        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+        safeUnlinkQuiet(assPath);
+        safeUnlinkQuiet(outPath);
       });
       stream.pipe(res);
     } catch (err) {
-      if (fs.existsSync(assPath)) fs.unlinkSync(assPath);
-      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
-      res.status(500).json({ error: extractCleanErrorMessage(err) });
+      safeUnlinkQuiet(assPath);
+      safeUnlinkQuiet(outPath);
+      if (!res.writableEnded) {
+        res.status(isServerAbortError(err) ? 499 : 500).json({ error: extractCleanErrorMessage(err) });
+      }
     }
   });
 
@@ -4902,8 +5357,7 @@ ${lines}
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`KlipStudio server listening on http://localhost:${PORT}`);
-    // Pre-warm sample videos asynchronously so they load instantaneously
-    Promise.all(SAMPLE_CLIPS.map((s) => ensureSampleVideo(s.id).catch(() => {})));
+    // Sample videos are generated lazily on demand so VPS boot uses 0% FFmpeg CPU
   });
 }
 

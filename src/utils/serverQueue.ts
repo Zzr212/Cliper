@@ -229,10 +229,25 @@ export interface QueuePositionSnapshot {
   total: number;
 }
 
+export interface EnqueueTaskOptions {
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+function makeQueueAbortError(message = 'Job was canceled.'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
 export class AsyncTaskQueue {
   private readonly maxConcurrency: number;
-  private readonly activeIds = new Set<string>();
-  private readonly waiting: Array<{ id: string; start: () => void }> = [];
+  private readonly activeTasks = new Map<string, { onAbort?: () => void }>();
+  private readonly waiting: Array<{
+    id: string;
+    start: () => void;
+    cancel: () => void;
+  }> = [];
   private seq = 0;
 
   constructor(maxConcurrency = 1) {
@@ -240,7 +255,7 @@ export class AsyncTaskQueue {
   }
 
   get activeCount(): number {
-    return this.activeIds.size;
+    return this.activeTasks.size;
   }
 
   get pendingCount(): number {
@@ -248,43 +263,120 @@ export class AsyncTaskQueue {
   }
 
   get totalCount(): number {
-    return this.activeIds.size + this.waiting.length;
+    return this.activeTasks.size + this.waiting.length;
   }
 
   getQueuePosition(taskId: string): QueuePositionSnapshot | null {
     const total = this.totalCount;
-    if (this.activeIds.has(taskId)) {
+    if (this.activeTasks.has(taskId)) {
       return { waiting: false, position: 1, total: Math.max(1, total) };
     }
     const idx = this.waiting.findIndex((item) => item.id === taskId);
     if (idx === -1) return null;
-    const position = this.activeIds.size + idx + 1;
+    const position = this.activeTasks.size + idx + 1;
     return { waiting: true, position, total: Math.max(position, total) };
   }
 
-  enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const id = `task-${++this.seq}`;
-    return this.enqueueWithId(id, task);
+  /**
+   * Immediately removes a queued task from the queue (freeing slots for everyone behind it)
+   * or triggers the registered abort handler if the task is currently running.
+   */
+  cancel(taskId: string): 'queued' | 'active' | null {
+    const waitIdx = this.waiting.findIndex((item) => item.id === taskId);
+    if (waitIdx !== -1) {
+      const [removed] = this.waiting.splice(waitIdx, 1);
+      removed.cancel();
+      return 'queued';
+    }
+    const active = this.activeTasks.get(taskId);
+    if (active) {
+      try {
+        active.onAbort?.();
+      } catch {
+        // Ignore abort callback failure
+      }
+      return 'active';
+    }
+    return null;
   }
 
-  enqueueWithId<T>(taskId: string, task: () => Promise<T>): Promise<T> {
+  enqueue<T>(task: () => Promise<T>, options?: EnqueueTaskOptions): Promise<T> {
+    const id = `task-${++this.seq}`;
+    return this.enqueueWithId(id, task, options);
+  }
+
+  enqueueWithId<T>(
+    taskId: string,
+    task: () => Promise<T>,
+    options?: EnqueueTaskOptions
+  ): Promise<T> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      return Promise.reject(makeQueueAbortError());
+    }
+
     return new Promise<T>((resolve, reject) => {
-      const start = () => {
-        this.activeIds.add(taskId);
-        Promise.resolve()
-          .then(task)
-          .then(resolve, reject)
-          .finally(() => {
-            this.activeIds.delete(taskId);
-            const next = this.waiting.shift();
-            if (next) next.start();
-          });
+      let settled = false;
+
+      const onSignalAbort = () => {
+        this.cancel(taskId);
       };
 
-      if (this.activeIds.size < this.maxConcurrency) {
+      const cleanupSignal = () => {
+        signal?.removeEventListener('abort', onSignalAbort);
+      };
+
+      const start = () => {
+        if (settled) return;
+        if (signal?.aborted) {
+          settled = true;
+          cleanupSignal();
+          reject(makeQueueAbortError());
+          const next = this.waiting.shift();
+          if (next) next.start();
+          return;
+        }
+        this.activeTasks.set(taskId, { onAbort: options?.onAbort });
+        const finishTask = () => {
+          this.activeTasks.delete(taskId);
+          cleanupSignal();
+          const next = this.waiting.shift();
+          if (next) next.start();
+        };
+        Promise.resolve()
+          .then(task)
+          .then(
+            (val) => {
+              settled = true;
+              finishTask();
+              resolve(val);
+            },
+            (err) => {
+              settled = true;
+              finishTask();
+              reject(err);
+            }
+          );
+      };
+
+      const cancelWaiting = () => {
+        if (settled) return;
+        settled = true;
+        cleanupSignal();
+        try {
+          options?.onAbort?.();
+        } catch {
+          // Ignore abort callback failure
+        }
+        reject(makeQueueAbortError());
+      };
+
+      signal?.addEventListener('abort', onSignalAbort, { once: true });
+
+      if (this.activeTasks.size < this.maxConcurrency) {
         start();
       } else {
-        this.waiting.push({ id: taskId, start });
+        this.waiting.push({ id: taskId, start, cancel: cancelWaiting });
       }
     });
   }

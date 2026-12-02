@@ -26,7 +26,11 @@ import {
   type NormalizedCropRect,
 } from './blurBackdrop';
 import { computeExportDimensions, getActiveCaptionState } from './captionTiming';
-import { uploadBlobInParallelChunks } from './chunkedUpload';
+import {
+  createAbortError,
+  isAbortError,
+  uploadBlobInParallelChunks,
+} from './chunkedUpload';
 import {
   encodeExportAudioPlanHeader,
   type ExportAudioPlan,
@@ -1025,6 +1029,8 @@ export async function exportClipWithSubtitles(params: {
   videoFilter?: VideoFilterPreset;
   filterIntensity?: number;
   onProgress: (info: ExportProgressInfo) => void;
+  signal?: AbortSignal;
+  onServerJobUpdate?: (info: { uploadId?: string; jobId?: string }) => void;
 }): Promise<{ blob: Blob; filename: string; audioStatus: 'included' | 'missing' }> {
   const {
     streamUrl,
@@ -1047,7 +1053,30 @@ export async function exportClipWithSubtitles(params: {
     videoFilter = VIDEO_FILTERS[0],
     filterIntensity = 100,
     onProgress,
+    signal,
+    onServerJobUpdate,
   } = params;
+
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw createAbortError('Export canceled.');
+  };
+
+  const sleepAbortable = (ms: number): Promise<void> => {
+    if (signal?.aborted) return Promise.reject(createAbortError('Export canceled.'));
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        reject(createAbortError('Export canceled.'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  throwIfAborted();
 
   const clips =
     timelineClips && timelineClips.length > 0
@@ -1259,6 +1288,17 @@ export async function exportClipWithSubtitles(params: {
       let lastCropProbeTs = 0;
 
       for (let spanIdx = 0; spanIdx < clipSpans.length; spanIdx += 1) {
+        if (signal?.aborted) {
+          video.pause();
+          if (recorder.state !== 'inactive') {
+            try {
+              recorder.stop();
+            } catch {
+              // Ignore
+            }
+          }
+          throw createAbortError('Export canceled.');
+        }
         const span = clipSpans[spanIdx];
         const clip = span.clip;
 
@@ -1296,10 +1336,27 @@ export async function exportClipWithSubtitles(params: {
               outroSrcNode = null;
             }
           }
-          await new Promise<void>((resolve) => {
+          await new Promise<void>((resolve, reject) => {
             const outroStartedAt = performance.now();
             let outroRaf = 0;
+            const stopOutroLoop = () => {
+              cancelAnimationFrame(outroRaf);
+              try {
+                outroSrcNode?.stop();
+              } catch {
+                // Ignore already stopped
+              }
+            };
+            const onAbortOutro = () => {
+              stopOutroLoop();
+              reject(createAbortError('Export canceled.'));
+            };
+            signal?.addEventListener('abort', onAbortOutro, { once: true });
             const renderOutroFrame = () => {
+              if (signal?.aborted) {
+                onAbortOutro();
+                return;
+              }
               const localSec = (performance.now() - outroStartedAt) / 1000;
               drawOutroFrameOnCanvas(ctx, renderW, renderH, localSec);
               const timelineT = Math.min(totalTimelineDuration, span.timelineStart + localSec);
@@ -1310,12 +1367,8 @@ export async function exportClipWithSubtitles(params: {
                 message: `Rendering End Scene (${Math.min(outroDur, localSec).toFixed(1)}s / ${outroDur.toFixed(1)}s)...`,
               });
               if (localSec >= outroDur) {
-                cancelAnimationFrame(outroRaf);
-                try {
-                  outroSrcNode?.stop();
-                } catch {
-                  // Ignore already stopped
-                }
+                signal?.removeEventListener('abort', onAbortOutro);
+                stopOutroLoop();
                 resolve();
                 return;
               }
@@ -1595,6 +1648,19 @@ export async function exportClipWithSubtitles(params: {
               )}s / ${totalTimelineDuration.toFixed(1)}s)...`,
             });
 
+            if (signal?.aborted) {
+              video.pause();
+              cancelAnimationFrame(rafId);
+              if (recorder.state !== 'inactive') {
+                try {
+                  recorder.stop();
+                } catch {
+                  // Ignore
+                }
+              }
+              resolve();
+              return;
+            }
             if (srcT >= clip.sourceEnd - 0.03 || video.ended) {
               video.pause();
               cancelAnimationFrame(rafId);
@@ -1605,11 +1671,13 @@ export async function exportClipWithSubtitles(params: {
           };
           rafId = requestAnimationFrame(drawFrame);
         });
+        throwIfAborted();
       }
 
       if (recorder.state !== 'inactive') {
         recorder.stop();
       }
+      throwIfAborted();
 
       const webmBlob = await recordingDone;
       if (webmBlob.size < 500) {
@@ -1621,30 +1689,36 @@ export async function exportClipWithSubtitles(params: {
         message: `Uploading rendered stream (${settings.format.toUpperCase()} · ${settings.quality})...`,
       });
 
-      // Upload rendered stream in 768 KB parallel chunks (3 concurrent) so default 1 MB Nginx limits never return HTTP 413
+      // Upload rendered stream in 512 KB parallel chunks so default 1 MB Nginx limits never return HTTP 413
       const uploadFilename = isHardwareMp4 ? 'export.mp4' : 'export.webm';
       const initRes = await fetch('/api/upload/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filename: uploadFilename }),
+        signal,
       });
       const initData = (await initRes.json().catch(() => ({}))) as { uploadId?: string };
       if (!initRes.ok || !initData.uploadId) {
         throw new Error('Could not initialize export upload.');
       }
+      onServerJobUpdate?.({ uploadId: initData.uploadId });
 
       await uploadBlobInParallelChunks({
         blob: webmBlob,
         uploadId: initData.uploadId,
-        onProgress: (completed, total) => {
-          const uploadPct = Math.min(81, 72 + Math.round((completed / total) * 9));
+        signal,
+        onProgress: (completed, total, uploadedBytes, totalBytes) => {
+          const frac =
+            totalBytes > 0 ? uploadedBytes / totalBytes : completed / Math.max(1, total);
+          const uploadPct = Math.min(81, 72 + Math.round(frac * 9));
           onProgress({
             phase: 'encoding',
             progressPct: uploadPct,
-            message: `Uploading rendered stream (${Math.round((completed / total) * 100)}%)...`,
+            message: `Uploading rendered stream (${Math.round(frac * 100)}%)...`,
           });
         },
       });
+      throwIfAborted();
 
       onProgress({
         phase: 'encoding',
@@ -1661,18 +1735,21 @@ export async function exportClipWithSubtitles(params: {
         let pct = startPct;
 
         while (true) {
+          throwIfAborted();
           if (Date.now() - startedAt > 11 * 60 * 1000) {
             throw new Error('Server export timed out.');
           }
-          await new Promise((r) => window.setTimeout(r, 800));
+          await sleepAbortable(1200);
 
           let stRes: Response;
           try {
             stRes = await fetch(`/api/export/status/${encodeURIComponent(jobId)}`, {
               cache: 'no-store',
+              signal,
             });
             netErrors = 0;
-          } catch {
+          } catch (err) {
+            if (signal?.aborted || isAbortError(err)) throw createAbortError('Export canceled.');
             netErrors += 1;
             if (netErrors >= 8) throw new Error('Connection lost while encoding export.');
             continue;
@@ -1685,7 +1762,7 @@ export async function exportClipWithSubtitles(params: {
           }
 
           const stData = (await stRes.json().catch(() => ({}))) as {
-            status?: 'queued' | 'processing' | 'ready' | 'error';
+            status?: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
             progressPct?: number;
             message?: string;
             audioStatus?: 'included' | 'missing';
@@ -1695,6 +1772,9 @@ export async function exportClipWithSubtitles(params: {
             error?: string;
           };
 
+          if (stData.status === 'canceled') {
+            throw createAbortError(stData.error || 'Export canceled.');
+          }
           if (!stRes.ok || stData.status === 'error') {
             throw new Error(stData.error || 'Server encoding error.');
           }
@@ -1706,7 +1786,9 @@ export async function exportClipWithSubtitles(params: {
               message: 'Downloading rendered video...',
               queue: null,
             });
-            const dlRes = await fetch(`/api/export/download/${encodeURIComponent(jobId)}`);
+            const dlRes = await fetch(`/api/export/download/${encodeURIComponent(jobId)}`, {
+              signal,
+            });
             if (!dlRes.ok) {
               throw new Error('Failed to download exported video.');
             }
@@ -1751,6 +1833,7 @@ export async function exportClipWithSubtitles(params: {
             'X-Export-Audio-Plan': audioPlanHeader,
           },
           body: new Uint8Array(0),
+          signal,
         }
       );
 
@@ -1769,6 +1852,7 @@ export async function exportClipWithSubtitles(params: {
         if (!jobData.jobId) {
           throw new Error('Server did not return an export job ID.');
         }
+        onServerJobUpdate?.({ uploadId: initData.uploadId, jobId: jobData.jobId });
         if (jobData.queueWaiting) {
           onProgress({
             phase: 'encoding',
@@ -1796,7 +1880,10 @@ export async function exportClipWithSubtitles(params: {
       const outBlob = await res.blob();
       onProgress({ phase: 'done', progressPct: 100, message: 'Your video is ready to download!' });
       return { blob: outBlob, filename, audioStatus };
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        throw createAbortError('Export canceled.');
+      }
       // Fall through to reliable server-side FFmpeg export
     } finally {
       if (audioCtx) {
@@ -1808,6 +1895,8 @@ export async function exportClipWithSubtitles(params: {
     await audioCtx.close().catch(() => {});
   }
 
+  throwIfAborted();
+
   onProgress({
     phase: 'encoding',
     progressPct: 45,
@@ -1817,6 +1906,7 @@ export async function exportClipWithSubtitles(params: {
   const serverRes = await fetch('/api/export-server?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({
       async: true,
       videoId,
@@ -1856,6 +1946,7 @@ export async function exportClipWithSubtitles(params: {
     if (!jobData.jobId) {
       throw new Error('Server did not return an export job ID.');
     }
+    onServerJobUpdate?.({ jobId: jobData.jobId });
     if (jobData.queueWaiting) {
       onProgress({
         phase: 'encoding',
@@ -1872,17 +1963,20 @@ export async function exportClipWithSubtitles(params: {
     let netErrors = 0;
     let pct = 55;
     while (true) {
+      throwIfAborted();
       if (Date.now() - startedAt > 11 * 60 * 1000) {
         throw new Error('Video export timed out on the server.');
       }
-      await new Promise((r) => window.setTimeout(r, 1500));
+      await sleepAbortable(1400);
       let stRes: Response;
       try {
         stRes = await fetch(`/api/export/status/${encodeURIComponent(jobData.jobId)}`, {
           cache: 'no-store',
+          signal,
         });
         netErrors = 0;
-      } catch {
+      } catch (err) {
+        if (signal?.aborted || isAbortError(err)) throw createAbortError('Export canceled.');
         netErrors += 1;
         if (netErrors >= 8) throw new Error('Connection lost during server export.');
         continue;
@@ -1893,7 +1987,7 @@ export async function exportClipWithSubtitles(params: {
         continue;
       }
       const stData = (await stRes.json().catch(() => ({}))) as {
-        status?: 'queued' | 'processing' | 'ready' | 'error';
+        status?: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
         progressPct?: number;
         message?: string;
         audioStatus?: 'included' | 'missing';
@@ -1902,11 +1996,16 @@ export async function exportClipWithSubtitles(params: {
         queueTotal?: number;
         error?: string;
       };
+      if (stData.status === 'canceled') {
+        throw createAbortError(stData.error || 'Export canceled.');
+      }
       if (!stRes.ok || stData.status === 'error') {
         throw new Error(stData.error || 'Video export failed.');
       }
       if (stData.status === 'ready') {
-        const dlRes = await fetch(`/api/export/download/${encodeURIComponent(jobData.jobId)}`);
+        const dlRes = await fetch(`/api/export/download/${encodeURIComponent(jobData.jobId)}`, {
+          signal,
+        });
         if (!dlRes.ok) {
           throw new Error('Failed to download exported video.');
         }
