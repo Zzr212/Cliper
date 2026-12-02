@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   AsyncTaskQueue,
   buildUploadScaleFilter,
+  canDirectAcceptWebmUpload,
+  canStreamCopyExportVideo,
   canStreamCopyUploadedVideo,
   computeFfmpegResourceProfile,
   sanitizeExportQuality,
@@ -63,6 +65,75 @@ test('canStreamCopyUploadedVideo allows zero-CPU remux for standard H.264 MP4/MO
       vCodec: 'h264',
       isStandard8Bit420: true,
       hasMuxedYtAudio: false,
+    }),
+    false
+  );
+});
+
+test('canDirectAcceptWebmUpload skips heavy upload transcode on low-resource VPS for VP8/VP9 WebM', () => {
+  assert.equal(
+    canDirectAcceptWebmUpload({
+      ext: '.webm',
+      vCodec: 'vp8',
+      isLowResource: true,
+      hasMuxedYtAudio: false,
+    }),
+    true
+  );
+  assert.equal(
+    canDirectAcceptWebmUpload({
+      ext: '.webm',
+      vCodec: 'vp9',
+      isLowResource: true,
+      hasMuxedYtAudio: true,
+    }),
+    false
+  );
+  assert.equal(
+    canDirectAcceptWebmUpload({
+      ext: '.webm',
+      vCodec: 'vp8',
+      isLowResource: false,
+      hasMuxedYtAudio: false,
+    }),
+    false
+  );
+});
+
+test('canStreamCopyExportVideo enables zero-CPU video copy for matching H.264 MP4/MOV exports', () => {
+  assert.equal(
+    canStreamCopyExportVideo({
+      safeExt: 'mp4',
+      vCodec: 'h264',
+      isStandard8Bit420: true,
+      inputWidth: 1080,
+      inputHeight: 1920,
+      targetWidth: 1080,
+      targetHeight: 1920,
+    }),
+    true
+  );
+  assert.equal(
+    canStreamCopyExportVideo({
+      safeExt: 'mp4',
+      vCodec: 'vp8',
+      isStandard8Bit420: true,
+      inputWidth: 1080,
+      inputHeight: 1920,
+      targetWidth: 1080,
+      targetHeight: 1920,
+    }),
+    false
+  );
+  assert.equal(
+    canStreamCopyExportVideo({
+      safeExt: 'mp4',
+      vCodec: 'h264',
+      isStandard8Bit420: true,
+      inputWidth: 720,
+      inputHeight: 1280,
+      targetWidth: 1080,
+      targetHeight: 1920,
     }),
     false
   );

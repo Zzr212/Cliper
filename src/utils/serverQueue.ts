@@ -85,6 +85,52 @@ export function canStreamCopyUploadedVideo(params: {
   );
 }
 
+/**
+ * On low-resource servers (1/8 OCPU / 1 GB RAM), browser-captured VP8/VP9 WebM files
+ * can be accepted directly without a 60-120s CPU-heavy H.264 transcode during upload,
+ * because the recording browser already decodes its own WebM codec natively and export
+ * handles final MP4 conversion.
+ */
+export function canDirectAcceptWebmUpload(params: {
+  ext: string;
+  vCodec: string;
+  isLowResource: boolean;
+  hasMuxedYtAudio: boolean;
+}): boolean {
+  const cleanExt = params.ext.toLowerCase();
+  const codec = params.vCodec.toLowerCase();
+  return (
+    params.isLowResource &&
+    cleanExt === '.webm' &&
+    (codec === 'vp8' || codec === 'vp9') &&
+    !params.hasMuxedYtAudio
+  );
+}
+
+/**
+ * When the browser's hardware MediaRecorder already encoded the canvas export directly
+ * to 8-bit 4:2:0 H.264 MP4 at the exact requested dimensions, the server can stream-copy
+ * the video (`-c:v copy`) and only mux clean audio, slashing export time from ~120s to ~2s.
+ */
+export function canStreamCopyExportVideo(params: {
+  safeExt: 'mp4' | 'webm' | 'mov';
+  vCodec: string;
+  isStandard8Bit420: boolean;
+  inputWidth: number;
+  inputHeight: number;
+  targetWidth: number;
+  targetHeight: number;
+}): boolean {
+  if (params.safeExt !== 'mp4' && params.safeExt !== 'mov') return false;
+  if (params.vCodec.toLowerCase() !== 'h264' || !params.isStandard8Bit420) return false;
+  return (
+    params.inputWidth > 0 &&
+    params.inputHeight > 0 &&
+    params.inputWidth === params.targetWidth &&
+    params.inputHeight === params.targetHeight
+  );
+}
+
 export function sanitizeJobId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();

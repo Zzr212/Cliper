@@ -19,6 +19,7 @@ import type {
   WatermarkSettings,
 } from '../types/studio';
 import { computeExportDimensions, getActiveCaptionState } from './captionTiming';
+import { uploadBlobInParallelChunks } from './chunkedUpload';
 import {
   encodeExportAudioPlanHeader,
   type ExportAudioPlan,
@@ -881,17 +882,35 @@ export async function exportClipWithSubtitles(params: {
         }
       }
 
-      const mimeCandidate = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-        ? 'video/webm;codecs=vp8,opus'
-        : MediaRecorder.isTypeSupported('video/webm')
-        ? 'video/webm'
-        : '';
+      // Prefer hardware H.264 MP4 when exporting MP4/MOV so the server can zero-CPU stream-copy!
+      const exportMimeCandidates =
+        settings.format === 'webm'
+          ? ['video/webm;codecs=vp8,opus', 'video/webm']
+          : [
+              'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+              'video/mp4;codecs=avc1.4d401f,mp4a.40.2',
+              'video/mp4',
+              'video/webm;codecs=vp8,opus',
+              'video/webm',
+            ];
+      const mimeCandidate =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? exportMimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? ''
+          : '';
 
-      if (!mimeCandidate) throw new Error('WebM recording is not supported in this browser.');
+      if (!mimeCandidate) throw new Error('Browser video recording is not supported.');
+
+      const isHardwareMp4 = mimeCandidate.startsWith('video/mp4');
+      const targetVideoBps =
+        settings.quality === '480p'
+          ? 1_600_000
+          : settings.quality === '720p'
+          ? 2_600_000
+          : 4_000_000;
 
       const recorder = new MediaRecorder(canvasStream, {
         mimeType: mimeCandidate,
-        videoBitsPerSecond: 6_000_000,
+        videoBitsPerSecond: targetVideoBps,
       });
 
       const chunks: Blob[] = [];
@@ -1181,52 +1200,30 @@ export async function exportClipWithSubtitles(params: {
         message: `Uploading rendered stream (${settings.format.toUpperCase()} · ${settings.quality})...`,
       });
 
-      // Upload rendered WebM in 512 KB chunks so default 1 MB Nginx / proxy limits never return HTTP 413
+      // Upload rendered stream in 768 KB parallel chunks (3 concurrent) so default 1 MB Nginx limits never return HTTP 413
+      const uploadFilename = isHardwareMp4 ? 'export.mp4' : 'export.webm';
       const initRes = await fetch('/api/upload/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: 'export.webm' }),
+        body: JSON.stringify({ filename: uploadFilename }),
       });
       const initData = (await initRes.json().catch(() => ({}))) as { uploadId?: string };
       if (!initRes.ok || !initData.uploadId) {
         throw new Error('Could not initialize export upload.');
       }
 
-      const chunkSize = 512 * 1024;
-      const totalChunks = Math.max(1, Math.ceil(webmBlob.size / chunkSize));
-      for (let i = 0; i < totalChunks; i++) {
-        const start = i * chunkSize;
-        const slice = webmBlob.slice(start, Math.min(webmBlob.size, start + chunkSize));
-        const chunkBuf = await slice.arrayBuffer();
-        let sent = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const chunkRes = await fetch(
-              `/api/upload/chunk?uploadId=${encodeURIComponent(
-                initData.uploadId
-              )}&index=${i}&offset=${start}`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: chunkBuf,
-              }
-            );
-            if (chunkRes.ok) {
-              sent = true;
-              break;
-            }
-            if (chunkRes.status !== 502 && chunkRes.status !== 503 && chunkRes.status !== 504) {
-              throw new Error(`Export chunk upload failed (${chunkRes.status}).`);
-            }
-          } catch (err) {
-            if (attempt === 2) throw err;
-          }
-          await new Promise((r) => window.setTimeout(r, 700 * (attempt + 1)));
-        }
-        if (!sent) {
-          throw new Error('Export chunk upload failed.');
-        }
-      }
+      await uploadBlobInParallelChunks({
+        blob: webmBlob,
+        uploadId: initData.uploadId,
+        onProgress: (completed, total) => {
+          const uploadPct = Math.min(81, 72 + Math.round((completed / total) * 9));
+          onProgress({
+            phase: 'encoding',
+            progressPct: uploadPct,
+            message: `Uploading rendered stream (${Math.round((completed / total) * 100)}%)...`,
+          });
+        },
+      });
 
       onProgress({
         phase: 'encoding',
@@ -1246,7 +1243,7 @@ export async function exportClipWithSubtitles(params: {
           if (Date.now() - startedAt > 11 * 60 * 1000) {
             throw new Error('Server export timed out.');
           }
-          await new Promise((r) => window.setTimeout(r, 1500));
+          await new Promise((r) => window.setTimeout(r, 800));
 
           let stRes: Response;
           try {

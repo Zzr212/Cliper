@@ -96,7 +96,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   }, [ytStartInput, ytEndInput]);
 
   const handleUploadButtonClick = () => {
-    if (onRequireAuth && !onRequireAuth({ kind: 'upload-click' })) {
+    // onRequireAuth returns true when user is NOT signed in and auth screen was opened
+    if (onRequireAuth && onRequireAuth({ kind: 'upload-click' })) {
       return;
     }
     fileInputRef.current?.click();
@@ -106,7 +107,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
     const file = e.target.files?.[0];
     if (file) {
       e.target.value = '';
-      if (onRequireAuth && !onRequireAuth({ kind: 'upload-file', file })) {
+      if (onRequireAuth && onRequireAuth({ kind: 'upload-file', file })) {
         return;
       }
       void onUploadFile(file);
@@ -119,7 +120,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
     if (phase !== 'idle') return;
     const file = e.dataTransfer.files?.[0];
     if (file) {
-      if (onRequireAuth && !onRequireAuth({ kind: 'upload-file', file })) {
+      if (onRequireAuth && onRequireAuth({ kind: 'upload-file', file })) {
         return;
       }
       void onUploadFile(file);
@@ -139,7 +140,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
     const cleanUrl = urlDraft.trim();
     if (
       onRequireAuth &&
-      !onRequireAuth({
+      onRequireAuth({
         kind: 'youtube-clip',
         url: cleanUrl,
         startSec: check.startSec,

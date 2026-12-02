@@ -729,12 +729,15 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         return;
       }
 
-      // Step 3: Start MediaRecorder strictly for the chosen Od -> Do duration
+      // Step 3: Start MediaRecorder strictly for the chosen Od -> Do duration.
+      // Prefer hardware H.264 MP4 first so the server can zero-CPU stream-copy on upload!
+      // Fall back to VP8 before VP9 (VP9 is 3x slower to decode on low-CPU servers).
       const mimeCandidates = [
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
         'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4;codecs=avc1.4d401f,mp4a.40.2',
         'video/mp4',
+        'video/webm;codecs=vp8,opus',
+        'video/webm;codecs=vp9,opus',
         'video/webm',
       ];
       const supportedMime =
@@ -749,7 +752,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           try {
             recorder = new MediaRecorder(recordStream, {
               mimeType: supportedMime,
-              videoBitsPerSecond: 6_500_000,
+              videoBitsPerSecond: 4_200_000,
               ...(capturedAudioTracks.length > 0 ? { audioBitsPerSecond: 128_000 } : {}),
             });
           } catch {

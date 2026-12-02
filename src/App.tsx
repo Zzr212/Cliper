@@ -44,6 +44,7 @@ import type {
   WatermarkSettings,
 } from './types/studio';
 import { generateSrt } from './utils/captionTiming';
+import { uploadBlobInParallelChunks } from './utils/chunkedUpload';
 import {
   exportClipWithSubtitles,
   type ExportProgressInfo,
@@ -451,54 +452,14 @@ export default function App() {
         throw new Error(initData.error || 'Could not initialize upload.');
       }
 
-      // 512 KB chunks stay well below default 1 MB Nginx / reverse-proxy body limits (prevents HTTP 413)
-      // Each chunk includes its exact byte offset and auto-retries up to 3x on transient mobile network drops
-      const chunkSize = 512 * 1024;
-      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
-
-      for (let i = 0; i < totalChunks; i++) {
-        const start = i * chunkSize;
-        const end = Math.min(file.size, start + chunkSize);
-        const slice = file.slice(start, end);
-        const chunkBuf = await slice.arrayBuffer();
-
-        let uploaded = false;
-        let lastChunkErr: Error | null = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const chunkRes = await fetch(
-              `/api/upload/chunk?uploadId=${encodeURIComponent(
-                initData.uploadId
-              )}&index=${i}&offset=${start}`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: chunkBuf,
-              }
-            );
-            const chunkData = await safeJson<{ ok?: boolean; bytes?: number; error?: string }>(
-              chunkRes
-            );
-            if (chunkRes.ok && chunkData.ok) {
-              uploaded = true;
-              break;
-            }
-            const retriable = chunkRes.status === 502 || chunkRes.status === 503 || chunkRes.status === 504;
-            lastChunkErr = new Error(chunkData.error || `Error uploading video chunk (${chunkRes.status}).`);
-            if (!retriable) break;
-          } catch (netErr) {
-            lastChunkErr =
-              netErr instanceof Error ? netErr : new Error('Network interrupted while uploading chunk.');
-          }
-          await new Promise((r) => window.setTimeout(r, 700 * (attempt + 1)));
-        }
-        if (!uploaded) {
-          throw lastChunkErr || new Error('Error uploading video chunk.');
-        }
-
-        const pct = Math.min(82, Math.max(10, Math.round(((i + 1) / totalChunks) * 80)));
-        setUploadStatus({ pct, label: `Uploading video (${pct}%)...` });
-      }
+      await uploadBlobInParallelChunks({
+        blob: file,
+        uploadId: initData.uploadId,
+        onProgress: (fraction) => {
+          const pct = Math.min(82, Math.max(8, Math.round(fraction * 80)));
+          setUploadStatus({ pct, label: `Uploading video (${pct}%)...` });
+        },
+      });
 
       const defaultOptimizeLabel =
         youtubeAudio && !youtubeAudio.hasCapturedAudio
@@ -566,7 +527,7 @@ export default function App() {
           if (Date.now() - pollStartedAt > 11 * 60 * 1000) {
             throw new Error('Video optimization took too long on the server. Please try a shorter clip.');
           }
-          await new Promise((r) => window.setTimeout(r, 1500));
+          await new Promise((r) => window.setTimeout(r, 800));
 
           let statusRes: Response;
           try {
@@ -805,23 +766,13 @@ export default function App() {
           throw new Error(initData.error || 'Could not start video upload.');
         }
 
-        const chunkSize = 512 * 1024;
-        const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
-        for (let i = 0; i < totalChunks; i++) {
-          const start = i * chunkSize;
-          const slice = file.slice(start, Math.min(file.size, start + chunkSize));
-          const buf = await slice.arrayBuffer();
-          const cRes = await fetch(
-            `/api/upload/chunk?uploadId=${encodeURIComponent(initData.uploadId)}&index=${i}&offset=${start}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/octet-stream' },
-              body: buf,
-            }
-          );
-          if (!cRes.ok) throw new Error('Chunk upload failed.');
-          setMediaUploadLabel(`Uploading (${Math.round(((i + 1) / totalChunks) * 80)}%)...`);
-        }
+        await uploadBlobInParallelChunks({
+          blob: file,
+          uploadId: initData.uploadId,
+          onProgress: (completed, total) => {
+            setMediaUploadLabel(`Uploading (${Math.round((completed / total) * 80)}%)...`);
+          },
+        });
 
         setMediaUploadLabel('Optimizing video...');
         const completeRes = await fetch('/api/upload/complete?async=1', {
@@ -848,7 +799,7 @@ export default function App() {
         let resolved = comp.source;
         if (!resolved && comp.jobId) {
           while (!resolved) {
-            await new Promise((r) => window.setTimeout(r, 1500));
+            await new Promise((r) => window.setTimeout(r, 800));
             const stRes = await fetch(`/api/upload/status/${encodeURIComponent(comp.jobId)}`, {
               cache: 'no-store',
             });

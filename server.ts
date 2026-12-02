@@ -66,6 +66,8 @@ import { computeExportDimensions, distributeWordTimings } from './src/utils/capt
 import {
   AsyncTaskQueue,
   buildUploadScaleFilter,
+  canDirectAcceptWebmUpload,
+  canStreamCopyExportVideo,
   canStreamCopyUploadedVideo,
   computeFfmpegResourceProfile,
   sanitizeExportQuality,
@@ -850,6 +852,8 @@ async function probeHasAudibleAudio(filePath: string): Promise<boolean> {
         String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
         '-i',
         filePath,
+        '-t',
+        '15',
         '-vn',
         '-af',
         'volumedetect',
@@ -857,7 +861,7 @@ async function probeHasAudibleAudio(filePath: string): Promise<boolean> {
         'null',
         '-',
       ],
-      { timeout: SERVER_RESOURCE_PROFILE.isLowResource ? 45000 : 15000 }
+      { timeout: SERVER_RESOURCE_PROFILE.isLowResource ? 30000 : 12000 }
     );
     const maxDb = parseMaxVolumeDb(stderr);
     // Suspended mobile AudioContext / silent Opus tracks report <= -90 dB or -inf dB
@@ -2056,18 +2060,20 @@ async function startServer() {
     let vProfile = '';
     let colorTransfer = '';
     let aCodec = '';
+    let probedFormatDuration = 0;
 
     try {
       const { stdout } = await execFileAsync('ffprobe', [
         '-v',
         'error',
         '-show_entries',
-        'stream=codec_type,codec_name,pix_fmt,profile,color_transfer',
+        'format=duration:stream=codec_type,codec_name,pix_fmt,profile,color_transfer',
         '-of',
         'json',
         rawPath,
       ]);
       const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
         streams?: {
           codec_type?: string;
           codec_name?: string;
@@ -2083,6 +2089,10 @@ async function startServer() {
       vProfile = (vStream?.profile ?? '').toLowerCase();
       colorTransfer = (vStream?.color_transfer ?? '').toLowerCase();
       aCodec = (aStream?.codec_name ?? '').toLowerCase();
+      const durParsed = Number.parseFloat(parsed.format?.duration ?? '');
+      if (Number.isFinite(durParsed) && durParsed > 0) {
+        probedFormatDuration = Math.round(durParsed * 10) / 10;
+      }
     } catch {
       // Fallback to ffmpeg stream inspection below
     }
@@ -2108,16 +2118,20 @@ async function startServer() {
         : undefined;
     const ytStartSec = Math.max(0, Number(youtubeAudio?.startSec ?? 0) || 0);
 
-    // If a phone/browser capture has no audible internal audio track (silent Opus or 0 audio tracks),
-    // automatically extract and mux pure direct YouTube audio for the exact [startSec, duration] window.
-    const rawHasAudibleAudio = aCodec ? await probeHasAudibleAudio(rawPath) : false;
+    // Only run FFmpeg volumedetect when browser capture (YouTube capture or WebM) may contain a silent Opus track;
+    // regular local MP4/MOV uploads trust the ffprobe audio stream metadata directly to avoid extra CPU work.
+    const needsSilenceCheck = Boolean(aCodec) && (Boolean(ytVideoId) || ext === '.webm');
+    const rawHasAudibleAudio = needsSilenceCheck
+      ? await probeHasAudibleAudio(rawPath)
+      : Boolean(aCodec);
+
     let muxedYtAudioPath: string | null = null;
     if (!rawHasAudibleAudio && ytVideoId) {
       const ytSpanDur = Math.max(
         0,
         (Number(youtubeAudio?.endSec ?? 0) || 0) - ytStartSec
       );
-      const probedRawDur = await probeDuration(rawPath, 0);
+      const probedRawDur = probedFormatDuration || (await probeDuration(rawPath, 0));
       const targetAudioDur = Math.min(240, Math.max(probedRawDur, ytSpanDur, 15) + 2);
       muxedYtAudioPath = await extractYouTubeAudioSlice(ytVideoId, ytStartSec, targetAudioDur);
     }
@@ -2135,10 +2149,17 @@ async function startServer() {
       isStandard8Bit420,
       hasMuxedYtAudio: Boolean(muxedYtAudioPath),
     });
+    const canDirectAcceptWebm = canDirectAcceptWebmUpload({
+      ext,
+      vCodec,
+      isLowResource: SERVER_RESOURCE_PROFILE.isLowResource,
+      hasMuxedYtAudio: Boolean(muxedYtAudioPath),
+    });
     const canStreamCopyAudio = !aCodec || aCodec === 'aac' || aCodec === 'mp3';
     const uploadScaleFilter = buildUploadScaleFilter(SERVER_RESOURCE_PROFILE.maxUploadDimension);
 
-    const finalFileName = `${id}.mp4`;
+    const finalExt = canDirectAcceptWebm ? '.webm' : '.mp4';
+    const finalFileName = `${id}${finalExt}`;
     const finalPath = path.join(MEDIA_DIR, finalFileName);
     let finalHasAudio = rawHasAudibleAudio;
 
@@ -2202,6 +2223,21 @@ async function startServer() {
         if (rawPath !== finalPath && fs.existsSync(rawPath)) {
           fs.unlinkSync(rawPath);
         }
+      } else if (canDirectAcceptWebm) {
+        // Low-resource fast-accept: zero-CPU WebM stream-copy remux (writes clean cues/duration in ~50ms)
+        try {
+          await execFileAsync('ffmpeg', ['-y', '-i', rawPath, '-c', 'copy', finalPath], {
+            timeout: 60000,
+          });
+          if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+            fs.unlinkSync(rawPath);
+          }
+        } catch {
+          if (rawPath !== finalPath) {
+            fs.renameSync(rawPath, finalPath);
+          }
+        }
+        finalHasAudio = rawHasAudibleAudio;
       } else if (canStreamCopyVideo && canStreamCopyAudio) {
         // Fast zero-CPU remux with faststart (works for standard 8-bit H.264 .mp4, .mov, .m4v)
         try {
@@ -2237,7 +2273,7 @@ async function startServer() {
             fs.renameSync(rawPath, finalPath);
           }
         }
-        finalHasAudio = aCodec ? await probeHasAudibleAudio(finalPath) : false;
+        finalHasAudio = rawHasAudibleAudio;
       } else {
         // Transcode non-H.264 / HEVC / HDR / WebM / fragmented streams using RAM-safe x264 settings
         const baseVideoArgs = [
@@ -2264,6 +2300,7 @@ async function startServer() {
           'yuv420p',
           ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
         ];
+        let transcodedAudioOk = Boolean(aCodec);
         try {
           await execFileAsync(
             'ffmpeg',
@@ -2286,6 +2323,7 @@ async function startServer() {
             { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs }
           );
         } catch {
+          transcodedAudioOk = false;
           // Retry video-only if an unusual or empty mobile audio track caused audio encoder failure
           await execFileAsync(
             'ffmpeg',
@@ -2296,7 +2334,7 @@ async function startServer() {
         if (rawPath !== finalPath && fs.existsSync(rawPath)) {
           fs.unlinkSync(rawPath);
         }
-        finalHasAudio = await probeHasAudibleAudio(finalPath);
+        finalHasAudio = transcodedAudioOk && rawHasAudibleAudio;
       }
     } catch {
       throw new Error(
@@ -2328,9 +2366,15 @@ async function startServer() {
     mediaFileRegistry.set(id, finalPath);
     mediaFileRegistry.set(finalFileName, finalPath);
 
+    const canReuseDuration =
+      probedFormatDuration > 0 && !muxedYtAudioPath && (canStreamCopyVideo || canDirectAcceptWebm);
+
     let duration: number;
     let thumbnailUrl: string | undefined;
-    if (SERVER_RESOURCE_PROFILE.sequentialProbing) {
+    if (canReuseDuration) {
+      duration = probedFormatDuration;
+      thumbnailUrl = await generatePosterFrame(finalPath, id);
+    } else if (SERVER_RESOURCE_PROFILE.sequentialProbing) {
       duration = await probeDuration(finalPath);
       thumbnailUrl = await generatePosterFrame(finalPath, id);
     } else {
@@ -2373,7 +2417,7 @@ async function startServer() {
   app.post(
     '/api/upload/chunk',
     express.raw({ type: 'application/octet-stream', limit: '10mb' }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const uploadId = path.basename(String(req.query.uploadId ?? ''));
         const rawPath = resolveUploadRawPath(uploadId);
@@ -2401,15 +2445,15 @@ async function startServer() {
             ? Number.parseInt(offsetRaw, 10)
             : null;
         if (offset !== null && Number.isSafeInteger(offset) && offset >= 0 && offset <= 500 * 1024 * 1024) {
-          // Idempotent positional write: retrying a dropped mobile chunk never duplicates bytes
-          const fd = fs.openSync(rawPath, 'r+');
+          // Non-blocking idempotent positional write: supports parallel chunks & retries without blocking Node's event loop
+          const fh = await fs.promises.open(rawPath, 'r+');
           try {
-            fs.writeSync(fd, buf, 0, buf.length, offset);
+            await fh.write(buf, 0, buf.length, offset);
           } finally {
-            fs.closeSync(fd);
+            await fh.close();
           }
         } else {
-          fs.appendFileSync(rawPath, buf);
+          await fs.promises.appendFile(rawPath, buf);
         }
         res.json({ ok: true, bytes: buf.length });
       } catch (err) {
@@ -3614,6 +3658,75 @@ async function startServer() {
     const dims = computeExportDimensions(platform, quality);
     const scaleFilter = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`;
 
+    // Probe the browser-captured export stream once to unlock zero-CPU video stream-copy
+    // whenever the browser's hardware MediaRecorder already encoded H.264 MP4 at exact target dimensions.
+    let inVCodec = '';
+    let inPixFmt = '';
+    let inVProfile = '';
+    let inColorTransfer = '';
+    let inWidth = 0;
+    let inHeight = 0;
+    let inACodec = '';
+    try {
+      const { stdout } = await execFileAsync('ffprobe', [
+        '-v',
+        'error',
+        '-show_entries',
+        'stream=codec_type,codec_name,pix_fmt,profile,color_transfer,width,height',
+        '-of',
+        'json',
+        inPath,
+      ]);
+      const parsed = JSON.parse(stdout) as {
+        streams?: {
+          codec_type?: string;
+          codec_name?: string;
+          pix_fmt?: string;
+          profile?: string;
+          color_transfer?: string;
+          width?: number;
+          height?: number;
+        }[];
+      };
+      const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+      const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+      inVCodec = (vStream?.codec_name ?? '').toLowerCase();
+      inPixFmt = (vStream?.pix_fmt ?? '').toLowerCase();
+      inVProfile = (vStream?.profile ?? '').toLowerCase();
+      inColorTransfer = (vStream?.color_transfer ?? '').toLowerCase();
+      inWidth = Number(vStream?.width ?? 0) || 0;
+      inHeight = Number(vStream?.height ?? 0) || 0;
+      inACodec = (aStream?.codec_name ?? '').toLowerCase();
+    } catch {
+      // Proceed with safe software transcode fallback
+    }
+
+    const isInputStandard8Bit420 =
+      Boolean(inVCodec) &&
+      inPixFmt === 'yuv420p' &&
+      !inVProfile.includes('10') &&
+      !inColorTransfer.includes('arib') &&
+      !inColorTransfer.includes('smpte2084');
+
+    const canCopyExportVideo = canStreamCopyExportVideo({
+      safeExt,
+      vCodec: inVCodec,
+      isStandard8Bit420: isInputStandard8Bit420,
+      inputWidth: inWidth,
+      inputHeight: inHeight,
+      targetWidth: dims.width,
+      targetHeight: dims.height,
+    });
+
+    const needsScale = inWidth !== dims.width || inHeight !== dims.height;
+    const effectiveVf = canCopyExportVideo
+      ? null
+      : needsScale
+      ? scaleFilter
+      : inPixFmt === 'yuv420p'
+      ? null
+      : 'format=yuv420p';
+
     let externalAudioPath: string | null = null;
     let externalBaseOffsetSec = 0;
 
@@ -3651,67 +3764,92 @@ async function startServer() {
           })
         : null;
 
-    const webmHasAudibleAudio = !audioGraph ? await probeHasAudibleAudio(inPath) : false;
+    const webmHasAudibleAudio =
+      !audioGraph && Boolean(inACodec) ? await probeHasAudibleAudio(inPath) : false;
     const audioStatus: 'included' | 'missing' =
       audioGraph || webmHasAudibleAudio ? 'included' : 'missing';
 
-    const videoCodecArgs =
-      safeExt === 'webm'
-        ? [
-            '-r',
-            String(fps),
-            '-c:v',
-            'libvpx',
-            '-b:v',
-            dims.bitrate,
-            '-deadline',
-            'realtime',
-            '-cpu-used',
-            SERVER_RESOURCE_PROFILE.isLowResource ? '8' : '4',
-            '-threads',
-            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-          ]
-        : [
-            '-r',
-            String(fps),
-            '-c:v',
-            'libx264',
-            '-preset',
-            SERVER_RESOURCE_PROFILE.x264Preset,
-            '-crf',
-            quality === '1080p' ? '20' : '23',
-            '-pix_fmt',
-            'yuv420p',
-            ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
-          ];
+    const videoCodecArgs = canCopyExportVideo
+      ? ['-c:v', 'copy']
+      : safeExt === 'webm'
+      ? [
+          '-r',
+          String(fps),
+          '-c:v',
+          'libvpx',
+          '-b:v',
+          dims.bitrate,
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          SERVER_RESOURCE_PROFILE.isLowResource ? '8' : '4',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+        ]
+      : [
+          '-r',
+          String(fps),
+          '-c:v',
+          'libx264',
+          '-preset',
+          SERVER_RESOURCE_PROFILE.x264Preset,
+          '-crf',
+          SERVER_RESOURCE_PROFILE.isLowResource ? '23' : quality === '1080p' ? '20' : '23',
+          '-pix_fmt',
+          'yuv420p',
+          ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+        ];
 
-    const audioCodecArgs =
-      safeExt === 'webm'
-        ? ['-c:a', 'libvorbis', '-ar', '44100', '-ac', '2']
-        : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '160k'];
+    const canCopyInAudio = !audioGraph && safeExt !== 'webm' && inACodec === 'aac';
+    const audioCodecArgs = canCopyInAudio
+      ? ['-c:a', 'copy']
+      : safeExt === 'webm'
+      ? ['-c:a', 'libvorbis', '-ar', '44100', '-ac', '2']
+      : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '160k'];
 
     let args: string[];
     if (externalAudioPath && audioGraph) {
-      args = [
-        '-y',
-        '-threads',
-        String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-        '-i',
-        inPath,
-        '-i',
-        externalAudioPath,
-        '-filter_complex',
-        `[0:v]${scaleFilter}[vout];${audioGraph.filterComplex}`,
-        '-map',
-        '[vout]',
-        '-map',
-        audioGraph.outputLabel,
-        ...videoCodecArgs,
-        ...audioCodecArgs,
-        '-shortest',
-        ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
-        outPath,
-      ];
+      args = effectiveVf
+        ? [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-i',
+            inPath,
+            '-i',
+            externalAudioPath,
+            '-filter_complex',
+            `[0:v]${effectiveVf}[vout];${audioGraph.filterComplex}`,
+            '-map',
+            '[vout]',
+            '-map',
+            audioGraph.outputLabel,
+            ...videoCodecArgs,
+            ...audioCodecArgs,
+            '-shortest',
+            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            outPath,
+          ]
+        : [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-i',
+            inPath,
+            '-i',
+            externalAudioPath,
+            '-filter_complex',
+            audioGraph.filterComplex,
+            '-map',
+            '0:v:0',
+            '-map',
+            audioGraph.outputLabel,
+            ...videoCodecArgs,
+            ...audioCodecArgs,
+            '-shortest',
+            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
+            outPath,
+          ];
     } else if (webmHasAudibleAudio) {
       args = [
         '-y',
@@ -3719,8 +3857,7 @@ async function startServer() {
         String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
         '-i',
         inPath,
-        '-vf',
-        scaleFilter,
+        ...(effectiveVf ? ['-vf', effectiveVf] : []),
         '-map',
         '0:v:0',
         '-map',
@@ -3737,8 +3874,7 @@ async function startServer() {
         String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
         '-i',
         inPath,
-        '-vf',
-        scaleFilter,
+        ...(effectiveVf ? ['-vf', effectiveVf] : []),
         '-map',
         '0:v:0',
         ...videoCodecArgs,
@@ -3760,7 +3896,7 @@ async function startServer() {
     return { audioStatus, mime };
   }
 
-  // Transcode canvas-rendered WebM stream from client into MP4 / WebM / MOV via FFmpeg
+  // Transcode or stream-copy canvas-rendered stream from client into MP4 / WebM / MOV via FFmpeg
   // and mux authoritative synchronized audio from the server source file or YouTube audio slice
   app.post(
     '/api/export',
@@ -3778,14 +3914,18 @@ async function startServer() {
           : undefined
       );
 
+      const uploadedRawPath = uploadId ? resolveUploadRawPath(uploadId) : null;
+      const uploadedExt = uploadedRawPath ? path.extname(uploadedRawPath).toLowerCase() : '';
+      const bodyIsMp4 = String(req.headers['content-type'] ?? '').toLowerCase().includes('mp4');
+      const inExt = uploadedExt === '.mp4' || (!uploadedRawPath && bodyIsMp4) ? '.mp4' : '.webm';
+
       const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const inPath = path.join(EXPORT_DIR, `in-${stamp}.webm`);
+      const inPath = path.join(EXPORT_DIR, `in-${stamp}${inExt}`);
       const safeExt: 'mp4' | 'webm' | 'mov' =
         format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
       const outPath = path.join(EXPORT_DIR, `klipstudio-${stamp}.${safeExt}`);
       const downloadName = `klipstudio-${platform}-${quality}.${safeExt}`;
 
-      const uploadedRawPath = uploadId ? resolveUploadRawPath(uploadId) : null;
       const inputBuf = req.body as Buffer;
 
       if (uploadedRawPath && fs.existsSync(uploadedRawPath) && fs.statSync(uploadedRawPath).size >= 100) {
