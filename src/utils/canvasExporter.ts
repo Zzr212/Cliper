@@ -1216,6 +1216,7 @@ export async function exportClipWithSubtitles(params: {
 
       let gainNode: GainNode | null = null;
       let audioDest: MediaStreamAudioDestinationNode | null = null;
+      let prebakedOutroBuf: AudioBuffer | null = null;
       if (hasSourceAudio !== false || outroSoundSec > 0) {
         try {
           if (!audioCtx && typeof AudioContext !== 'undefined') {
@@ -1231,6 +1232,10 @@ export async function exportClipWithSubtitles(params: {
               gainNode = audioCtx.createGain();
               srcNode.connect(gainNode);
               gainNode.connect(audioDest);
+            }
+            if (outroSoundSec > 0) {
+              // Pre-synthesize End Scene audio BEFORE MediaRecorder starts so the transition has 0ms freeze
+              prebakedOutroBuf = createOutroAudioBuffer(audioCtx);
             }
             for (const track of audioDest.stream.getAudioTracks()) {
               canvasStream.addTrack(track);
@@ -1307,6 +1312,10 @@ export async function exportClipWithSubtitles(params: {
           video.pause();
           if (gainNode) gainNode.gain.value = 0;
           video.volume = 0;
+
+          // Paint frame 0 cleanly BEFORE resuming/starting recorder so no stale video frame leaks into outro
+          drawOutroFrameOnCanvas(ctx, renderW, renderH, 0);
+
           if (!recorderStarted) {
             recorder.start(200);
             recorderStarted = true;
@@ -1324,7 +1333,7 @@ export async function exportClipWithSubtitles(params: {
               if (audioCtx.state === 'suspended') {
                 await audioCtx.resume().catch(() => {});
               }
-              const outroBuf = createOutroAudioBuffer(audioCtx);
+              const outroBuf = prebakedOutroBuf ?? createOutroAudioBuffer(audioCtx);
               outroSrcNode = audioCtx.createBufferSource();
               outroSrcNode.buffer = outroBuf;
               const outroGain = audioCtx.createGain();
@@ -1339,8 +1348,16 @@ export async function exportClipWithSubtitles(params: {
           await new Promise<void>((resolve, reject) => {
             const outroStartedAt = performance.now();
             let outroRaf = 0;
+            let fallbackTimer = 0;
+            let settled = false;
+            let lastPaintedMs = 0;
+
             const stopOutroLoop = () => {
               cancelAnimationFrame(outroRaf);
+              if (fallbackTimer) {
+                window.clearInterval(fallbackTimer);
+                fallbackTimer = 0;
+              }
               try {
                 outroSrcNode?.stop();
               } catch {
@@ -1348,33 +1365,59 @@ export async function exportClipWithSubtitles(params: {
               }
             };
             const onAbortOutro = () => {
+              if (settled) return;
+              settled = true;
               stopOutroLoop();
               reject(createAbortError('Export canceled.'));
             };
             signal?.addEventListener('abort', onAbortOutro, { once: true });
-            const renderOutroFrame = () => {
+
+            const stepOutroFrame = () => {
+              if (settled) return;
               if (signal?.aborted) {
                 onAbortOutro();
                 return;
               }
-              const localSec = (performance.now() - outroStartedAt) / 1000;
-              drawOutroFrameOnCanvas(ctx, renderW, renderH, localSec);
-              const timelineT = Math.min(totalTimelineDuration, span.timelineStart + localSec);
+              const nowMs = performance.now();
+              const localSec = Math.max(0, (nowMs - outroStartedAt) / 1000);
+              const clampedSec = Math.min(outroDur, localSec);
+              drawOutroFrameOnCanvas(ctx, renderW, renderH, clampedSec);
+              lastPaintedMs = nowMs;
+
+              const timelineT = Math.min(totalTimelineDuration, span.timelineStart + clampedSec);
               const pct = Math.min(71, Math.round(10 + (timelineT / totalTimelineDuration) * 60));
               onProgress({
                 phase: 'rendering',
                 progressPct: pct,
-                message: `Rendering End Scene (${Math.min(outroDur, localSec).toFixed(1)}s / ${outroDur.toFixed(1)}s)...`,
+                message: `Rendering End Scene (${clampedSec.toFixed(1)}s / ${outroDur.toFixed(1)}s)...`,
               });
+
               if (localSec >= outroDur) {
+                settled = true;
                 signal?.removeEventListener('abort', onAbortOutro);
                 stopOutroLoop();
                 resolve();
                 return;
               }
-              outroRaf = requestAnimationFrame(renderOutroFrame);
             };
-            outroRaf = requestAnimationFrame(renderOutroFrame);
+
+            const renderOutroRaf = () => {
+              stepOutroFrame();
+              if (!settled) {
+                outroRaf = requestAnimationFrame(renderOutroRaf);
+              }
+            };
+
+            // Safety interval guarantees End Scene keeps painting & completes even if rAF slows on mobile
+            const frameIntervalMs = Math.max(16, Math.round(1000 / Math.min(30, settings.fps || 30)));
+            fallbackTimer = window.setInterval(() => {
+              if (settled) return;
+              if (performance.now() - lastPaintedMs >= frameIntervalMs * 1.2) {
+                stepOutroFrame();
+              }
+            }, frameIntervalMs);
+
+            outroRaf = requestAnimationFrame(renderOutroRaf);
           });
           continue;
         }

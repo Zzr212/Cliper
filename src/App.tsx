@@ -126,7 +126,6 @@ export default function App() {
   const [pendingAuthAction, setPendingAuthAction] = useState<PendingAuthAction | null>(null);
   const [autoOpenFilePickerSignal, setAutoOpenFilePickerSignal] = useState(0);
 
-  const [samples, setSamples] = useState<SampleClip[]>([]);
   const [source, setSource] = useState<VideoSource | null>(null);
   const [readySource, setReadySource] = useState<VideoSource | null>(null);
   const [ytCaptureTarget, setYtCaptureTarget] = useState<YouTubeCaptureTarget | null>(null);
@@ -484,16 +483,15 @@ export default function App() {
       }
     }
 
-    fetch('/api/samples')
-      .then((r) => r.json())
-      .then((data: { samples?: SampleClip[] }) => {
-        if (!active || !data.samples) return;
-        setSamples(data.samples);
-        if (!ytParam && params.get('autostart') === '1' && data.samples.length > 0) {
+    if (!ytParam && params.get('autostart') === '1') {
+      fetch('/api/samples')
+        .then((r) => r.json())
+        .then((data: { samples?: SampleClip[] }) => {
+          if (!active || !data.samples || data.samples.length === 0) return;
           void handleLoadSample(data.samples[0]);
-        }
-      })
-      .catch(() => {});
+        })
+        .catch(() => {});
+    }
     return () => {
       active = false;
     };
@@ -1333,6 +1331,23 @@ export default function App() {
 
     try {
       const endpoint = useAiEngine ? '/api/captions/generate' : '/api/captions/local-detect';
+      const activeVideoClips = timelineClips
+        .filter((c) => c.kind !== 'outro')
+        .map((c) => ({
+          kind: c.kind ?? 'video',
+          sourceStart: c.sourceStart,
+          sourceEnd: c.sourceEnd,
+          speed: c.speed,
+          muted: c.muted,
+        }));
+      const captionStart =
+        activeVideoClips.length > 0
+          ? Math.min(...activeVideoClips.map((c) => c.sourceStart))
+          : timeRange.start;
+      const captionEnd =
+        activeVideoClips.length > 0
+          ? Math.max(...activeVideoClips.map((c) => c.sourceEnd))
+          : timeRange.end;
       const payload = useAiEngine
         ? {
             videoId: source.id,
@@ -1340,8 +1355,10 @@ export default function App() {
             title: source.title,
             youtubeId: source.youtubeId,
             clipStartOffset: source.clipStartOffset ?? 0,
-            startTime: timeRange.start,
-            endTime: timeRange.end,
+            startTime: captionStart,
+            endTime: captionEnd,
+            timelineClips: activeVideoClips,
+            masterSpeed: videoEdit.speed || 1,
             pace: opts.pace,
             language: opts.language ?? 'auto',
             transcriptHint: source.transcriptHint,
@@ -1351,8 +1368,10 @@ export default function App() {
             videoId: source.id,
             youtubeId: source.youtubeId,
             clipStartOffset: source.clipStartOffset ?? 0,
-            startTime: timeRange.start,
-            endTime: timeRange.end,
+            startTime: captionStart,
+            endTime: captionEnd,
+            timelineClips: activeVideoClips,
+            masterSpeed: videoEdit.speed || 1,
             pace: opts.pace,
             language: opts.language ?? 'auto',
             scriptText: opts.scriptText,
@@ -1831,8 +1850,6 @@ export default function App() {
           onEnterStudio={handleEnterStudio}
           onResetUpload={handleResetUpload}
           onCancelUpload={handleCancelUpload}
-          samples={samples}
-          onLoadSample={handleLoadSample}
           syncingYtAudio={syncingYtAudio}
           onSyncYouTubeAudio={() => void handleRequestSyncYouTubeAudio()}
           authUser={authUser}

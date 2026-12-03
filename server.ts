@@ -47,6 +47,13 @@ import {
   type ExportAudioClipSpec,
 } from './src/utils/exportAudio';
 import {
+  buildCaptionPcmFilterComplex,
+  normalizeCaptionTimelineClips,
+  remapSourceCaptionsToTimeline,
+  type CaptionTimelineClipInput,
+  type NormalizedCaptionSpan,
+} from './src/utils/captionTimelineMap';
+import {
   classifyYouTubeAuthState,
   isValidOAuthTokens,
   normalizeCookieInput,
@@ -312,15 +319,35 @@ async function extractPcm16kMono(
   mediaPath: string,
   start: number,
   end: number,
-  useSpeechFilter = true
+  useSpeechFilter = true,
+  timelineSpans?: NormalizedCaptionSpan[]
 ): Promise<{ samples: Float32Array; rmsFrames: number[]; overallRms: number }> {
   const pcmPath = path.join(WORK_DIR, `pcm-${Date.now()}-${Math.floor(Math.random() * 10000)}.f32`);
   const safeStart = Math.max(0, start);
   const safeSpan = Math.max(0.5, end - safeStart);
-  try {
-    await execFileAsync(
-      'ffmpeg',
-      [
+  const hasSpans = Array.isArray(timelineSpans) && timelineSpans.length > 0;
+  const ffmpegArgs = hasSpans
+    ? [
+        '-y',
+        '-i',
+        mediaPath,
+        '-filter_complex',
+        buildCaptionPcmFilterComplex(
+          timelineSpans,
+          useSpeechFilter ? SPEECH_AUDIO_FILTER : undefined
+        ),
+        '-map',
+        '[aout]',
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-f',
+        'f32le',
+        pcmPath,
+      ]
+    : [
         '-y',
         '-i',
         mediaPath,
@@ -336,9 +363,9 @@ async function extractPcm16kMono(
         '-f',
         'f32le',
         pcmPath,
-      ],
-      { timeout: 45000 }
-    );
+      ];
+  try {
+    await execFileAsync('ffmpeg', ffmpegArgs, { timeout: 45000 });
 
     if (!fs.existsSync(pcmPath)) {
       return { samples: new Float32Array(0), rmsFrames: [], overallRms: 0 };
@@ -471,9 +498,16 @@ async function transcribeWithLocalWhisper(params: {
   end: number;
   language?: string;
   pace: 'short' | 'medium' | 'sentence';
+  timelineSpans?: NormalizedCaptionSpan[];
 }): Promise<{ segments: CaptionSegment[]; detectedLanguage?: string }> {
-  const { mediaPath, start, end, language, pace } = params;
-  const { samples, rmsFrames, overallRms } = await extractPcm16kMono(mediaPath, start, end, true);
+  const { mediaPath, start, end, language, pace, timelineSpans } = params;
+  const { samples, rmsFrames, overallRms } = await extractPcm16kMono(
+    mediaPath,
+    start,
+    end,
+    true,
+    timelineSpans
+  );
   if (samples.length < 400 || overallRms < 0.0025) {
     return { segments: [] };
   }
@@ -3772,6 +3806,8 @@ async function startServer() {
     language?: string;
     scriptText?: string;
     transcriptHint?: CaptionSegment[];
+    timelineClips?: CaptionTimelineClipInput[];
+    masterSpeed?: number;
   }): Promise<{
     segments: CaptionSegment[];
     intervals: { start: number; end: number }[];
@@ -3790,13 +3826,19 @@ async function startServer() {
       language = 'auto',
       scriptText = '',
       transcriptHint = [],
+      timelineClips,
+      masterSpeed = 1,
     } = params;
+
+    const timeline = normalizeCaptionTimelineClips(timelineClips, masterSpeed, start, end);
+    const tlStart = 0;
+    const tlEnd = timeline.totalTimelineDuration;
 
     const { mediaPath, audioPath, hasAudio } = await resolveCaptionsAudioSource({
       videoId,
       youtubeId,
       clipStartOffset,
-      end,
+      end: Math.max(end, timeline.maxSourceEnd),
     });
 
     const trimmedScript = scriptText.trim();
@@ -3809,12 +3851,11 @@ async function startServer() {
             [
               '-i',
               audioPath,
-              ...(start > 0 ? ['-ss', start.toFixed(3)] : []),
-              '-t',
-              Math.max(0.5, end - start).toFixed(3),
+              '-filter_complex',
+              buildCaptionPcmFilterComplex(timeline.spans, 'silencedetect=noise=-32dB:d=0.35'),
+              '-map',
+              '[aout]',
               '-vn',
-              '-af',
-              'silencedetect=noise=-32dB:d=0.35',
               '-f',
               'null',
               '-',
@@ -3829,7 +3870,7 @@ async function startServer() {
               : '';
         }
       }
-      const intervals = parseSilenceDetectOutput(silenceStderr, start, end);
+      const intervals = parseSilenceDetectOutput(silenceStderr, tlStart, tlEnd);
       return {
         segments: alignScriptToIntervals(trimmedScript, intervals, pace),
         intervals,
@@ -3840,20 +3881,20 @@ async function startServer() {
 
     const sampleMatch = SAMPLE_CLIPS.find((s) => s.id === videoId);
     if (sampleMatch) {
-      const fullText = sampleMatch.script
-        .filter((l) => l.end >= start && l.start <= end)
-        .map((l) => l.text)
-        .join(' ');
-      const sampleIntervals = sampleMatch.script
-        .filter((l) => l.end >= start && l.start <= end)
-        .map((l) => ({
-          start: Math.max(start, l.start),
-          end: Math.min(end, l.end),
-        }));
+      const sampleSourceSegs: CaptionSegment[] = sampleMatch.script.map((l, idx) => ({
+        id: `sample-${idx}`,
+        start: l.start,
+        end: l.end,
+        text: l.text,
+        words: distributeWordTimings(l.text, l.start, l.end),
+      }));
+      const mappedSample = remapSourceCaptionsToTimeline(sampleSourceSegs, timeline.spans);
+      const sampleIntervals = mappedSample.map((l) => ({ start: l.start, end: l.end }));
+      const fullText = mappedSample.map((l) => l.text).join(' ');
       return {
         segments: alignScriptToIntervals(
           fullText || sampleMatch.script.map((l) => l.text).join(' '),
-          sampleIntervals,
+          sampleIntervals.length > 0 ? sampleIntervals : [{ start: tlStart, end: tlEnd }],
           pace
         ),
         intervals: sampleIntervals,
@@ -3864,7 +3905,12 @@ async function startServer() {
 
     // 1. Try embedded subtitle stream in the uploaded video file (if present)
     if (mediaPath) {
-      const embedded = await extractEmbeddedSubtitles(mediaPath, start, end);
+      const embeddedRaw = await extractEmbeddedSubtitles(
+        mediaPath,
+        timeline.minSourceStart,
+        timeline.maxSourceEnd
+      );
+      const embedded = remapSourceCaptionsToTimeline(embeddedRaw, timeline.spans);
       if (embedded.length > 0) {
         return {
           segments: embedded,
@@ -3875,14 +3921,15 @@ async function startServer() {
       }
     }
 
-    // 2. Real 100% Local Whisper Small ONNX speech-to-text from video OR extracted YouTube audio
+    // 2. Real 100% Local Whisper Small ONNX speech-to-text from edited timeline clips ONLY
     if (audioPath && hasAudio) {
       const transcribed = await transcribeWithLocalWhisper({
         mediaPath: audioPath,
-        start,
-        end,
+        start: tlStart,
+        end: tlEnd,
         language,
         pace,
+        timelineSpans: timeline.spans,
       });
       if (transcribed.segments.length > 0) {
         return {
@@ -3904,32 +3951,31 @@ async function startServer() {
       };
     }
 
-    // 3. Fallback: YouTube transcript hint if audio download wasn't possible
-    let clippedHint = Array.isArray(transcriptHint)
-      ? transcriptHint.filter((s) => s.end >= start && s.start <= end)
-      : [];
-    if (clippedHint.length === 0 && youtubeId) {
+    // 3. Fallback: YouTube transcript hint remapped strictly onto edited timeline clips
+    let sourceHint: CaptionSegment[] = Array.isArray(transcriptHint) ? transcriptHint : [];
+    if (sourceHint.length === 0 && youtubeId) {
       const fetchedHint = await extractYouTubeTranscriptHint(
         youtubeId,
-        clipStartOffset + start,
-        clipStartOffset + end
+        clipStartOffset + timeline.minSourceStart,
+        clipStartOffset + timeline.maxSourceEnd
       );
-      clippedHint = fetchedHint.map((s) => ({
+      sourceHint = fetchedHint.map((s) => ({
         ...s,
-        start: Math.round((s.start + start) * 100) / 100,
-        end: Math.round((s.end + start) * 100) / 100,
+        start: Math.round((s.start + timeline.minSourceStart) * 100) / 100,
+        end: Math.round((s.end + timeline.minSourceStart) * 100) / 100,
         words: s.words.map((w) => ({
           ...w,
-          start: Math.round((w.start + start) * 100) / 100,
-          end: Math.round((w.end + start) * 100) / 100,
+          start: Math.round((w.start + timeline.minSourceStart) * 100) / 100,
+          end: Math.round((w.end + timeline.minSourceStart) * 100) / 100,
         })),
       }));
     }
-    if (clippedHint.length > 0) {
-      const hintText = clippedHint.map((s) => s.text).join(' ');
-      const hintIntervals = clippedHint.map((s) => ({
-        start: Math.max(start, s.start),
-        end: Math.min(end, s.end),
+    const remappedHint = remapSourceCaptionsToTimeline(sourceHint, timeline.spans);
+    if (remappedHint.length > 0) {
+      const hintText = remappedHint.map((s) => s.text).join(' ');
+      const hintIntervals = remappedHint.map((s) => ({
+        start: Math.max(tlStart, s.start),
+        end: Math.min(tlEnd, s.end),
       }));
       return {
         segments: alignScriptToIntervals(hintText, hintIntervals, pace),
@@ -3961,6 +4007,8 @@ async function startServer() {
         language = 'auto',
         scriptText = '',
         transcriptHint = [],
+        timelineClips,
+        masterSpeed = 1,
       } = req.body as {
         videoId: string;
         youtubeId?: string;
@@ -3971,6 +4019,8 @@ async function startServer() {
         language?: string;
         scriptText?: string;
         transcriptHint?: CaptionSegment[];
+        timelineClips?: CaptionTimelineClipInput[];
+        masterSpeed?: number;
       };
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 1, Number(endTime) || start + 10);
@@ -3985,6 +4035,8 @@ async function startServer() {
         language,
         scriptText,
         transcriptHint,
+        timelineClips,
+        masterSpeed: Number(masterSpeed) || 1,
       });
       if (result.error && result.segments.length === 0) {
         res.status(422).json(result);
@@ -4009,6 +4061,8 @@ async function startServer() {
         pace = 'short',
         transcriptHint = [],
         groqApiKey: bodyGroqKey,
+        timelineClips,
+        masterSpeed = 1,
       } = req.body as {
         videoId: string;
         kind?: string;
@@ -4021,6 +4075,8 @@ async function startServer() {
         pace?: 'short' | 'medium' | 'sentence';
         transcriptHint?: CaptionSegment[];
         groqApiKey?: string;
+        timelineClips?: CaptionTimelineClipInput[];
+        masterSpeed?: number;
       };
 
       const headerGroqKey =
@@ -4041,24 +4097,32 @@ async function startServer() {
 
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 1, Number(endTime) || start + 10);
+      const timeline = normalizeCaptionTimelineClips(
+        timelineClips,
+        Number(masterSpeed) || 1,
+        start,
+        end
+      );
+      const tlStart = 0;
+      const tlEnd = timeline.totalTimelineDuration;
       const normLang = normalizeCaptionLanguageParam(language);
 
       const sampleMatch = SAMPLE_CLIPS.find((s) => s.id === videoId);
       if (sampleMatch) {
-        const fullText = sampleMatch.script
-          .filter((l) => l.end >= start && l.start <= end)
-          .map((l) => l.text)
-          .join(' ');
-        const sampleIntervals = sampleMatch.script
-          .filter((l) => l.end >= start && l.start <= end)
-          .map((l) => ({
-            start: Math.max(start, l.start),
-            end: Math.min(end, l.end),
-          }));
+        const sampleSourceSegs: CaptionSegment[] = sampleMatch.script.map((l, idx) => ({
+          id: `sample-${idx}`,
+          start: l.start,
+          end: l.end,
+          text: l.text,
+          words: distributeWordTimings(l.text, l.start, l.end),
+        }));
+        const mappedSample = remapSourceCaptionsToTimeline(sampleSourceSegs, timeline.spans);
+        const sampleIntervals = mappedSample.map((l) => ({ start: l.start, end: l.end }));
+        const fullText = mappedSample.map((l) => l.text).join(' ');
         res.json({
           segments: alignScriptToIntervals(
             fullText || sampleMatch.script.map((l) => l.text).join(' '),
-            sampleIntervals,
+            sampleIntervals.length > 0 ? sampleIntervals : [{ start: tlStart, end: tlEnd }],
             pace
           ),
           mode: 'groq-sample-sync',
@@ -4072,19 +4136,25 @@ async function startServer() {
         videoId,
         youtubeId,
         clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
-        end,
+        end: Math.max(end, timeline.maxSourceEnd),
       });
 
       if (audioPath && hasAudio) {
-        const { samples, rmsFrames, overallRms } = await extractPcm16kMono(audioPath, start, end, true);
+        const { samples, rmsFrames, overallRms } = await extractPcm16kMono(
+          audioPath,
+          tlStart,
+          tlEnd,
+          true,
+          timeline.spans
+        );
         if (samples.length >= 400 && overallRms >= 0.0025) {
-          const speechWindows = splitAudioIntoSpeechWindows(rmsFrames, start, end, 0.05, 18, 9, 22)
+          const speechWindows = splitAudioIntoSpeechWindows(rmsFrames, tlStart, tlEnd, 0.05, 18, 9, 22)
             .filter((w) => w.hasSpeech);
 
           const effectiveWindows =
             speechWindows.length > 0
               ? speechWindows
-              : [{ start, end: Math.min(end, start + 22), hasSpeech: true }];
+              : [{ start: tlStart, end: Math.min(tlEnd, tlStart + 22), hasSpeech: true }];
 
           let resolvedIso = normLang.isoCode;
           let resolvedLabel = normLang.displayLabel;
@@ -4092,8 +4162,8 @@ async function startServer() {
 
           const runGroqWindow = async (winIdx: number, langOverride?: string) => {
             const win = effectiveWindows[winIdx];
-            const sIdx = Math.max(0, Math.floor((win.start - start) * 16000));
-            const eIdx = Math.min(samples.length, Math.ceil((win.end - start) * 16000));
+            const sIdx = Math.max(0, Math.floor((win.start - tlStart) * 16000));
+            const eIdx = Math.min(samples.length, Math.ceil((win.end - tlStart) * 16000));
             if (eIdx - sIdx < 1600) return { segments: [] as CaptionSegment[] };
 
             const wavBuffer = encodePcm16MonoWav(samples, sIdx, eIdx, 16000);
@@ -4105,7 +4175,7 @@ async function startServer() {
               language: langOverride,
               pace,
               rmsFrames,
-              clipStart: start,
+              clipStart: tlStart,
             });
           };
 
@@ -4115,7 +4185,7 @@ async function startServer() {
           let firstDoneIdx = -1;
           if (normLang.isAuto) {
             const langWindows = selectLanguageDetectionWindows(samples, 16000, 16, 1);
-            firstDoneIdx = pickBestLanguageWindowIndex(effectiveWindows, langWindows[0], start);
+            firstDoneIdx = pickBestLanguageWindowIndex(effectiveWindows, langWindows[0], tlStart);
             const firstRes = await runGroqWindow(firstDoneIdx, 'auto');
             chunkResults[firstDoneIdx] = firstRes.segments;
             if (firstRes.detectedIso) resolvedIso = firstRes.detectedIso;
@@ -4151,8 +4221,8 @@ async function startServer() {
               for (const seg of splitCaptionSegmentByPace(rawSeg, pace)) {
                 const prev = mergedSegments[mergedSegments.length - 1];
                 const s = prev ? Math.max(seg.start, prev.end) : seg.start;
-                if (s >= end - 0.05) continue;
-                const e = Math.max(s + 0.2, Math.min(end, seg.end));
+                if (s >= tlEnd - 0.05) continue;
+                const e = Math.max(s + 0.2, Math.min(tlEnd, seg.end));
                 mergedSegments.push({
                   id: `groq-${mergedSegments.length + 1}-${Math.round(s * 100)}`,
                   start: Math.round(s * 100) / 100,
@@ -4198,33 +4268,32 @@ async function startServer() {
         }
       }
 
-      // Transcript hint fallback if YouTube audio could not be downloaded
-      let clippedHint = Array.isArray(transcriptHint)
-        ? transcriptHint.filter((s) => s.end >= start && s.start <= end)
-        : [];
-      if (clippedHint.length === 0 && youtubeId) {
+      // Transcript hint fallback remapped strictly onto edited timeline clips
+      let sourceHint: CaptionSegment[] = Array.isArray(transcriptHint) ? transcriptHint : [];
+      if (sourceHint.length === 0 && youtubeId) {
         const cleanOffset = Math.max(0, Number(clipStartOffset) || 0);
         const fetchedHint = await extractYouTubeTranscriptHint(
           youtubeId,
-          cleanOffset + start,
-          cleanOffset + end
+          cleanOffset + timeline.minSourceStart,
+          cleanOffset + timeline.maxSourceEnd
         );
-        clippedHint = fetchedHint.map((s) => ({
+        sourceHint = fetchedHint.map((s) => ({
           ...s,
-          start: Math.round((s.start + start) * 100) / 100,
-          end: Math.round((s.end + start) * 100) / 100,
+          start: Math.round((s.start + timeline.minSourceStart) * 100) / 100,
+          end: Math.round((s.end + timeline.minSourceStart) * 100) / 100,
           words: s.words.map((w) => ({
             ...w,
-            start: Math.round((w.start + start) * 100) / 100,
-            end: Math.round((w.end + start) * 100) / 100,
+            start: Math.round((w.start + timeline.minSourceStart) * 100) / 100,
+            end: Math.round((w.end + timeline.minSourceStart) * 100) / 100,
           })),
         }));
       }
-      if (clippedHint.length > 0) {
-        const hintText = clippedHint.map((s) => s.text).join(' ');
-        const hintIntervals = clippedHint.map((s) => ({
-          start: Math.max(start, s.start),
-          end: Math.min(end, s.end),
+      const remappedHint = remapSourceCaptionsToTimeline(sourceHint, timeline.spans);
+      if (remappedHint.length > 0) {
+        const hintText = remappedHint.map((s) => s.text).join(' ');
+        const hintIntervals = remappedHint.map((s) => ({
+          start: Math.max(tlStart, s.start),
+          end: Math.min(tlEnd, s.end),
         }));
         res.json({
           segments: alignScriptToIntervals(hintText, hintIntervals, pace),
