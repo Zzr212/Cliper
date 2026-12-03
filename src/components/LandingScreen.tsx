@@ -66,9 +66,10 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       phase === 'idle'
     ) {
       lastPickerSignalRef.current = autoOpenFilePickerSignal;
-      window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
         fileInputRef.current?.click();
       }, 120);
+      return () => window.clearTimeout(timer);
     }
   }, [autoOpenFilePickerSignal, phase]);
 

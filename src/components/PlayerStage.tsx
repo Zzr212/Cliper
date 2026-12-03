@@ -100,6 +100,21 @@ const OverlayVideoElement: React.FC<OverlayVideoItemProps> = ({
     }
   }, [clip.muted, clip.sourceOffset, clip.start, currentTime, isPlaying, globalMuted]);
 
+  useEffect(() => {
+    const v = vidRef.current;
+    return () => {
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+    };
+  }, []);
+
   return (
     <video
       ref={vidRef}
@@ -383,7 +398,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     [stopOutroAudio, unlockOutroAudioContext]
   );
 
-  // Clean up Web Audio resources on unmount
+  // Clean up Web Audio, video decoders, and offscreen canvases on unmount
   useEffect(() => {
     return () => {
       outroWallClockRef.current = null;
@@ -392,6 +407,29 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         void outroAudioCtxRef.current.close().catch(() => {});
         outroAudioCtxRef.current = null;
       }
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+      for (const c of [
+        blurScratchCanvasRef.current,
+        blurProbeCanvasRef.current,
+        blurCanvasRef.current,
+        outroCanvasRef.current,
+      ]) {
+        if (c) {
+          c.width = 0;
+          c.height = 0;
+        }
+      }
+      blurScratchCanvasRef.current = null;
+      blurProbeCanvasRef.current = null;
     };
   }, [stopOutroAudio]);
 

@@ -213,6 +213,9 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     initialStartSec: number;
   } | null>(null);
   const lastSeekWallMsRef = useRef<number>(0);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const touchRippleTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   const initialClipLen = Math.max(
     5,
@@ -549,10 +552,15 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   ]);
 
   const probeServerAudio = useCallback(async () => {
-    setServerAudioReady(null);
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const r = await fetch('/api/export/probe-audio', {
         method: 'POST',
+        cache: 'no-store',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           youtubeId: target.videoId,
@@ -564,10 +572,19 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       const data = r.ok
         ? ((await r.json()) as { hasServerAudio?: boolean; authConnected?: boolean })
         : null;
+      if (controller.signal.aborted) return;
       setServerAudioReady(Boolean(data?.hasServerAudio));
       setAuthConnected(Boolean(data?.authConnected));
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       setServerAudioReady(false);
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (probeAbortRef.current === controller) {
+        probeAbortRef.current = null;
+      }
     }
   }, [target.videoId, effectiveStartSec, effectiveEndSec]);
 
@@ -575,9 +592,27 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void probeServerAudio();
-    }, 350);
-    return () => window.clearTimeout(timer);
+    }, 500);
+    return () => {
+      window.clearTimeout(timer);
+      probeAbortRef.current?.abort();
+    };
   }, [probeServerAudio]);
+
+  // Clear pending UI/probe timers on unmount
+  useEffect(() => {
+    return () => {
+      probeAbortRef.current?.abort();
+      if (touchRippleTimerRef.current !== null) {
+        window.clearTimeout(touchRippleTimerRef.current);
+        touchRippleTimerRef.current = null;
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const stopRecordingNow = useCallback(() => {
     if (timerRef.current !== null) {
@@ -631,7 +666,13 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       if (!opts?.isAutoAttempt) {
         // Immediate tactile touch feedback & synchronous gesture unlock
         setTouchRipple(opts?.tapPoint ?? { xPct: 50, yPct: 50 });
-        window.setTimeout(() => setTouchRipple(null), 340);
+        if (touchRippleTimerRef.current !== null) {
+          window.clearTimeout(touchRippleTimerRef.current);
+        }
+        touchRippleTimerRef.current = window.setTimeout(() => {
+          setTouchRipple(null);
+          touchRippleTimerRef.current = null;
+        }, 340);
         primeYouTubeGestureSync();
       }
 
@@ -867,6 +908,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             }
             await new Promise((r) => window.setTimeout(r, 60));
           }
+          probeCanvas.width = 0;
+          probeCanvas.height = 0;
 
           const getLiveCrop = (): CaptureCropRect => {
             if (lockedOpticalCrop && lockedDomRect) {
@@ -945,6 +988,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
               canvasStream.getTracks().forEach((t) => t.stop());
               hiddenVideo.pause();
               hiddenVideo.srcObject = null;
+              canvas.width = 0;
+              canvas.height = 0;
             };
           }
         } catch {
@@ -1626,7 +1671,13 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                       onClick={() => {
                         void navigator.clipboard?.writeText(standaloneUrl).then(() => {
                           setCopiedLink(true);
-                          window.setTimeout(() => setCopiedLink(false), 2000);
+                          if (copiedTimerRef.current !== null) {
+                            window.clearTimeout(copiedTimerRef.current);
+                          }
+                          copiedTimerRef.current = window.setTimeout(() => {
+                            setCopiedLink(false);
+                            copiedTimerRef.current = null;
+                          }, 2000);
                         });
                       }}
                       className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-[#1D1D1F] shadow-xs hover:bg-[#F5F5F7] cursor-pointer"
