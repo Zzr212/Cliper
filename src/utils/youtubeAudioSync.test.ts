@@ -9,6 +9,7 @@ import {
   computeProbeAudioSliceWindow,
   detectAdHoldDelayMs,
   findReusableYtAudioCacheEntry,
+  hasDirectPlayableFormatUrl,
   isOAuthTokenNearExpiry,
   mergeOAuthTokensPreservingClient,
   parseYtDlpSingleJson,
@@ -60,25 +61,55 @@ test('buildYouTubeStreamRequestHeaders omits Referer/Origin for native mobile us
   assert.equal(tvHeaders.Origin, 'https://www.youtube.com');
 });
 
-test('buildTvPlayerRequest builds clean Samsung Tizen 5.20260707 and TVHTML5_SIMPLY (75) payloads', () => {
-  const samsung = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_samsung', 'ya29.token123');
+test('buildTvPlayerRequest builds clean Samsung Tizen, Cobalt TV, and unauth TVHTML5_SIMPLY (74) payloads', () => {
+  const samsung = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_samsung', 'ya29.token123', {
+    visitorData: 'Cgvisitor123',
+    poToken: 'MnQPO_token_abc',
+  });
   assert.equal(samsung.headers.Authorization, 'Bearer ya29.token123');
   assert.equal(samsung.headers['X-Youtube-Client-Name'], '7');
   assert.equal(samsung.headers['X-Youtube-Client-Version'], '5.20260707');
+  assert.equal(samsung.headers['X-Goog-Visitor-Id'], 'Cgvisitor123');
   const samsungBody = JSON.parse(samsung.body);
   assert.equal(samsungBody.context.client.clientVersion, '5.20260707');
   assert.equal(samsungBody.context.client.deviceMake, 'Samsung');
+  assert.equal(samsungBody.context.client.visitorData, 'Cgvisitor123');
   assert.equal(samsungBody.context.client.mainAppWebInfo, undefined);
+  assert.equal(samsungBody.serviceIntegrityDimensions.poToken, 'MnQPO_token_abc');
+  assert.equal(samsungBody.racyCheckOk, true);
+  assert.equal(samsungBody.contentCheckOk, true);
   assert.equal(samsungBody.playbackContext.contentPlaybackContext.signatureTimestamp, 20788);
 
-  const simply = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_simply', 'ya29.token123');
-  assert.equal(simply.headers['X-Youtube-Client-Name'], '75');
+  const cobalt = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_cobalt', 'ya29.token123');
+  assert.equal(cobalt.headers.Authorization, 'Bearer ya29.token123');
+  assert.equal(cobalt.headers['X-Youtube-Client-Name'], '7');
+  assert.equal(cobalt.headers['X-Youtube-Client-Version'], '7.20260311.12.00');
+
+  const simply = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_simply', 'ya29.token123', {
+    poToken: 'MnQPO_token_abc',
+  });
+  assert.equal(simply.headers['X-Youtube-Client-Name'], '74');
+  assert.equal(simply.headers.Authorization, undefined);
+  assert.equal(JSON.parse(simply.body).serviceIntegrityDimensions.poToken, 'MnQPO_token_abc');
 });
 
-test('applyDecipheredUrlClientVersion restores 5.20260707 over youtubei.js 7.x override', () => {
+test('applyDecipheredUrlClientVersion restores 5.20260707 and attaches pot without overriding SABR URLs', () => {
   const overridden = 'https://rr1.googlevideo.com/videoplayback?itag=140&c=TVHTML5&cver=7.20260311.12.00';
-  const fixed = applyDecipheredUrlClientVersion(overridden, 'TVHTML5', '5.20260707');
-  assert.equal(new URL(fixed).searchParams.get('cver'), '5.20260707');
+  const fixed = applyDecipheredUrlClientVersion(overridden, 'TVHTML5', '5.20260707', 'po_abc123');
+  const parsed = new URL(fixed);
+  assert.equal(parsed.searchParams.get('cver'), '5.20260707');
+  assert.equal(parsed.searchParams.get('pot'), 'po_abc123');
+
+  const sabr = 'https://rr1.googlevideo.com/videoplayback?itag=140&sabr=1&c=WEB&cver=2.2026';
+  const fixedSabr = applyDecipheredUrlClientVersion(sabr, 'WEB', '2.2026', 'po_abc123');
+  assert.equal(new URL(fixedSabr).searchParams.get('pot'), null);
+});
+
+test('hasDirectPlayableFormatUrl rejects URL-less SABR formats and accepts decipherable formats', () => {
+  assert.equal(hasDirectPlayableFormatUrl({ url: undefined, signature_cipher: undefined }), false);
+  assert.equal(hasDirectPlayableFormatUrl({ url: '', signatureCipher: '' }), false);
+  assert.equal(hasDirectPlayableFormatUrl({ url: 'https://rr1.googlevideo.com/videoplayback?itag=140' }), true);
+  assert.equal(hasDirectPlayableFormatUrl({ signature_cipher: 's=abc&sp=sig&url=https://...' }), true);
 });
 
 test('detectAdHoldDelayMs flags 5.2s ad hold delay when adPlacements are present', () => {

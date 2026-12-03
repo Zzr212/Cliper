@@ -555,7 +555,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     probeAbortRef.current?.abort();
     const controller = new AbortController();
     probeAbortRef.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
     try {
       const r = await fetch('/api/export/probe-audio', {
         method: 'POST',
