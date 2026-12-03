@@ -11,7 +11,6 @@ import { promisify } from 'util';
 import ffmpegStatic from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { Innertube, Platform, UniversalCache } from 'youtubei.js';
-import { createServer as createViteServer } from 'vite';
 
 // Prefer IPv4 DNS results on Ubuntu / Oracle Cloud VPS instances where IPv6 routes to Google/YouTube stall Node's undici fetch
 try {
@@ -96,7 +95,6 @@ import {
   parseYtDlpSingleJson,
   type TvPlayerVariant,
 } from './src/utils/youtubeAudioSync';
-import { mintYouTubePoTokens } from './src/utils/ytPoToken';
 import {
   EncryptedUserStore,
   SlidingWindowRateLimiter,
@@ -2633,6 +2631,7 @@ async function startServer() {
         sharedVisitorData = candidateVisitor;
         const poDeadline = createDeadlineSignal(signal, 4500);
         try {
+          const { mintYouTubePoTokens } = await import('./src/utils/ytPoToken');
           const minted = await mintYouTubePoTokens({
             visitorData: candidateVisitor,
             videoId,
@@ -6148,6 +6147,7 @@ ${lines}
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
