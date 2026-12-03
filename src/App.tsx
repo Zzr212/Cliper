@@ -46,10 +46,7 @@ import type {
 import { PLATFORM_SPECS, generateSrt } from './utils/captionTiming';
 import {
   createAbortError,
-  fetchWithTimeout,
-  initializeUploadSession,
   isAbortError,
-  postJsonWithRetry,
   uploadBlobInParallelChunks,
 } from './utils/chunkedUpload';
 import {
@@ -129,6 +126,7 @@ export default function App() {
   const [pendingAuthAction, setPendingAuthAction] = useState<PendingAuthAction | null>(null);
   const [autoOpenFilePickerSignal, setAutoOpenFilePickerSignal] = useState(0);
 
+  const [samples, setSamples] = useState<SampleClip[]>([]);
   const [source, setSource] = useState<VideoSource | null>(null);
   const [readySource, setReadySource] = useState<VideoSource | null>(null);
   const [ytCaptureTarget, setYtCaptureTarget] = useState<YouTubeCaptureTarget | null>(null);
@@ -304,17 +302,6 @@ export default function App() {
     filename: string;
     audioStatus?: 'included' | 'missing';
   } | null>(null);
-  const latestDownloadUrlRef = useRef<string | null>(null);
-  latestDownloadUrlRef.current = downloadResult?.url ?? null;
-
-  useEffect(() => {
-    return () => {
-      if (latestDownloadUrlRef.current) {
-        URL.revokeObjectURL(latestDownloadUrlRef.current);
-        latestDownloadUrlRef.current = null;
-      }
-    };
-  }, []);
 
   const totalTimelineDuration = useMemo(
     () => Math.max(0.5, getTotalTimelineDuration(timelineClips)),
@@ -369,10 +356,7 @@ export default function App() {
     setSelectedTextId(null);
     setCaptionError(null);
     setExportError(null);
-    setDownloadResult((prev) => {
-      if (prev?.url) URL.revokeObjectURL(prev.url);
-      return null;
-    });
+    setDownloadResult(null);
     setPlayerHeightMode('default');
     setVideoEdit(DEFAULT_VIDEO_EDIT);
     setSelectedFilterId('none');
@@ -500,15 +484,16 @@ export default function App() {
       }
     }
 
-    if (!ytParam && params.get('autostart') === '1') {
-      fetch('/api/samples')
-        .then((r) => r.json())
-        .then((data: { samples?: SampleClip[] }) => {
-          if (!active || !data.samples || data.samples.length === 0) return;
+    fetch('/api/samples')
+      .then((r) => r.json())
+      .then((data: { samples?: SampleClip[] }) => {
+        if (!active || !data.samples) return;
+        setSamples(data.samples);
+        if (!ytParam && params.get('autostart') === '1' && data.samples.length > 0) {
           void handleLoadSample(data.samples[0]);
-        })
-        .catch(() => {});
-    }
+        }
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -593,23 +578,51 @@ export default function App() {
     setUploadStatus({ pct: 4, label: 'Preparing video...' });
 
     try {
-      // Resilient upload initialization (bodyless GET -> XHR POST -> zero-stall chunk auto-init fallback)
-      const safeFilename = file.name || 'video.mp4';
-      const { uploadId } = await initializeUploadSession({
-        filename: safeFilename,
-        signal,
-        onStatus: (label) => {
-          setUploadStatus({ pct: 5, label });
-        },
-      });
-      if (signal.aborted) throw createAbortError('Upload canceled.');
+      // Initialize upload session with 15s timeout + automatic retry so it can never hang silently at 4%
+      let uploadId: string | undefined;
+      let initErr: Error | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (signal.aborted) throw createAbortError('Upload canceled.');
+        const attemptCtrl = new AbortController();
+        const onOuterAbort = () => attemptCtrl.abort();
+        signal.addEventListener('abort', onOuterAbort, { once: true });
+        const initTimer = window.setTimeout(() => attemptCtrl.abort(), 15_000);
+        try {
+          const initRes = await fetch('/api/upload/init', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: file.name || 'video.mp4' }),
+            signal: attemptCtrl.signal,
+          });
+          const initData = await safeJson<{ uploadId?: string; error?: string }>(initRes);
+          if (!initRes.ok || !initData.uploadId) {
+            throw new Error(initData.error || 'Could not initialize upload.');
+          }
+          uploadId = initData.uploadId;
+          break;
+        } catch (err) {
+          if (signal.aborted) throw createAbortError('Upload canceled.');
+          initErr =
+            isAbortError(err)
+              ? new Error('Server took too long to start upload. Please try again.')
+              : err instanceof Error
+              ? err
+              : new Error('Could not initialize upload.');
+          if (attempt === 0) await sleepAbortable(600);
+        } finally {
+          window.clearTimeout(initTimer);
+          signal.removeEventListener('abort', onOuterAbort);
+        }
+      }
+      if (!uploadId) {
+        throw initErr || new Error('Could not initialize upload.');
+      }
       jobState.uploadId = uploadId;
       setUploadStatus({ pct: 6, label: 'Uploading video (0%)...' });
 
       await uploadBlobInParallelChunks({
         blob: file,
         uploadId,
-        filename: safeFilename,
         signal,
         onProgress: (completedChunks, totalChunks, uploadedBytes, totalBytes) => {
           const fraction =
@@ -634,16 +647,11 @@ export default function App() {
         label: defaultOptimizeLabel,
       });
 
-      const { ok: completeOk, data: completeData } = await postJsonWithRetry<{
-        source?: VideoSource;
-        jobId?: string;
-        status?: string;
-        queueWaiting?: boolean;
-        queuePosition?: number;
-        queueTotal?: number;
-        error?: string;
-      }>('/api/upload/complete?async=1', {
-        body: {
+      const completeRes = await fetch('/api/upload/complete?async=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({
           uploadId,
           filename: file.name || 'video.mp4',
           async: true,
@@ -656,12 +664,18 @@ export default function App() {
                 },
               }
             : {}),
-        },
-        attemptTimeoutMs: 25_000,
-        maxRetries: 3,
-        signal,
+        }),
       });
-      if (!completeOk || (!completeData.source && !completeData.jobId)) {
+      const completeData = await safeJson<{
+        source?: VideoSource;
+        jobId?: string;
+        status?: string;
+        queueWaiting?: boolean;
+        queuePosition?: number;
+        queueTotal?: number;
+        error?: string;
+      }>(completeRes);
+      if (!completeRes.ok || (!completeData.source && !completeData.jobId)) {
         throw new Error(completeData.error || 'Video format processing failed.');
       }
 
@@ -699,9 +713,8 @@ export default function App() {
 
           let statusRes: Response;
           try {
-            statusRes = await fetchWithTimeout(`/api/upload/status/${encodeURIComponent(jobId)}`, {
+            statusRes = await fetch(`/api/upload/status/${encodeURIComponent(jobId)}`, {
               cache: 'no-store',
-              timeoutMs: 12_000,
               signal,
             });
             consecutiveNetErrors = 0;
@@ -816,10 +829,6 @@ export default function App() {
       prev.controller.abort();
       notifyServerCancel({ uploadId: prev.uploadId, jobId: prev.jobId }, false);
     }
-    setDownloadResult((prev) => {
-      if (prev?.url) URL.revokeObjectURL(prev.url);
-      return null;
-    });
     setReadySource(null);
     setYtCaptureTarget(null);
     setUploadingFileName(null);
@@ -991,14 +1000,14 @@ export default function App() {
 
         if (isImg) {
           setMediaUploadLabel('Uploading image...');
-          const res = await fetchWithTimeout('/api/upload-image', {
+          const buf = await file.arrayBuffer();
+          const res = await fetch('/api/upload-image', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/octet-stream',
               'X-Filename': encodeURIComponent(file.name || 'image.png'),
             },
-            body: file,
-            timeoutMs: 25_000,
+            body: buf,
           });
           const data = await safeJson<{
             asset?: Omit<ProjectMediaAsset, 'createdAt'>;
@@ -1023,18 +1032,22 @@ export default function App() {
         const mediaJob: ActiveServerJobRef = { controller: mediaCtrl };
         activeMediaUploadRef.current = mediaJob;
         try {
-          const safeExtraName = file.name || 'clip.mp4';
           setMediaUploadLabel('Uploading additional video...');
-          const { uploadId: extraUploadId } = await initializeUploadSession({
-            filename: safeExtraName,
+          const initRes = await fetch('/api/upload/init', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: file.name || 'clip.mp4' }),
             signal: mediaCtrl.signal,
           });
-          mediaJob.uploadId = extraUploadId;
+          const initData = await safeJson<{ uploadId?: string; error?: string }>(initRes);
+          if (!initRes.ok || !initData.uploadId) {
+            throw new Error(initData.error || 'Could not start video upload.');
+          }
+          mediaJob.uploadId = initData.uploadId;
 
           await uploadBlobInParallelChunks({
             blob: file,
-            uploadId: extraUploadId,
-            filename: safeExtraName,
+            uploadId: initData.uploadId,
             signal: mediaCtrl.signal,
             onProgress: (completed, total, uploadedBytes, totalBytes) => {
               const frac =
@@ -1044,53 +1057,38 @@ export default function App() {
           });
 
           setMediaUploadLabel('Optimizing video...');
-          const { ok: compOk, data: comp } = await postJsonWithRetry<{
+          const completeRes = await fetch('/api/upload/complete?async=1', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: mediaCtrl.signal,
+            body: JSON.stringify({
+              uploadId: initData.uploadId,
+              filename: file.name || 'clip.mp4',
+              async: true,
+            }),
+          });
+          const comp = await safeJson<{
             source?: VideoSource;
             jobId?: string;
             queueWaiting?: boolean;
             queuePosition?: number;
             queueTotal?: number;
             error?: string;
-          }>('/api/upload/complete?async=1', {
-            body: {
-              uploadId: extraUploadId,
-              filename: safeExtraName,
-              async: true,
-            },
-            attemptTimeoutMs: 25_000,
-            maxRetries: 3,
-            signal: mediaCtrl.signal,
-          });
-          if (!compOk || (!comp.source && !comp.jobId)) {
+          }>(completeRes);
+          if (!completeRes.ok || (!comp.source && !comp.jobId)) {
             throw new Error(comp.error || 'Video optimization failed.');
           }
           if (comp.jobId) mediaJob.jobId = comp.jobId;
 
           let resolved = comp.source;
           if (!resolved && comp.jobId) {
-            let mediaNetErrs = 0;
             while (!resolved) {
               if (mediaCtrl.signal.aborted) throw createAbortError('Upload canceled.');
               await new Promise((r) => window.setTimeout(r, 1200));
-              let stRes: Response;
-              try {
-                stRes = await fetchWithTimeout(`/api/upload/status/${encodeURIComponent(comp.jobId)}`, {
-                  cache: 'no-store',
-                  timeoutMs: 12_000,
-                  signal: mediaCtrl.signal,
-                });
-                mediaNetErrs = 0;
-              } catch (err) {
-                if (mediaCtrl.signal.aborted || isAbortError(err)) throw createAbortError('Upload canceled.');
-                mediaNetErrs += 1;
-                if (mediaNetErrs >= 8) throw new Error('Connection lost while optimizing additional video.');
-                continue;
-              }
-              if (stRes.status === 502 || stRes.status === 503 || stRes.status === 504) {
-                mediaNetErrs += 1;
-                if (mediaNetErrs >= 8) throw new Error(`Server busy (${stRes.status}).`);
-                continue;
-              }
+              const stRes = await fetch(`/api/upload/status/${encodeURIComponent(comp.jobId)}`, {
+                cache: 'no-store',
+                signal: mediaCtrl.signal,
+              });
               const st = await safeJson<{
                 status?: string;
                 source?: VideoSource;
@@ -1335,23 +1333,6 @@ export default function App() {
 
     try {
       const endpoint = useAiEngine ? '/api/captions/generate' : '/api/captions/local-detect';
-      const activeVideoClips = timelineClips
-        .filter((c) => c.kind !== 'outro')
-        .map((c) => ({
-          kind: c.kind ?? 'video',
-          sourceStart: c.sourceStart,
-          sourceEnd: c.sourceEnd,
-          speed: c.speed,
-          muted: c.muted,
-        }));
-      const captionStart =
-        activeVideoClips.length > 0
-          ? Math.min(...activeVideoClips.map((c) => c.sourceStart))
-          : timeRange.start;
-      const captionEnd =
-        activeVideoClips.length > 0
-          ? Math.max(...activeVideoClips.map((c) => c.sourceEnd))
-          : timeRange.end;
       const payload = useAiEngine
         ? {
             videoId: source.id,
@@ -1359,10 +1340,8 @@ export default function App() {
             title: source.title,
             youtubeId: source.youtubeId,
             clipStartOffset: source.clipStartOffset ?? 0,
-            startTime: captionStart,
-            endTime: captionEnd,
-            timelineClips: activeVideoClips,
-            masterSpeed: videoEdit.speed || 1,
+            startTime: timeRange.start,
+            endTime: timeRange.end,
             pace: opts.pace,
             language: opts.language ?? 'auto',
             transcriptHint: source.transcriptHint,
@@ -1372,10 +1351,8 @@ export default function App() {
             videoId: source.id,
             youtubeId: source.youtubeId,
             clipStartOffset: source.clipStartOffset ?? 0,
-            startTime: captionStart,
-            endTime: captionEnd,
-            timelineClips: activeVideoClips,
-            masterSpeed: videoEdit.speed || 1,
+            startTime: timeRange.start,
+            endTime: timeRange.end,
             pace: opts.pace,
             language: opts.language ?? 'auto',
             scriptText: opts.scriptText,
@@ -1643,37 +1620,41 @@ export default function App() {
     setSyncingYtAudio(true);
     setYtSyncError(null);
     try {
-      const { ok: syncOk, data } = await postJsonWithRetry<{
+      const res = await fetch(
+        `/api/media/${encodeURIComponent(targetSource.id)}/sync-youtube-audio?async=1`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            youtubeId: targetSource.youtubeId,
+            clipStartOffset: targetSource.clipStartOffset ?? 0,
+            async: true,
+          }),
+        }
+      );
+      const data = await safeJson<{
         ok?: boolean;
         jobId?: string;
         status?: 'queued' | 'processing' | 'ready' | 'error';
         hasAudio?: boolean;
         streamUrl?: string;
         error?: string;
-      }>(`/api/media/${encodeURIComponent(targetSource.id)}/sync-youtube-audio?async=1`, {
-        body: {
-          youtubeId: targetSource.youtubeId,
-          clipStartOffset: targetSource.clipStartOffset ?? 0,
-          async: true,
-        },
-        attemptTimeoutMs: 20_000,
-        maxRetries: 2,
-      });
+      }>(res);
 
-      let finalHasAudio = Boolean(syncOk && data.hasAudio);
+      let finalHasAudio = Boolean(res.ok && data.hasAudio);
       let finalStreamUrl = data.streamUrl;
       let finalError = data.error;
 
-      if (syncOk && data.jobId && !finalHasAudio) {
+      if (res.ok && data.jobId && !finalHasAudio) {
         const startedAt = Date.now();
         let netErrors = 0;
         while (Date.now() - startedAt < 3 * 60 * 1000) {
-          await new Promise((r) => window.setTimeout(r, 900));
+          await new Promise((r) => window.setTimeout(r, 800));
           let pollRes: Response;
           try {
-            pollRes = await fetchWithTimeout(
+            pollRes = await fetch(
               `/api/media/sync-status/${encodeURIComponent(data.jobId)}`,
-              { cache: 'no-store', timeoutMs: 12_000 }
+              { cache: 'no-store' }
             );
             netErrors = 0;
           } catch {
@@ -1850,6 +1831,8 @@ export default function App() {
           onEnterStudio={handleEnterStudio}
           onResetUpload={handleResetUpload}
           onCancelUpload={handleCancelUpload}
+          samples={samples}
+          onLoadSample={handleLoadSample}
           syncingYtAudio={syncingYtAudio}
           onSyncYouTubeAudio={() => void handleRequestSyncYouTubeAudio()}
           authUser={authUser}

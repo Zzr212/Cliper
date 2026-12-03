@@ -47,13 +47,6 @@ import {
   type ExportAudioClipSpec,
 } from './src/utils/exportAudio';
 import {
-  buildCaptionPcmFilterComplex,
-  normalizeCaptionTimelineClips,
-  remapSourceCaptionsToTimeline,
-  type CaptionTimelineClipInput,
-  type NormalizedCaptionSpan,
-} from './src/utils/captionTimelineMap';
-import {
   classifyYouTubeAuthState,
   isValidOAuthTokens,
   normalizeCookieInput,
@@ -91,7 +84,6 @@ import {
   EncryptedUserStore,
   SlidingWindowRateLimiter,
 } from './src/utils/userDb';
-import { isValidClientUploadId } from './src/utils/chunkedUpload';
 
 
 const SERVER_RESOURCE_PROFILE = computeFfmpegResourceProfile({
@@ -320,35 +312,15 @@ async function extractPcm16kMono(
   mediaPath: string,
   start: number,
   end: number,
-  useSpeechFilter = true,
-  timelineSpans?: NormalizedCaptionSpan[]
+  useSpeechFilter = true
 ): Promise<{ samples: Float32Array; rmsFrames: number[]; overallRms: number }> {
   const pcmPath = path.join(WORK_DIR, `pcm-${Date.now()}-${Math.floor(Math.random() * 10000)}.f32`);
   const safeStart = Math.max(0, start);
   const safeSpan = Math.max(0.5, end - safeStart);
-  const hasSpans = Array.isArray(timelineSpans) && timelineSpans.length > 0;
-  const ffmpegArgs = hasSpans
-    ? [
-        '-y',
-        '-i',
-        mediaPath,
-        '-filter_complex',
-        buildCaptionPcmFilterComplex(
-          timelineSpans,
-          useSpeechFilter ? SPEECH_AUDIO_FILTER : undefined
-        ),
-        '-map',
-        '[aout]',
-        '-vn',
-        '-ac',
-        '1',
-        '-ar',
-        '16000',
-        '-f',
-        'f32le',
-        pcmPath,
-      ]
-    : [
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
         '-y',
         '-i',
         mediaPath,
@@ -364,16 +336,14 @@ async function extractPcm16kMono(
         '-f',
         'f32le',
         pcmPath,
-      ];
-  try {
-    await execFileAsync('ffmpeg', ffmpegArgs, { timeout: 45000 });
+      ],
+      { timeout: 45000 }
+    );
 
-    let buf: Buffer;
-    try {
-      buf = await fs.promises.readFile(pcmPath);
-    } catch {
+    if (!fs.existsSync(pcmPath)) {
       return { samples: new Float32Array(0), rmsFrames: [], overallRms: 0 };
     }
+    const buf = fs.readFileSync(pcmPath);
     if (buf.byteLength < 1600) {
       return { samples: new Float32Array(0), rmsFrames: [], overallRms: 0 };
     }
@@ -401,9 +371,13 @@ async function extractPcm16kMono(
   } catch {
     return { samples: new Float32Array(0), rmsFrames: [], overallRms: 0 };
   } finally {
-    await fs.promises.unlink(pcmPath).catch(() => {
-      // Ignore cleanup failure
-    });
+    if (fs.existsSync(pcmPath)) {
+      try {
+        fs.unlinkSync(pcmPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
   }
 }
 
@@ -479,16 +453,12 @@ async function extractEmbeddedSubtitles(
         ['-y', '-i', mediaPath, '-map', '0:s:0', '-f', 'srt', tmpSrt],
         { timeout: 12000 }
       );
-      let raw: string;
-      try {
-        raw = await fs.promises.readFile(tmpSrt, 'utf8');
-      } catch {
-        return [];
-      }
+      if (!fs.existsSync(tmpSrt)) return [];
+      const raw = fs.readFileSync(tmpSrt, 'utf8');
       const parsed = parseSrtOrVtt(raw).filter((s) => s.end >= start && s.start <= end);
       return parsed;
     } finally {
-      await fs.promises.unlink(tmpSrt).catch(() => {});
+      if (fs.existsSync(tmpSrt)) fs.unlinkSync(tmpSrt);
     }
   } catch {
     return [];
@@ -501,16 +471,9 @@ async function transcribeWithLocalWhisper(params: {
   end: number;
   language?: string;
   pace: 'short' | 'medium' | 'sentence';
-  timelineSpans?: NormalizedCaptionSpan[];
 }): Promise<{ segments: CaptionSegment[]; detectedLanguage?: string }> {
-  const { mediaPath, start, end, language, pace, timelineSpans } = params;
-  const { samples, rmsFrames, overallRms } = await extractPcm16kMono(
-    mediaPath,
-    start,
-    end,
-    true,
-    timelineSpans
-  );
+  const { mediaPath, start, end, language, pace } = params;
+  const { samples, rmsFrames, overallRms } = await extractPcm16kMono(mediaPath, start, end, true);
   if (samples.length < 400 || overallRms < 0.0025) {
     return { segments: [] };
   }
@@ -986,14 +949,9 @@ async function probeHasAudibleAudio(filePath: string): Promise<boolean> {
 async function ensureSampleVideo(sampleId: string): Promise<string> {
   const sample = SAMPLE_CLIPS.find((s) => s.id === sampleId) ?? SAMPLE_CLIPS[0];
   const outPath = path.join(SAMPLE_DIR, `${sample.id}.mp4`);
-  try {
-    const existingStat = await fs.promises.stat(outPath);
-    if (existingStat.size > 5000) {
-      mediaFileRegistry.set(sample.id, outPath);
-      return outPath;
-    }
-  } catch {
-    // Generate sample video on demand below
+  if (fs.existsSync(outPath) && fs.statSync(outPath).size > 5000) {
+    mediaFileRegistry.set(sample.id, outPath);
+    return outPath;
   }
 
   // Generate clean 16:9 1280x720 animated studio backdrop + pleasant ambient audio pulse via fast ffmpeg filters
@@ -1071,48 +1029,20 @@ function normalizeSegments(
     .filter((s): s is CaptionSegment => s !== null);
 }
 
-async function streamFileWithRange(
-  req: express.Request,
-  res: express.Response,
-  filePath: string,
-  mime: string
-) {
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(filePath);
-  } catch {
-    if (!res.headersSent) {
-      res.status(404).json({ error: 'Media fajl nije pronađen.' });
-    }
+function streamFileWithRange(req: express.Request, res: express.Response, filePath: string, mime: string) {
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Media fajl nije pronađen.' });
     return;
   }
-
+  const stat = fs.statSync(filePath);
   const fileSize = stat.size;
   const range = req.headers.range;
-  const cacheHeader = 'private, max-age=3600';
-
-  const pipeManagedStream = (stream: fs.ReadStream) => {
-    const cleanup = () => {
-      if (!stream.destroyed) stream.destroy();
-    };
-    res.on('close', cleanup);
-    res.on('error', cleanup);
-    stream.on('error', () => {
-      cleanup();
-      if (!res.headersSent) {
-        res.status(500).end();
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
-    stream.pipe(res);
-  };
 
   if (range) {
     const parts = range.replace(/bytes=/, '').split('-');
     const start = Number.parseInt(parts[0], 10);
     const end = parts[1] ? Number.parseInt(parts[1], 10) : fileSize - 1;
-    if (Number.isNaN(start) || start < 0 || start >= fileSize || end >= fileSize || end < start) {
+    if (Number.isNaN(start) || start >= fileSize || end >= fileSize) {
       res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
       return;
     }
@@ -1122,17 +1052,15 @@ async function streamFileWithRange(
       'Accept-Ranges': 'bytes',
       'Content-Length': chunkSize,
       'Content-Type': mime,
-      'Cache-Control': cacheHeader,
     });
-    pipeManagedStream(fs.createReadStream(filePath, { start, end }));
+    fs.createReadStream(filePath, { start, end }).pipe(res);
   } else {
     res.writeHead(200, {
       'Content-Length': fileSize,
       'Content-Type': mime,
       'Accept-Ranges': 'bytes',
-      'Cache-Control': cacheHeader,
     });
-    pipeManagedStream(fs.createReadStream(filePath));
+    fs.createReadStream(filePath).pipe(res);
   }
 }
 
@@ -1164,16 +1092,6 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Prevent reverse proxies (Nginx / Cloudflare) from buffering or caching dynamic upload/export/job API calls
-  app.use('/api', (req, res, next) => {
-    if (!req.path.startsWith('/media/') && !req.path.startsWith('/samples/')) {
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('X-Accel-Buffering', 'no');
-    }
-    next();
-  });
-
   app.use(express.json({ limit: '15mb' }));
 
   type UploadSessionRecord = {
@@ -1182,9 +1100,6 @@ async function startServer() {
     createdAt: number;
     lastActivityAt: number;
     aborted: boolean;
-    fh?: fs.promises.FileHandle | null;
-    openPromise?: Promise<fs.promises.FileHandle> | null;
-    activeWrites: number;
   };
 
   type UploadJobRecord = {
@@ -1234,88 +1149,37 @@ async function startServer() {
   };
 
   const uploadSessions = new Map<string, UploadSessionRecord>();
-  // Short-lived tombstone map so late in-flight chunks can never resurrect a canceled upload session
-  const abortedUploadIds = new Map<string, number>();
   const uploadJobs = new Map<string, UploadJobRecord>();
   const exportJobs = new Map<string, ExportJobRecord>();
   const syncJobs = new Map<string, SyncAudioJobRecord>();
-  // Idempotency lookup maps so retried /complete or /export requests on flaky mobile 5G return the active job
-  const completedUploadToUploadJob = new Map<string, string>();
-  const completedUploadToExportJob = new Map<string, string>();
-
-  const fileExistsMinBytes = async (filePath: string, minBytes = 1): Promise<boolean> => {
-    try {
-      const st = await fs.promises.stat(filePath);
-      return st.size >= minBytes;
-    } catch {
-      return false;
-    }
-  };
-
-  const fileExistsAsync = async (filePath: string): Promise<boolean> => {
-    try {
-      await fs.promises.access(filePath);
-      return true;
-    } catch {
-      return false;
-    }
-  };
 
   const safeUnlinkQuiet = (filePath?: string | null) => {
     if (!filePath) return;
-    void fs.promises.unlink(filePath).catch(() => {
-      // Ignore cleanup race / ENOENT
-    });
-  };
-
-  const closeUploadSessionHandle = async (session?: UploadSessionRecord | null) => {
-    if (!session) return;
-    const pending = session.openPromise;
-    session.openPromise = null;
-    let handle = session.fh ?? null;
-    session.fh = null;
-    if (!handle && pending) {
-      try {
-        handle = await pending;
-      } catch {
-        handle = null;
-      }
-    }
-    if (handle) {
-      try {
-        await handle.close();
-      } catch {
-        // Ignore double-close race
-      }
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // Ignore cleanup race
     }
   };
 
   const cancelUploadSession = (uploadId: string): boolean => {
     const cleanId = sanitizeJobId(uploadId);
     if (!cleanId) return false;
-    abortedUploadIds.set(cleanId, Date.now());
     const session = uploadSessions.get(cleanId);
-    const rawPathFromMem = session?.rawPath ?? mediaFileRegistry.get(`raw-${cleanId}`) ?? null;
+    const rawPath = session?.rawPath ?? resolveUploadRawPath(cleanId);
     if (session) {
       session.aborted = true;
       uploadSessions.delete(cleanId);
-      void closeUploadSessionHandle(session);
     }
     mediaFileRegistry.delete(`raw-${cleanId}`);
-    const resolvedMediaDir = path.resolve(MEDIA_DIR);
-    if (rawPathFromMem) {
-      const resolvedRaw = path.resolve(rawPathFromMem);
+    if (rawPath) {
+      const resolvedMediaDir = path.resolve(MEDIA_DIR);
+      const resolvedRaw = path.resolve(rawPath);
       if (resolvedRaw.startsWith(resolvedMediaDir + path.sep)) {
         safeUnlinkQuiet(resolvedRaw);
       }
       return true;
     }
-    // Non-blocking fallback scan in case the session wasn't in memory
-    void resolveUploadRawPath(cleanId).then((diskRaw) => {
-      if (diskRaw && path.resolve(diskRaw).startsWith(resolvedMediaDir + path.sep)) {
-        safeUnlinkQuiet(diskRaw);
-      }
-    });
     return Boolean(session);
   };
 
@@ -1360,9 +1224,9 @@ async function startServer() {
     return false;
   };
 
-  // Dead-client watchdog (every 5s): aborts FFmpeg & frees queue slots if a browser tab closes without sending cancel beacon.
-  // 45s window tolerates temporary mobile 5G handoffs/screen locks without falsely canceling valid queued jobs.
-  const CLIENT_POLL_ABANDON_MS = 45_000;
+  // Dead-client watchdog (every 5s): immediately aborts FFmpeg & frees queue slots if a browser tab
+  // closed/disconnected without sending a cancel beacon (crucial for iOS Safari / weak VPS).
+  const CLIENT_POLL_ABANDON_MS = 22_000;
   const UPLOAD_CHUNK_IDLE_ABANDON_MS = 90_000;
   const EXPORT_POST_DOWNLOAD_TTL_MS = 60_000;
 
@@ -1410,24 +1274,15 @@ async function startServer() {
   // Cached authenticated Innertube TV_SIMPLY client so low-CPU servers don't re-parse 2.5MB base.js every clip
   let cachedOAuthYtClient: { client: Innertube; createdAt: number } | null = null;
 
-  // Periodic non-blocking cleanup of stale temporary uploads/exports (>2h old), finished async jobs (>20m),
-  // expired YT audio slices, and bounded in-memory caches so RAM & disk stay flat over days on a low-spec VPS
-  const cleanupStaleWorkFiles = async () => {
+  // Periodic cleanup of stale temporary uploads/exports (>2h old) & finished async jobs (>20m old)
+  const cleanupStaleWorkFiles = () => {
     const maxAgeMs = 2 * 60 * 60 * 1000;
     const jobTtlMs = 20 * 60 * 1000;
-    const abortTtlMs = 5 * 60 * 1000;
-    const ytCacheTtlMs = 15 * 60 * 1000;
     const now = Date.now();
-    for (const [uid, ts] of abortedUploadIds.entries()) {
-      if (now - ts > abortTtlMs) abortedUploadIds.delete(uid);
-    }
     for (const [jid, job] of uploadJobs.entries()) {
       if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
         uploadJobs.delete(jid);
       }
-    }
-    for (const [uid, jid] of completedUploadToUploadJob.entries()) {
-      if (!uploadJobs.has(jid)) completedUploadToUploadJob.delete(uid);
     }
     for (const [jid, job] of syncJobs.entries()) {
       if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
@@ -1440,27 +1295,14 @@ async function startServer() {
         exportJobs.delete(jid);
       }
     }
-    for (const [uid, jid] of completedUploadToExportJob.entries()) {
-      if (!exportJobs.has(jid)) completedUploadToExportJob.delete(uid);
-    }
-    for (const [ckey, entry] of ytAudioCache.entries()) {
-      if (now - entry.createdAt > ytCacheTtlMs) {
-        ytAudioCache.delete(ckey);
-        safeUnlinkQuiet(entry.filePath);
-      }
-    }
-    for (const dir of [MEDIA_DIR, EXPORT_DIR, WORK_DIR]) {
+    for (const dir of [MEDIA_DIR, EXPORT_DIR]) {
       try {
-        const names = await fs.promises.readdir(dir);
-        for (const name of names) {
-          if (dir === WORK_DIR && !/^(yt-|pcm-|sub-)/.test(name)) {
-            continue;
-          }
+        for (const name of fs.readdirSync(dir)) {
           const full = path.join(dir, name);
           try {
-            const st = await fs.promises.stat(full);
+            const st = fs.statSync(full);
             if (st.isFile() && now - st.mtimeMs > maxAgeMs) {
-              await fs.promises.unlink(full).catch(() => {});
+              fs.unlinkSync(full);
             }
           } catch {
             // Ignore race
@@ -1470,18 +1312,8 @@ async function startServer() {
         // Ignore directory read error
       }
     }
-    // Prune dead registry entries pointing to already-removed files
-    if (mediaFileRegistry.size > 200) {
-      for (const [key, fullPath] of mediaFileRegistry.entries()) {
-        if (!(await fileExistsAsync(fullPath))) {
-          mediaFileRegistry.delete(key);
-        }
-      }
-    }
   };
-  setInterval(() => {
-    void cleanupStaleWorkFiles();
-  }, 10 * 60 * 1000).unref();
+  setInterval(cleanupStaleWorkFiles, 10 * 60 * 1000).unref();
 
   // Instant cancel endpoint supporting both normal JSON fetch and navigator.sendBeacon (text/plain or application/json)
   app.post(
@@ -1515,47 +1347,39 @@ async function startServer() {
     return token.length > 0 ? token : null;
   };
 
-  app.post('/api/auth/register', async (req, res) => {
+  app.post('/api/auth/register', (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (!authRateLimiter.check(`reg:${clientIp}`)) {
       res.status(429).json({ error: 'Too many attempts. Please wait a minute and try again.' });
       return;
     }
-    try {
-      const result = await userStore.registerAsync({
-        name: req.body?.name,
-        email: req.body?.email,
-        password: req.body?.password,
-      });
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
-      }
-      res.status(201).json({ user: result.user, token: result.token });
-    } catch {
-      res.status(500).json({ error: 'Could not complete registration. Please try again.' });
+    const result = userStore.register({
+      name: req.body?.name,
+      email: req.body?.email,
+      password: req.body?.password,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
     }
+    res.status(201).json({ user: result.user, token: result.token });
   });
 
-  app.post('/api/auth/login', async (req, res) => {
+  app.post('/api/auth/login', (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (!authRateLimiter.check(`login:${clientIp}`)) {
       res.status(429).json({ error: 'Too many sign-in attempts. Please wait a minute and try again.' });
       return;
     }
-    try {
-      const result = await userStore.loginAsync({
-        email: req.body?.email,
-        password: req.body?.password,
-      });
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
-      }
-      res.json({ user: result.user, token: result.token });
-    } catch {
-      res.status(500).json({ error: 'Could not complete sign in. Please try again.' });
+    const result = userStore.login({
+      email: req.body?.email,
+      password: req.body?.password,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
     }
+    res.json({ user: result.user, token: result.token });
   });
 
   app.get('/api/auth/me', (req, res) => {
@@ -1644,7 +1468,7 @@ async function startServer() {
   app.post(
     '/api/upload-image',
     express.raw({ type: '*/*', limit: '25mb' }),
-    async (req, res) => {
+    (req, res) => {
       try {
         const buffer = req.body as Buffer;
         if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
@@ -1659,7 +1483,7 @@ async function startServer() {
         const id = `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const filename = `${id}${safeExt}`;
         const outPath = path.join(MEDIA_DIR, filename);
-        await fs.promises.writeFile(outPath, buffer);
+        fs.writeFileSync(outPath, buffer);
         mediaFileRegistry.set(filename, outPath);
         res.json({
           asset: {
@@ -1702,7 +1526,7 @@ async function startServer() {
           ],
           { timeout: SERVER_RESOURCE_PROFILE.isLowResource ? 45000 : 15000 }
         );
-        if (await fileExistsMinBytes(posterPath, 200)) {
+        if (fs.existsSync(posterPath) && fs.statSync(posterPath).size > 200) {
           mediaFileRegistry.set(posterFileName, posterPath);
           return `/api/media/${posterFileName}`;
         }
@@ -1717,25 +1541,24 @@ async function startServer() {
     string,
     { videoId: string; startSec: number; endSec: number; filePath: string; createdAt: number }
   >();
-  const inFlightYtAudioExtractions = new Map<string, Promise<string | null>>();
 
-  async function resolveMediaPath(videoId?: string): Promise<string | null> {
+  function resolveMediaPath(videoId?: string): string | null {
     if (!videoId) return null;
     const safeId = path.basename(videoId);
     const fromReg =
       mediaFileRegistry.get(safeId) ??
       mediaFileRegistry.get(`${safeId}.mp4`) ??
       mediaFileRegistry.get(`${safeId}.webm`);
-    if (fromReg && (await fileExistsAsync(fromReg))) return fromReg;
+    if (fromReg && fs.existsSync(fromReg)) return fromReg;
     const hasExt = /\.(mp4|webm|mov|m4v)$/i.test(safeId);
     const mediaCandidates = hasExt
       ? [path.join(MEDIA_DIR, safeId)]
       : [path.join(MEDIA_DIR, `${safeId}.mp4`), path.join(MEDIA_DIR, `${safeId}.webm`)];
     for (const candidate of mediaCandidates) {
-      if (await fileExistsAsync(candidate)) return candidate;
+      if (fs.existsSync(candidate)) return candidate;
     }
     const inSample = path.join(SAMPLE_DIR, safeId.endsWith('.mp4') ? safeId : `${safeId}.mp4`);
-    if (await fileExistsAsync(inSample)) return inSample;
+    if (fs.existsSync(inSample)) return inSample;
     return null;
   }
 
@@ -1794,9 +1617,6 @@ async function startServer() {
     error?: string;
   } | null = null;
 
-  let cachedYtOAuthTokens: StoredYouTubeOAuthTokens | null | undefined;
-  let cachedYtCookie: string | null | undefined;
-
   function loadStoredYouTubeOAuthTokens(): StoredYouTubeOAuthTokens | null {
     const envRaw = process.env.YOUTUBE_OAUTH_JSON?.trim();
     if (envRaw) {
@@ -1807,50 +1627,33 @@ async function startServer() {
         // Ignore malformed env JSON
       }
     }
-    if (cachedYtOAuthTokens !== undefined) {
-      return cachedYtOAuthTokens;
-    }
     if (fs.existsSync(YT_OAUTH_FILE)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(YT_OAUTH_FILE, 'utf8'));
-        if (isValidOAuthTokens(parsed)) {
-          cachedYtOAuthTokens = parsed;
-          return parsed;
-        }
+        if (isValidOAuthTokens(parsed)) return parsed;
       } catch {
         // Ignore malformed cache file
       }
     }
-    cachedYtOAuthTokens = null;
     return null;
   }
 
   function saveStoredYouTubeOAuthTokens(tokens: unknown): void {
     if (!isValidOAuthTokens(tokens)) return;
-    cachedYtOAuthTokens = tokens as StoredYouTubeOAuthTokens;
-    void fs.promises
-      .writeFile(YT_OAUTH_FILE, JSON.stringify(tokens, null, 2), 'utf8')
-      .catch(() => {});
+    fs.writeFileSync(YT_OAUTH_FILE, JSON.stringify(tokens, null, 2), 'utf8');
   }
 
   function loadStoredYouTubeCookie(): string | undefined {
     const envCookie = process.env.YOUTUBE_COOKIE?.trim();
     if (envCookie) return normalizeCookieInput(envCookie) ?? envCookie;
-    if (cachedYtCookie !== undefined) {
-      return cachedYtCookie || undefined;
-    }
     if (fs.existsSync(YT_COOKIE_FILE)) {
       try {
         const fileCookie = fs.readFileSync(YT_COOKIE_FILE, 'utf8').trim();
-        if (fileCookie) {
-          cachedYtCookie = fileCookie;
-          return fileCookie;
-        }
+        if (fileCookie) return fileCookie;
       } catch {
         // Ignore read error
       }
     }
-    cachedYtCookie = null;
     return undefined;
   }
 
@@ -1913,6 +1716,16 @@ async function startServer() {
 
     if (!probeOk) return false;
 
+    const cleanupOut = () => {
+      if (fs.existsSync(outAudioPath)) {
+        try {
+          fs.unlinkSync(outAudioPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+    };
+
     // Fast path 1: FFmpeg HTTP range-seek slice with strict 8s network I/O timeout
     // (prevents 45s hangs when OS DNS tries stalled IPv6 routes on cloud VPS)
     try {
@@ -1953,11 +1766,11 @@ async function startServer() {
         { timeout: 18000 }
       );
 
-      if (await fileExistsMinBytes(outAudioPath, 2000)) {
+      if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
         return true;
       }
     } catch {
-      safeUnlinkQuiet(outAudioPath);
+      cleanupOut();
     }
 
     // Reliable fallback 2: stream audio directly to disk over forced IPv4 (zero RAM buffering,
@@ -1970,7 +1783,7 @@ async function startServer() {
         maxBytes: 35 * 1024 * 1024,
         timeoutMs: 18000,
       });
-      if (dl.ok && dl.bytes > 2000 && (await fileExistsAsync(rawIpv4Path))) {
+      if (dl.ok && dl.bytes > 2000 && fs.existsSync(rawIpv4Path)) {
         await execFileAsync(
           'ffmpeg',
           [
@@ -1996,14 +1809,20 @@ async function startServer() {
           ],
           { timeout: 25000 }
         );
-        if (await fileExistsMinBytes(outAudioPath, 2000)) {
+        if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
           return true;
         }
       }
     } catch {
-      safeUnlinkQuiet(outAudioPath);
+      cleanupOut();
     } finally {
-      await fs.promises.unlink(rawIpv4Path).catch(() => {});
+      if (fs.existsSync(rawIpv4Path)) {
+        try {
+          fs.unlinkSync(rawIpv4Path);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
     }
     return false;
   }
@@ -2199,7 +2018,7 @@ async function startServer() {
       const nodeReadable = Readable.fromWeb(webStream as never);
       const writeStream = fs.createWriteStream(rawDlPath);
       await pipeline(nodeReadable, writeStream);
-      if (await fileExistsMinBytes(rawDlPath, 2000)) {
+      if (fs.existsSync(rawDlPath) && fs.statSync(rawDlPath).size > 2000) {
         await execFileAsync(
           'ffmpeg',
           [
@@ -2225,14 +2044,20 @@ async function startServer() {
           ],
           { timeout: 25000 }
         );
-        if (await fileExistsMinBytes(outAudioPath, 2000)) {
+        if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
           return true;
         }
       }
     } catch {
       // Ignore download fallback error
     } finally {
-      await fs.promises.unlink(rawDlPath).catch(() => {});
+      if (fs.existsSync(rawDlPath)) {
+        try {
+          fs.unlinkSync(rawDlPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
     }
 
     return false;
@@ -2257,91 +2082,89 @@ async function startServer() {
         now - entry.createdAt < 15 * 60 * 1000 &&
         Math.abs(entry.startSec - safeStart) <= 0.6 &&
         entry.endSec >= reqEnd - 0.8 &&
-        (await fileExistsMinBytes(entry.filePath, 2000))
+        fs.existsSync(entry.filePath) &&
+        fs.statSync(entry.filePath).size > 2000
       ) {
         return entry.filePath;
       }
     }
 
-    // Coalesce duplicate concurrent extractions for the same clip window (e.g., probe + sync + export)
-    const pending = inFlightYtAudioExtractions.get(cacheKey);
-    if (pending) {
-      return pending;
-    }
+    const outAudioPath = path.join(WORK_DIR, `yt-audio-${videoId}-${Date.now()}.m4a`);
+    // Strict overall budget so audio extraction never spins for minutes behind Nginx
+    const deadlineMs = Date.now() + 34000;
 
-    const workPromise = (async (): Promise<string | null> => {
-      const outAudioPath = path.join(WORK_DIR, `yt-audio-${videoId}-${Date.now()}.m4a`);
-      // Strict overall budget so audio extraction never spins for minutes behind Nginx
-      const deadlineMs = Date.now() + 34000;
-
-      try {
-        // 1. Optional external YT audio proxy service (if configured via YT_AUDIO_PROXY_URL)
-        const proxyBase = process.env.YT_AUDIO_PROXY_URL?.trim();
-        if (proxyBase) {
-          try {
-            const proxyUrl = new URL(proxyBase);
-            proxyUrl.searchParams.set('videoId', videoId);
-            proxyUrl.searchParams.set('start', safeStart.toFixed(2));
-            proxyUrl.searchParams.set('duration', safeDur.toFixed(2));
-            const proxyRes = await resilientServerFetch(proxyUrl.toString(), {
-              signal: AbortSignal.timeout(18000),
-            });
-            if (proxyRes.ok) {
-              const ct = (proxyRes.headers.get('content-type') || '').toLowerCase();
-              let streamUrl: string | null = null;
-              if (ct.includes('application/json')) {
-                const json = (await proxyRes.json()) as { url?: string; audioUrl?: string };
-                streamUrl = json.url || json.audioUrl || null;
-              } else if (ct.includes('audio/') || ct.includes('application/octet-stream') || ct.includes('video/')) {
-                const rawProxyPath = path.join(WORK_DIR, `yt-proxy-${videoId}-${Date.now()}.bin`);
-                const buf = Buffer.from(await proxyRes.arrayBuffer());
-                await fs.promises.writeFile(rawProxyPath, buf);
-                streamUrl = rawProxyPath;
-              }
-              if (streamUrl) {
-                try {
-                  await execFileAsync(
-                    'ffmpeg',
-                    [
-                      '-y',
-                      '-threads',
-                      String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-                      '-ss',
-                      safeStart.toFixed(2),
-                      '-t',
-                      safeDur.toFixed(2),
-                      '-i',
-                      streamUrl,
-                      '-vn',
-                      '-c:a',
-                      'aac',
-                      '-ar',
-                      '44100',
-                      '-ac',
-                      '2',
-                      '-b:a',
-                      '128k',
-                      outAudioPath,
-                    ],
-                    { timeout: 25000 }
-                  );
-                  if (await fileExistsMinBytes(outAudioPath, 2000)) {
-                    ytAudioCache.set(cacheKey, {
-                      videoId,
-                      startSec: safeStart,
-                      endSec: reqEnd,
-                      filePath: outAudioPath,
-                      createdAt: Date.now(),
-                    });
-                    return outAudioPath;
-                  }
-                } finally {
-                  if (streamUrl.startsWith(WORK_DIR)) {
-                    await fs.promises.unlink(streamUrl).catch(() => {});
+    try {
+      // 1. Optional external YT audio proxy service (if configured via YT_AUDIO_PROXY_URL)
+      const proxyBase = process.env.YT_AUDIO_PROXY_URL?.trim();
+      if (proxyBase) {
+        try {
+          const proxyUrl = new URL(proxyBase);
+          proxyUrl.searchParams.set('videoId', videoId);
+          proxyUrl.searchParams.set('start', safeStart.toFixed(2));
+          proxyUrl.searchParams.set('duration', safeDur.toFixed(2));
+          const proxyRes = await resilientServerFetch(proxyUrl.toString(), {
+            signal: AbortSignal.timeout(18000),
+          });
+          if (proxyRes.ok) {
+            const ct = (proxyRes.headers.get('content-type') || '').toLowerCase();
+            let streamUrl: string | null = null;
+            if (ct.includes('application/json')) {
+              const json = (await proxyRes.json()) as { url?: string; audioUrl?: string };
+              streamUrl = json.url || json.audioUrl || null;
+            } else if (ct.includes('audio/') || ct.includes('application/octet-stream') || ct.includes('video/')) {
+              const rawProxyPath = path.join(WORK_DIR, `yt-proxy-${videoId}-${Date.now()}.bin`);
+              const buf = Buffer.from(await proxyRes.arrayBuffer());
+              fs.writeFileSync(rawProxyPath, buf);
+              streamUrl = rawProxyPath;
+            }
+            if (streamUrl) {
+              try {
+                await execFileAsync(
+                  'ffmpeg',
+                  [
+                    '-y',
+                    '-threads',
+                    String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+                    '-ss',
+                    safeStart.toFixed(2),
+                    '-t',
+                    safeDur.toFixed(2),
+                    '-i',
+                    streamUrl,
+                    '-vn',
+                    '-c:a',
+                    'aac',
+                    '-ar',
+                    '44100',
+                    '-ac',
+                    '2',
+                    '-b:a',
+                    '128k',
+                    outAudioPath,
+                  ],
+                  { timeout: 25000 }
+                );
+                if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
+                  ytAudioCache.set(cacheKey, {
+                    videoId,
+                    startSec: safeStart,
+                    endSec: reqEnd,
+                    filePath: outAudioPath,
+                    createdAt: Date.now(),
+                  });
+                  return outAudioPath;
+                }
+              } finally {
+                if (streamUrl.startsWith(WORK_DIR) && fs.existsSync(streamUrl)) {
+                  try {
+                    fs.unlinkSync(streamUrl);
+                  } catch {
+                    // Ignore cleanup error
                   }
                 }
               }
             }
+          }
         } catch {
           // Continue to OAuth / InnerTube methods
         }
@@ -2497,7 +2320,7 @@ async function startServer() {
       if (Date.now() < deadlineMs) {
         const localYtDlp = path.resolve(process.cwd(), 'bin', 'yt-dlp');
         const ytDlpCandidates = [
-          ...((await fileExistsAsync(localYtDlp)) ? [localYtDlp] : []),
+          ...(fs.existsSync(localYtDlp) ? [localYtDlp] : []),
           'yt-dlp',
         ];
         for (const bin of ytDlpCandidates) {
@@ -2548,29 +2371,24 @@ async function startServer() {
       // Ignore extraction failure
     }
 
-    await fs.promises.unlink(outAudioPath).catch(() => {});
-    return null;
-    })();
-
-    inFlightYtAudioExtractions.set(cacheKey, workPromise);
-    try {
-      return await workPromise;
-    } finally {
-      if (inFlightYtAudioExtractions.get(cacheKey) === workPromise) {
-        inFlightYtAudioExtractions.delete(cacheKey);
+    if (fs.existsSync(outAudioPath)) {
+      try {
+        fs.unlinkSync(outAudioPath);
+      } catch {
+        // Ignore cleanup failure
       }
     }
+    return null;
   }
 
-  async function resolveUploadRawPath(uploadId: string): Promise<string | null> {
+  function resolveUploadRawPath(uploadId: string): string | null {
     const cleanId = path.basename(uploadId);
     if (!cleanId) return null;
     const fromMem = mediaFileRegistry.get(`raw-${cleanId}`);
-    if (fromMem && (await fileExistsAsync(fromMem))) return fromMem;
+    if (fromMem && fs.existsSync(fromMem)) return fromMem;
     try {
       const prefix = `${cleanId}.raw`;
-      const names = await fs.promises.readdir(MEDIA_DIR);
-      const found = names.find((f) => f.startsWith(prefix));
+      const found = fs.readdirSync(MEDIA_DIR).find((f) => f.startsWith(prefix));
       if (found) {
         const full = path.join(MEDIA_DIR, found);
         mediaFileRegistry.set(`raw-${cleanId}`, full);
@@ -2590,7 +2408,7 @@ async function startServer() {
     signal?: AbortSignal
   ): Promise<VideoSource> {
     if (signal?.aborted) throw createServerAbortError();
-    if (!(await fileExistsMinBytes(rawPath, 64))) {
+    if (!fs.existsSync(rawPath) || fs.statSync(rawPath).size < 64) {
       throw new Error(
         'Prijenos video fajla nije uspio (primljen prazan fajl). Provjerite konekciju i pokušajte ponovo.'
       );
@@ -2775,8 +2593,8 @@ async function startServer() {
           }
         }
         finalHasAudio = true;
-        if (rawPath !== finalPath) {
-          safeUnlinkQuiet(rawPath);
+        if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+          fs.unlinkSync(rawPath);
         }
       } else if (canDirectAcceptWebm) {
         // Low-resource fast-accept: zero-CPU WebM stream-copy remux (writes clean cues/duration in ~50ms)
@@ -2785,13 +2603,13 @@ async function startServer() {
             timeout: 60000,
             signal,
           });
-          if (rawPath !== finalPath) {
-            safeUnlinkQuiet(rawPath);
+          if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+            fs.unlinkSync(rawPath);
           }
         } catch (remuxErr) {
           if (isServerAbortError(remuxErr) || signal?.aborted) throw createServerAbortError();
           if (rawPath !== finalPath) {
-            await fs.promises.rename(rawPath, finalPath);
+            fs.renameSync(rawPath, finalPath);
           }
         }
         finalHasAudio = rawHasAudibleAudio;
@@ -2822,13 +2640,13 @@ async function startServer() {
                 ]
               : ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', finalPath];
           await execFileAsync('ffmpeg', remuxArgs, { timeout: 120000, signal });
-          if (rawPath !== finalPath) {
-            safeUnlinkQuiet(rawPath);
+          if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+            fs.unlinkSync(rawPath);
           }
         } catch (remuxErr) {
           if (isServerAbortError(remuxErr) || signal?.aborted) throw createServerAbortError();
           if (rawPath !== finalPath) {
-            await fs.promises.rename(rawPath, finalPath);
+            fs.renameSync(rawPath, finalPath);
           }
         }
         finalHasAudio = rawHasAudibleAudio;
@@ -2890,8 +2708,8 @@ async function startServer() {
             { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs, signal }
           );
         }
-        if (rawPath !== finalPath) {
-          safeUnlinkQuiet(rawPath);
+        if (rawPath !== finalPath && fs.existsSync(rawPath)) {
+          fs.unlinkSync(rawPath);
         }
         finalHasAudio = transcodedAudioOk && rawHasAudibleAudio;
       }
@@ -2907,17 +2725,21 @@ async function startServer() {
     } finally {
       // Cached YouTube audio slices in ytAudioCache are preserved briefly for export reuse;
       // only clean up non-cached temp files here.
-      if (muxedYtAudioPath) {
+      if (muxedYtAudioPath && fs.existsSync(muxedYtAudioPath)) {
         const isCached = Array.from(ytAudioCache.values()).some(
           (entry) => entry.filePath === muxedYtAudioPath
         );
         if (!isCached) {
-          safeUnlinkQuiet(muxedYtAudioPath);
+          try {
+            fs.unlinkSync(muxedYtAudioPath);
+          } catch {
+            // Ignore cleanup error
+          }
         }
       }
     }
 
-    if (!(await fileExistsMinBytes(finalPath, 256))) {
+    if (!fs.existsSync(finalPath) || fs.statSync(finalPath).size < 256) {
       throw new Error(
         'Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.'
       );
@@ -2964,86 +2786,27 @@ async function startServer() {
     };
   }
 
-  const createSafeRawUploadPath = (uploadId: string, origName: string): string => {
-    const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) || '.bin';
-    const candidate = path.resolve(MEDIA_DIR, `${uploadId}.raw${safeExt}`);
-    const resolvedMediaDir = path.resolve(MEDIA_DIR);
-    if (!candidate.startsWith(resolvedMediaDir + path.sep)) {
-      throw new Error('Invalid upload target path.');
-    }
-    return candidate;
-  };
-
-  const ensureUploadSessionFileHandle = async (
-    session: UploadSessionRecord
-  ): Promise<fs.promises.FileHandle> => {
-    if (session.fh) return session.fh;
-    if (!session.openPromise) {
-      session.openPromise = (async () => {
-        try {
-          const handle = await fs.promises.open(session.rawPath, 'r+');
-          session.fh = handle;
-          return handle;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code;
-          if (code === 'ENOENT') {
-            await fs.promises.mkdir(MEDIA_DIR, { recursive: true });
-            const handle = await fs.promises.open(session.rawPath, 'w+');
-            session.fh = handle;
-            return handle;
-          }
-          throw err;
-        } finally {
-          session.openPromise = null;
-        }
-      })();
-    }
-    return session.openPromise;
-  };
-
-  const registerUploadSession = (uploadId: string, origName: string): UploadSessionRecord => {
-    const existing = uploadSessions.get(uploadId);
-    if (existing) {
-      existing.lastActivityAt = Date.now();
-      return existing;
-    }
-    const rawPath = createSafeRawUploadPath(uploadId, origName);
-    mediaFileRegistry.set(`raw-${uploadId}`, rawPath);
-    const now = Date.now();
-    const record: UploadSessionRecord = {
-      uploadId,
-      rawPath,
-      createdAt: now,
-      lastActivityAt: now,
-      aborted: false,
-      fh: null,
-      openPromise: null,
-      activeWrites: 0,
-    };
-    uploadSessions.set(uploadId, record);
-    return record;
-  };
-
-  const handleInitUpload = async (req: express.Request, res: express.Response) => {
+  app.post('/api/upload/init', async (req, res) => {
     try {
-      const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const origName = String(
-        req.body?.filename ?? req.query.filename ?? 'video.mp4'
-      );
-      const session = registerUploadSession(uploadId, origName);
-      // Pre-open the file handle asynchronously so chunk 0 writes with 0 extra open syscalls
-      await ensureUploadSessionFileHandle(session);
+      const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const origName = String(req.body?.filename ?? 'video.mp4');
+      const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+      const rawPath = path.join(MEDIA_DIR, `${uploadId}.raw${safeExt}`);
+      await fs.promises.writeFile(rawPath, Buffer.alloc(0));
+      mediaFileRegistry.set(`raw-${uploadId}`, rawPath);
+      const now = Date.now();
+      uploadSessions.set(uploadId, {
+        uploadId,
+        rawPath,
+        createdAt: now,
+        lastActivityAt: now,
+        aborted: false,
+      });
       res.json({ uploadId });
     } catch (err) {
-      res
-        .status(500)
-        .json({ error: err instanceof Error ? err.message : 'Could not initialize upload.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not initialize upload.' });
     }
-  };
-
-  // Support both GET (bodyless, immune to iOS WKWebView POST-socket stalls) and POST init
-  app.get('/api/upload/init', handleInitUpload);
-  app.post('/api/upload/init', handleInitUpload);
+  });
 
   app.post(
     '/api/upload/chunk',
@@ -3055,40 +2818,16 @@ async function startServer() {
           res.status(400).json({ error: 'Invalid upload session ID.' });
           return;
         }
-        if (abortedUploadIds.has(uploadId)) {
-          res.status(409).json({ error: 'Upload was canceled.' });
-          return;
-        }
-        let session = uploadSessions.get(uploadId);
+        const session = uploadSessions.get(uploadId);
         if (session?.aborted) {
           res.status(409).json({ error: 'Upload was canceled.' });
           return;
         }
-        if (!session) {
-          // Check if an existing raw file exists from an earlier init, OR seamlessly auto-init a valid client upload ID
-          const existingRaw = await resolveUploadRawPath(uploadId);
-          if (existingRaw) {
-            const now = Date.now();
-            session = {
-              uploadId,
-              rawPath: existingRaw,
-              createdAt: now,
-              lastActivityAt: now,
-              aborted: false,
-              fh: null,
-              openPromise: null,
-              activeWrites: 0,
-            };
-            uploadSessions.set(uploadId, session);
-          } else if (isValidClientUploadId(uploadId)) {
-            const origName = String(req.query.filename ?? 'video.mp4');
-            session = registerUploadSession(uploadId, origName);
-          } else {
-            res.status(404).json({ error: 'Upload session not found.' });
-            return;
-          }
+        const rawPath = session?.rawPath ?? resolveUploadRawPath(uploadId);
+        if (!rawPath || !fs.existsSync(rawPath)) {
+          res.status(404).json({ error: 'Upload session not found.' });
+          return;
         }
-
         let buf: Buffer | null = null;
         if (Buffer.isBuffer(req.body)) {
           buf = req.body;
@@ -3103,41 +2842,27 @@ async function startServer() {
           res.status(400).json({ error: 'Empty file chunk.' });
           return;
         }
-
-        session.lastActivityAt = Date.now();
-        session.activeWrites += 1;
-        try {
-          const offsetRaw = req.query.offset;
-          const offset =
-            typeof offsetRaw === 'string' && /^\d+$/.test(offsetRaw)
-              ? Number.parseInt(offsetRaw, 10)
-              : null;
-          if (
-            offset !== null &&
-            Number.isSafeInteger(offset) &&
-            offset >= 0 &&
-            offset <= 500 * 1024 * 1024
-          ) {
-            // Non-blocking idempotent positional write on cached FileHandle (1 open per upload, 0 event-loop blocking)
-            const fh = await ensureUploadSessionFileHandle(session);
-            if (session.aborted || abortedUploadIds.has(uploadId)) {
-              res.status(409).json({ error: 'Upload was canceled.' });
-              return;
-            }
+        if (session) session.lastActivityAt = Date.now();
+        const offsetRaw = req.query.offset;
+        const offset =
+          typeof offsetRaw === 'string' && /^\d+$/.test(offsetRaw)
+            ? Number.parseInt(offsetRaw, 10)
+            : null;
+        if (offset !== null && Number.isSafeInteger(offset) && offset >= 0 && offset <= 500 * 1024 * 1024) {
+          // Non-blocking idempotent positional write: supports parallel chunks & retries without blocking Node's event loop
+          const fh = await fs.promises.open(rawPath, 'r+');
+          try {
             await fh.write(buf, 0, buf.length, offset);
-          } else {
-            await fs.promises.appendFile(session.rawPath, buf);
+          } finally {
+            await fh.close();
           }
-        } finally {
-          session.activeWrites = Math.max(0, session.activeWrites - 1);
+        } else {
+          await fs.promises.appendFile(rawPath, buf);
         }
-
-        session.lastActivityAt = Date.now();
+        if (session) session.lastActivityAt = Date.now();
         res.json({ ok: true, bytes: buf.length });
       } catch (err) {
-        res
-          .status(500)
-          .json({ error: err instanceof Error ? err.message : 'Failed to upload file chunk.' });
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to upload file chunk.' });
       }
     }
   );
@@ -3157,41 +2882,13 @@ async function startServer() {
             endSec: Number(req.body.youtubeAudio.endSec ?? 0),
           }
         : undefined;
-    if (uploadId && abortedUploadIds.has(uploadId)) {
-      res.status(409).json({ error: 'Upload was canceled.' });
-      return;
-    }
-    // Idempotent retry: if a mobile 5G handoff caused /complete to be retried for an already-queued upload, return the active jobId cleanly
-    if (isAsync && uploadId) {
-      const existingJobId = completedUploadToUploadJob.get(uploadId);
-      const existingJob = existingJobId ? uploadJobs.get(existingJobId) : undefined;
-      if (existingJob && existingJob.status !== 'canceled') {
-        existingJob.lastPollAt = Date.now();
-        const qPos = ffmpegQueue.getQueuePosition(existingJob.id);
-        res.status(202).json({
-          jobId: existingJob.id,
-          status: existingJob.status,
-          queueWaiting: existingJob.status === 'queued' && Boolean(qPos?.waiting),
-          queuePosition: qPos?.position ?? (existingJob.status === 'queued' ? 2 : 1),
-          queueTotal: qPos?.total ?? Math.max(1, ffmpegQueue.totalCount),
-        });
-        return;
-      }
-    }
     const session = uploadId ? uploadSessions.get(uploadId) : undefined;
     if (session?.aborted) {
       res.status(409).json({ error: 'Upload was canceled.' });
       return;
     }
-    if (session) {
-      await closeUploadSessionHandle(session);
-    }
-    const rawPath = uploadId ? session?.rawPath ?? (await resolveUploadRawPath(uploadId)) : null;
-    if (!rawPath) {
-      res.status(404).json({ error: 'Uploaded file was not found on the server.' });
-      return;
-    }
-    if (!(await fileExistsAsync(rawPath))) {
+    const rawPath = uploadId ? session?.rawPath ?? resolveUploadRawPath(uploadId) : null;
+    if (!rawPath || !fs.existsSync(rawPath)) {
       res.status(404).json({ error: 'Uploaded file was not found on the server.' });
       return;
     }
@@ -3218,7 +2915,6 @@ async function startServer() {
         uploadId,
       };
       uploadJobs.set(jobId, job);
-      if (uploadId) completedUploadToUploadJob.set(uploadId, jobId);
 
       void ffmpegQueue
         .enqueueWithId(
@@ -3357,7 +3053,7 @@ async function startServer() {
         const id = `upload-${Date.now()}`;
         const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
         const rawPath = path.join(MEDIA_DIR, `${id}.raw${safeExt}`);
-        await fs.promises.writeFile(rawPath, buffer);
+        fs.writeFileSync(rawPath, buffer);
         const source = await finalizeUploadedMedia(rawPath, origName, id);
         res.json({ source });
       } catch (err) {
@@ -3378,7 +3074,13 @@ async function startServer() {
 
       // Clear stale cached oauth credentials so clicking "New code" always issues a fresh device code
       const cachedCredsFile = path.join(YT_CACHE_DIR, 'youtubei_oauth_credentials');
-      await fs.promises.unlink(cachedCredsFile).catch(() => {});
+      if (fs.existsSync(cachedCredsFile)) {
+        try {
+          fs.unlinkSync(cachedCredsFile);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
 
       const yt = await Innertube.create({
         client_type: ClientType.TV,
@@ -3486,7 +3188,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/youtube/auth/cookie', async (req, res) => {
+  app.post('/api/youtube/auth/cookie', (req, res) => {
     const rawCookie = typeof req.body?.cookie === 'string' ? req.body.cookie : '';
     const normalized = normalizeCookieInput(rawCookie);
     if (!normalized) {
@@ -3495,8 +3197,7 @@ async function startServer() {
       });
       return;
     }
-    cachedYtCookie = normalized;
-    await fs.promises.writeFile(YT_COOKIE_FILE, normalized, 'utf8');
+    fs.writeFileSync(YT_COOKIE_FILE, normalized, 'utf8');
     ytAudioCache.clear();
     res.json({ ok: true, status: getYouTubeAuthStatus() });
   });
@@ -3505,10 +3206,14 @@ async function startServer() {
     pendingYtDeviceAuth = null;
     ytAudioCache.clear();
     cachedOAuthYtClient = null;
-    cachedYtOAuthTokens = null;
-    cachedYtCookie = null;
     for (const f of [YT_OAUTH_FILE, YT_COOKIE_FILE, path.join(YT_CACHE_DIR, 'youtubei_oauth_credentials')]) {
-      await fs.promises.unlink(f).catch(() => {});
+      if (fs.existsSync(f)) {
+        try {
+          fs.unlinkSync(f);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
     }
     res.json({ ok: true, status: getYouTubeAuthStatus() });
   });
@@ -3633,14 +3338,24 @@ async function startServer() {
           throw muxErr;
         }
       }
-      await fs.promises.rename(tempMuxPath, finalPath);
-      if (mediaPath !== finalPath) {
-        safeUnlinkQuiet(mediaPath);
+      fs.renameSync(tempMuxPath, finalPath);
+      if (mediaPath !== finalPath && fs.existsSync(mediaPath)) {
+        try {
+          fs.unlinkSync(mediaPath);
+        } catch {
+          // Ignore cleanup
+        }
       }
       mediaFileRegistry.set(baseId, finalPath);
       mediaFileRegistry.set(finalFileName, finalPath);
     } finally {
-      await fs.promises.unlink(tempMuxPath).catch(() => {});
+      if (fs.existsSync(tempMuxPath)) {
+        try {
+          fs.unlinkSync(tempMuxPath);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
     }
 
     const hasAudio = await probeHasAudibleAudio(finalPath);
@@ -3656,8 +3371,8 @@ async function startServer() {
   app.post('/api/media/:id/sync-youtube-audio', async (req, res) => {
     try {
       const safeId = path.basename(req.params.id);
-      const mediaPath = await resolveMediaPath(safeId);
-      if (!mediaPath || !(await fileExistsAsync(mediaPath))) {
+      const mediaPath = resolveMediaPath(safeId);
+      if (!mediaPath || !fs.existsSync(mediaPath)) {
         res.status(404).json({ error: 'Recorded media file not found on server.' });
         return;
       }
@@ -3874,7 +3589,7 @@ async function startServer() {
     const sliceKey = `${videoId}-${Math.round(clipStart)}-${Math.round(clipEnd)}`;
     const cachedSlice = path.join(MEDIA_DIR, `${sliceKey}.mp4`);
 
-    if (await fileExistsMinBytes(cachedSlice, 20000)) {
+    if (fs.existsSync(cachedSlice) && fs.statSync(cachedSlice).size > 20000) {
       mediaFileRegistry.set(sliceKey, cachedSlice);
       mediaFileRegistry.set(`${sliceKey}.mp4`, cachedSlice);
       const probed = await probeDuration(cachedSlice);
@@ -3967,7 +3682,7 @@ async function startServer() {
                 ],
                 { timeout: 60000 }
               );
-              if (await fileExistsMinBytes(cachedSlice, 20000)) {
+              if (fs.existsSync(cachedSlice) && fs.statSync(cachedSlice).size > 20000) {
                 mediaFileRegistry.set(sliceKey, cachedSlice);
                 mediaFileRegistry.set(`${sliceKey}.mp4`, cachedSlice);
                 const probed = await probeDuration(cachedSlice);
@@ -4025,7 +3740,7 @@ async function startServer() {
     clipStartOffset?: number;
     end: number;
   }): Promise<{ mediaPath: string | null; audioPath: string | null; hasAudio: boolean }> {
-    const mediaPath = await resolveMediaPath(params.videoId);
+    const mediaPath = resolveMediaPath(params.videoId);
     if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
       return { mediaPath, audioPath: mediaPath, hasAudio: true };
     }
@@ -4057,8 +3772,6 @@ async function startServer() {
     language?: string;
     scriptText?: string;
     transcriptHint?: CaptionSegment[];
-    timelineClips?: CaptionTimelineClipInput[];
-    masterSpeed?: number;
   }): Promise<{
     segments: CaptionSegment[];
     intervals: { start: number; end: number }[];
@@ -4077,19 +3790,13 @@ async function startServer() {
       language = 'auto',
       scriptText = '',
       transcriptHint = [],
-      timelineClips,
-      masterSpeed = 1,
     } = params;
-
-    const timeline = normalizeCaptionTimelineClips(timelineClips, masterSpeed, start, end);
-    const tlStart = 0;
-    const tlEnd = timeline.totalTimelineDuration;
 
     const { mediaPath, audioPath, hasAudio } = await resolveCaptionsAudioSource({
       videoId,
       youtubeId,
       clipStartOffset,
-      end: Math.max(end, timeline.maxSourceEnd),
+      end,
     });
 
     const trimmedScript = scriptText.trim();
@@ -4102,11 +3809,12 @@ async function startServer() {
             [
               '-i',
               audioPath,
-              '-filter_complex',
-              buildCaptionPcmFilterComplex(timeline.spans, 'silencedetect=noise=-32dB:d=0.35'),
-              '-map',
-              '[aout]',
+              ...(start > 0 ? ['-ss', start.toFixed(3)] : []),
+              '-t',
+              Math.max(0.5, end - start).toFixed(3),
               '-vn',
+              '-af',
+              'silencedetect=noise=-32dB:d=0.35',
               '-f',
               'null',
               '-',
@@ -4121,7 +3829,7 @@ async function startServer() {
               : '';
         }
       }
-      const intervals = parseSilenceDetectOutput(silenceStderr, tlStart, tlEnd);
+      const intervals = parseSilenceDetectOutput(silenceStderr, start, end);
       return {
         segments: alignScriptToIntervals(trimmedScript, intervals, pace),
         intervals,
@@ -4132,20 +3840,20 @@ async function startServer() {
 
     const sampleMatch = SAMPLE_CLIPS.find((s) => s.id === videoId);
     if (sampleMatch) {
-      const sampleSourceSegs: CaptionSegment[] = sampleMatch.script.map((l, idx) => ({
-        id: `sample-${idx}`,
-        start: l.start,
-        end: l.end,
-        text: l.text,
-        words: distributeWordTimings(l.text, l.start, l.end),
-      }));
-      const mappedSample = remapSourceCaptionsToTimeline(sampleSourceSegs, timeline.spans);
-      const sampleIntervals = mappedSample.map((l) => ({ start: l.start, end: l.end }));
-      const fullText = mappedSample.map((l) => l.text).join(' ');
+      const fullText = sampleMatch.script
+        .filter((l) => l.end >= start && l.start <= end)
+        .map((l) => l.text)
+        .join(' ');
+      const sampleIntervals = sampleMatch.script
+        .filter((l) => l.end >= start && l.start <= end)
+        .map((l) => ({
+          start: Math.max(start, l.start),
+          end: Math.min(end, l.end),
+        }));
       return {
         segments: alignScriptToIntervals(
           fullText || sampleMatch.script.map((l) => l.text).join(' '),
-          sampleIntervals.length > 0 ? sampleIntervals : [{ start: tlStart, end: tlEnd }],
+          sampleIntervals,
           pace
         ),
         intervals: sampleIntervals,
@@ -4156,12 +3864,7 @@ async function startServer() {
 
     // 1. Try embedded subtitle stream in the uploaded video file (if present)
     if (mediaPath) {
-      const embeddedRaw = await extractEmbeddedSubtitles(
-        mediaPath,
-        timeline.minSourceStart,
-        timeline.maxSourceEnd
-      );
-      const embedded = remapSourceCaptionsToTimeline(embeddedRaw, timeline.spans);
+      const embedded = await extractEmbeddedSubtitles(mediaPath, start, end);
       if (embedded.length > 0) {
         return {
           segments: embedded,
@@ -4172,15 +3875,14 @@ async function startServer() {
       }
     }
 
-    // 2. Real 100% Local Whisper Small ONNX speech-to-text from edited timeline clips ONLY
+    // 2. Real 100% Local Whisper Small ONNX speech-to-text from video OR extracted YouTube audio
     if (audioPath && hasAudio) {
       const transcribed = await transcribeWithLocalWhisper({
         mediaPath: audioPath,
-        start: tlStart,
-        end: tlEnd,
+        start,
+        end,
         language,
         pace,
-        timelineSpans: timeline.spans,
       });
       if (transcribed.segments.length > 0) {
         return {
@@ -4202,31 +3904,32 @@ async function startServer() {
       };
     }
 
-    // 3. Fallback: YouTube transcript hint remapped strictly onto edited timeline clips
-    let sourceHint: CaptionSegment[] = Array.isArray(transcriptHint) ? transcriptHint : [];
-    if (sourceHint.length === 0 && youtubeId) {
+    // 3. Fallback: YouTube transcript hint if audio download wasn't possible
+    let clippedHint = Array.isArray(transcriptHint)
+      ? transcriptHint.filter((s) => s.end >= start && s.start <= end)
+      : [];
+    if (clippedHint.length === 0 && youtubeId) {
       const fetchedHint = await extractYouTubeTranscriptHint(
         youtubeId,
-        clipStartOffset + timeline.minSourceStart,
-        clipStartOffset + timeline.maxSourceEnd
+        clipStartOffset + start,
+        clipStartOffset + end
       );
-      sourceHint = fetchedHint.map((s) => ({
+      clippedHint = fetchedHint.map((s) => ({
         ...s,
-        start: Math.round((s.start + timeline.minSourceStart) * 100) / 100,
-        end: Math.round((s.end + timeline.minSourceStart) * 100) / 100,
+        start: Math.round((s.start + start) * 100) / 100,
+        end: Math.round((s.end + start) * 100) / 100,
         words: s.words.map((w) => ({
           ...w,
-          start: Math.round((w.start + timeline.minSourceStart) * 100) / 100,
-          end: Math.round((w.end + timeline.minSourceStart) * 100) / 100,
+          start: Math.round((w.start + start) * 100) / 100,
+          end: Math.round((w.end + start) * 100) / 100,
         })),
       }));
     }
-    const remappedHint = remapSourceCaptionsToTimeline(sourceHint, timeline.spans);
-    if (remappedHint.length > 0) {
-      const hintText = remappedHint.map((s) => s.text).join(' ');
-      const hintIntervals = remappedHint.map((s) => ({
-        start: Math.max(tlStart, s.start),
-        end: Math.min(tlEnd, s.end),
+    if (clippedHint.length > 0) {
+      const hintText = clippedHint.map((s) => s.text).join(' ');
+      const hintIntervals = clippedHint.map((s) => ({
+        start: Math.max(start, s.start),
+        end: Math.min(end, s.end),
       }));
       return {
         segments: alignScriptToIntervals(hintText, hintIntervals, pace),
@@ -4258,8 +3961,6 @@ async function startServer() {
         language = 'auto',
         scriptText = '',
         transcriptHint = [],
-        timelineClips,
-        masterSpeed = 1,
       } = req.body as {
         videoId: string;
         youtubeId?: string;
@@ -4270,8 +3971,6 @@ async function startServer() {
         language?: string;
         scriptText?: string;
         transcriptHint?: CaptionSegment[];
-        timelineClips?: CaptionTimelineClipInput[];
-        masterSpeed?: number;
       };
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 1, Number(endTime) || start + 10);
@@ -4286,8 +3985,6 @@ async function startServer() {
         language,
         scriptText,
         transcriptHint,
-        timelineClips,
-        masterSpeed: Number(masterSpeed) || 1,
       });
       if (result.error && result.segments.length === 0) {
         res.status(422).json(result);
@@ -4312,8 +4009,6 @@ async function startServer() {
         pace = 'short',
         transcriptHint = [],
         groqApiKey: bodyGroqKey,
-        timelineClips,
-        masterSpeed = 1,
       } = req.body as {
         videoId: string;
         kind?: string;
@@ -4326,8 +4021,6 @@ async function startServer() {
         pace?: 'short' | 'medium' | 'sentence';
         transcriptHint?: CaptionSegment[];
         groqApiKey?: string;
-        timelineClips?: CaptionTimelineClipInput[];
-        masterSpeed?: number;
       };
 
       const headerGroqKey =
@@ -4348,32 +4041,24 @@ async function startServer() {
 
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 1, Number(endTime) || start + 10);
-      const timeline = normalizeCaptionTimelineClips(
-        timelineClips,
-        Number(masterSpeed) || 1,
-        start,
-        end
-      );
-      const tlStart = 0;
-      const tlEnd = timeline.totalTimelineDuration;
       const normLang = normalizeCaptionLanguageParam(language);
 
       const sampleMatch = SAMPLE_CLIPS.find((s) => s.id === videoId);
       if (sampleMatch) {
-        const sampleSourceSegs: CaptionSegment[] = sampleMatch.script.map((l, idx) => ({
-          id: `sample-${idx}`,
-          start: l.start,
-          end: l.end,
-          text: l.text,
-          words: distributeWordTimings(l.text, l.start, l.end),
-        }));
-        const mappedSample = remapSourceCaptionsToTimeline(sampleSourceSegs, timeline.spans);
-        const sampleIntervals = mappedSample.map((l) => ({ start: l.start, end: l.end }));
-        const fullText = mappedSample.map((l) => l.text).join(' ');
+        const fullText = sampleMatch.script
+          .filter((l) => l.end >= start && l.start <= end)
+          .map((l) => l.text)
+          .join(' ');
+        const sampleIntervals = sampleMatch.script
+          .filter((l) => l.end >= start && l.start <= end)
+          .map((l) => ({
+            start: Math.max(start, l.start),
+            end: Math.min(end, l.end),
+          }));
         res.json({
           segments: alignScriptToIntervals(
             fullText || sampleMatch.script.map((l) => l.text).join(' '),
-            sampleIntervals.length > 0 ? sampleIntervals : [{ start: tlStart, end: tlEnd }],
+            sampleIntervals,
             pace
           ),
           mode: 'groq-sample-sync',
@@ -4387,25 +4072,19 @@ async function startServer() {
         videoId,
         youtubeId,
         clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
-        end: Math.max(end, timeline.maxSourceEnd),
+        end,
       });
 
       if (audioPath && hasAudio) {
-        const { samples, rmsFrames, overallRms } = await extractPcm16kMono(
-          audioPath,
-          tlStart,
-          tlEnd,
-          true,
-          timeline.spans
-        );
+        const { samples, rmsFrames, overallRms } = await extractPcm16kMono(audioPath, start, end, true);
         if (samples.length >= 400 && overallRms >= 0.0025) {
-          const speechWindows = splitAudioIntoSpeechWindows(rmsFrames, tlStart, tlEnd, 0.05, 18, 9, 22)
+          const speechWindows = splitAudioIntoSpeechWindows(rmsFrames, start, end, 0.05, 18, 9, 22)
             .filter((w) => w.hasSpeech);
 
           const effectiveWindows =
             speechWindows.length > 0
               ? speechWindows
-              : [{ start: tlStart, end: Math.min(tlEnd, tlStart + 22), hasSpeech: true }];
+              : [{ start, end: Math.min(end, start + 22), hasSpeech: true }];
 
           let resolvedIso = normLang.isoCode;
           let resolvedLabel = normLang.displayLabel;
@@ -4413,8 +4092,8 @@ async function startServer() {
 
           const runGroqWindow = async (winIdx: number, langOverride?: string) => {
             const win = effectiveWindows[winIdx];
-            const sIdx = Math.max(0, Math.floor((win.start - tlStart) * 16000));
-            const eIdx = Math.min(samples.length, Math.ceil((win.end - tlStart) * 16000));
+            const sIdx = Math.max(0, Math.floor((win.start - start) * 16000));
+            const eIdx = Math.min(samples.length, Math.ceil((win.end - start) * 16000));
             if (eIdx - sIdx < 1600) return { segments: [] as CaptionSegment[] };
 
             const wavBuffer = encodePcm16MonoWav(samples, sIdx, eIdx, 16000);
@@ -4426,7 +4105,7 @@ async function startServer() {
               language: langOverride,
               pace,
               rmsFrames,
-              clipStart: tlStart,
+              clipStart: start,
             });
           };
 
@@ -4436,7 +4115,7 @@ async function startServer() {
           let firstDoneIdx = -1;
           if (normLang.isAuto) {
             const langWindows = selectLanguageDetectionWindows(samples, 16000, 16, 1);
-            firstDoneIdx = pickBestLanguageWindowIndex(effectiveWindows, langWindows[0], tlStart);
+            firstDoneIdx = pickBestLanguageWindowIndex(effectiveWindows, langWindows[0], start);
             const firstRes = await runGroqWindow(firstDoneIdx, 'auto');
             chunkResults[firstDoneIdx] = firstRes.segments;
             if (firstRes.detectedIso) resolvedIso = firstRes.detectedIso;
@@ -4472,8 +4151,8 @@ async function startServer() {
               for (const seg of splitCaptionSegmentByPace(rawSeg, pace)) {
                 const prev = mergedSegments[mergedSegments.length - 1];
                 const s = prev ? Math.max(seg.start, prev.end) : seg.start;
-                if (s >= tlEnd - 0.05) continue;
-                const e = Math.max(s + 0.2, Math.min(tlEnd, seg.end));
+                if (s >= end - 0.05) continue;
+                const e = Math.max(s + 0.2, Math.min(end, seg.end));
                 mergedSegments.push({
                   id: `groq-${mergedSegments.length + 1}-${Math.round(s * 100)}`,
                   start: Math.round(s * 100) / 100,
@@ -4519,32 +4198,33 @@ async function startServer() {
         }
       }
 
-      // Transcript hint fallback remapped strictly onto edited timeline clips
-      let sourceHint: CaptionSegment[] = Array.isArray(transcriptHint) ? transcriptHint : [];
-      if (sourceHint.length === 0 && youtubeId) {
+      // Transcript hint fallback if YouTube audio could not be downloaded
+      let clippedHint = Array.isArray(transcriptHint)
+        ? transcriptHint.filter((s) => s.end >= start && s.start <= end)
+        : [];
+      if (clippedHint.length === 0 && youtubeId) {
         const cleanOffset = Math.max(0, Number(clipStartOffset) || 0);
         const fetchedHint = await extractYouTubeTranscriptHint(
           youtubeId,
-          cleanOffset + timeline.minSourceStart,
-          cleanOffset + timeline.maxSourceEnd
+          cleanOffset + start,
+          cleanOffset + end
         );
-        sourceHint = fetchedHint.map((s) => ({
+        clippedHint = fetchedHint.map((s) => ({
           ...s,
-          start: Math.round((s.start + timeline.minSourceStart) * 100) / 100,
-          end: Math.round((s.end + timeline.minSourceStart) * 100) / 100,
+          start: Math.round((s.start + start) * 100) / 100,
+          end: Math.round((s.end + start) * 100) / 100,
           words: s.words.map((w) => ({
             ...w,
-            start: Math.round((w.start + timeline.minSourceStart) * 100) / 100,
-            end: Math.round((w.end + timeline.minSourceStart) * 100) / 100,
+            start: Math.round((w.start + start) * 100) / 100,
+            end: Math.round((w.end + start) * 100) / 100,
           })),
         }));
       }
-      const remappedHint = remapSourceCaptionsToTimeline(sourceHint, timeline.spans);
-      if (remappedHint.length > 0) {
-        const hintText = remappedHint.map((s) => s.text).join(' ');
-        const hintIntervals = remappedHint.map((s) => ({
-          start: Math.max(tlStart, s.start),
-          end: Math.min(tlEnd, s.end),
+      if (clippedHint.length > 0) {
+        const hintText = clippedHint.map((s) => s.text).join(' ');
+        const hintIntervals = clippedHint.map((s) => ({
+          start: Math.max(start, s.start),
+          end: Math.min(end, s.end),
         }));
         res.json({
           segments: alignScriptToIntervals(hintText, hintIntervals, pace),
@@ -4582,7 +4262,7 @@ async function startServer() {
       const startTime = Math.max(0, Number(req.body?.startTime ?? 0) || 0);
       const endTime = Math.max(startTime + 1, Number(req.body?.endTime ?? startTime + 15) || startTime + 15);
 
-      const mediaPath = await resolveMediaPath(videoId);
+      const mediaPath = resolveMediaPath(videoId);
       if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
         res.json({
           hasServerAudio: true,
@@ -4715,7 +4395,7 @@ async function startServer() {
     let externalAudioPath: string | null = null;
     let externalBaseOffsetSec = 0;
 
-    const mediaPath = await resolveMediaPath(audioPlan?.videoId);
+    const mediaPath = resolveMediaPath(audioPlan?.videoId);
     if (audioPlan && audioPlan.clips.length > 0) {
       if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
         externalAudioPath = mediaPath;
@@ -4741,8 +4421,8 @@ async function startServer() {
     let outroWavPath: string | null = null;
     if (outroSoundSec > 0.1) {
       const candidateWav = path.join(os.tmpdir(), 'clipstudio-outro-stinger-v2.wav');
-      if (!(await fileExistsMinBytes(candidateWav, 1000))) {
-        await fs.promises.writeFile(candidateWav, Buffer.from(getOutroStingerWavBytes()));
+      if (!fs.existsSync(candidateWav) || fs.statSync(candidateWav).size < 1000) {
+        fs.writeFileSync(candidateWav, Buffer.from(getOutroStingerWavBytes()));
       }
       outroWavPath = candidateWav;
     }
@@ -4967,41 +4647,14 @@ async function startServer() {
       const platform = (String(req.query.platform ?? 'tiktok') as ExportPlatform) || 'tiktok';
       const fps = Number(req.query.fps) === 60 ? 60 : 30;
       const isAsync = req.query.async === '1';
-      const uploadId = sanitizeJobId(req.query.uploadId) ?? '';
+      const uploadId = typeof req.query.uploadId === 'string' ? path.basename(req.query.uploadId) : '';
       const audioPlan = parseExportAudioPlanHeader(
         typeof req.headers['x-export-audio-plan'] === 'string'
           ? req.headers['x-export-audio-plan']
           : undefined
       );
 
-      if (isAsync && uploadId) {
-        const existingExportJobId = completedUploadToExportJob.get(uploadId);
-        const existingExportJob = existingExportJobId
-          ? exportJobs.get(existingExportJobId)
-          : undefined;
-        if (existingExportJob && existingExportJob.status !== 'canceled') {
-          existingExportJob.lastPollAt = Date.now();
-          const qPos = ffmpegQueue.getQueuePosition(existingExportJob.id);
-          res.status(202).json({
-            jobId: existingExportJob.id,
-            status: existingExportJob.status,
-            queueWaiting: existingExportJob.status === 'queued' && Boolean(qPos?.waiting),
-            queuePosition: qPos?.position ?? (existingExportJob.status === 'queued' ? 2 : 1),
-            queueTotal: qPos?.total ?? Math.max(1, ffmpegQueue.totalCount),
-          });
-          return;
-        }
-      }
-
-      const exportSession = uploadId ? uploadSessions.get(uploadId) : undefined;
-      if (exportSession) {
-        await closeUploadSessionHandle(exportSession);
-        uploadSessions.delete(uploadId);
-      }
-
-      const uploadedRawPath = uploadId
-        ? exportSession?.rawPath ?? (await resolveUploadRawPath(uploadId))
-        : null;
+      const uploadedRawPath = uploadId ? resolveUploadRawPath(uploadId) : null;
       const uploadedExt = uploadedRawPath ? path.extname(uploadedRawPath).toLowerCase() : '';
       const bodyIsMp4 = String(req.headers['content-type'] ?? '').toLowerCase().includes('mp4');
       const inExt = uploadedExt === '.mp4' || (!uploadedRawPath && bodyIsMp4) ? '.mp4' : '.webm';
@@ -5015,27 +4668,17 @@ async function startServer() {
 
       const inputBuf = req.body as Buffer;
 
-      let movedUploaded = false;
-      if (uploadedRawPath) {
-        try {
-          const st = await fs.promises.stat(uploadedRawPath);
-          if (st.size >= 100) {
-            await fs.promises.rename(uploadedRawPath, inPath);
-            mediaFileRegistry.delete(`raw-${uploadId}`);
-            movedUploaded = true;
-          }
-        } catch {
-          movedUploaded = false;
-        }
+      if (uploadedRawPath && fs.existsSync(uploadedRawPath) && fs.statSync(uploadedRawPath).size >= 100) {
+        fs.renameSync(uploadedRawPath, inPath);
+        mediaFileRegistry.delete(`raw-${uploadId}`);
+      } else if (inputBuf && Buffer.isBuffer(inputBuf) && inputBuf.length >= 100) {
+        fs.writeFileSync(inPath, inputBuf);
+      } else {
+        res.status(400).json({ error: 'Missing rendered video stream for export.' });
+        return;
       }
-      if (!movedUploaded) {
-        if (inputBuf && Buffer.isBuffer(inputBuf) && inputBuf.length >= 100) {
-          await fs.promises.writeFile(inPath, inputBuf);
-        } else {
-          res.status(400).json({ error: 'Missing rendered video stream for export.' });
-          return;
-        }
-      }
+
+      if (uploadId) uploadSessions.delete(uploadId);
 
       if (isAsync) {
         const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -5057,7 +4700,6 @@ async function startServer() {
           cleanupPaths: [inPath, outPath],
         };
         exportJobs.set(jobId, job);
-        if (uploadId) completedUploadToExportJob.set(uploadId, jobId);
 
         void ffmpegQueue
           .enqueueWithId(
@@ -5161,23 +4803,13 @@ async function startServer() {
           return;
         }
         res.setHeader('Content-Type', mime);
-        res.setHeader('Cache-Control', 'no-store');
         res.setHeader('X-Export-Audio-Status', audioStatus);
         res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
         res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
         const stream = fs.createReadStream(outPath);
-        const cleanupBoth = () => {
+        stream.on('close', () => {
           safeUnlinkQuiet(inPath);
           safeUnlinkQuiet(outPath);
-        };
-        stream.on('close', cleanupBoth);
-        stream.on('error', () => {
-          cleanupBoth();
-          if (!res.headersSent) res.status(500).end();
-          else res.destroy();
-        });
-        res.on('close', () => {
-          if (!res.writableEnded) stream.destroy();
         });
         stream.pipe(res);
       } catch (err) {
@@ -5219,7 +4851,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/export/download/:jobId', async (req, res) => {
+  app.get('/api/export/download/:jobId', (req, res) => {
     const jobId = sanitizeJobId(req.params.jobId);
     if (!jobId) {
       res.status(400).json({ error: 'Invalid export job ID.' });
@@ -5232,22 +4864,17 @@ async function startServer() {
     }
     const resolvedExportDir = path.resolve(EXPORT_DIR);
     const resolvedOutPath = path.resolve(job.outPath);
-    if (!resolvedOutPath.startsWith(resolvedExportDir + path.sep)) {
+    if (
+      !resolvedOutPath.startsWith(resolvedExportDir + path.sep) ||
+      !fs.existsSync(resolvedOutPath)
+    ) {
       res.status(404).json({ error: 'Exported file not found on server.' });
       return;
     }
 
-    let stat: fs.Stats;
-    try {
-      stat = await fs.promises.stat(resolvedOutPath);
-    } catch {
-      res.status(404).json({ error: 'Exported file not found on server.' });
-      return;
-    }
-
+    const stat = fs.statSync(resolvedOutPath);
     res.setHeader('Content-Type', job.mimeType || 'video/mp4');
     res.setHeader('Content-Length', stat.size);
-    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Export-Audio-Status', job.audioStatus || 'included');
     res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
     res.setHeader(
@@ -5257,15 +4884,7 @@ async function startServer() {
     res.on('finish', () => {
       job.downloadedAt = Date.now();
     });
-    const stream = fs.createReadStream(resolvedOutPath);
-    res.on('close', () => {
-      if (!res.writableEnded) stream.destroy();
-    });
-    stream.on('error', () => {
-      if (!res.headersSent) res.status(500).json({ error: 'Failed to stream exported file.' });
-      else res.destroy();
-    });
-    stream.pipe(res);
+    fs.createReadStream(resolvedOutPath).pipe(res);
   });
 
   // Server-side direct FFmpeg trim + crop + ASS subtitle burn-in export (reliable fallback)
@@ -5316,7 +4935,7 @@ async function startServer() {
       positionOffsetY?: number;
     };
 
-    const mediaPath = await resolveMediaPath(videoId);
+    const mediaPath = resolveMediaPath(videoId);
     if (!mediaPath) {
       res.status(400).json({
         error: 'Source video file is not available on the server for direct export.',
@@ -5391,7 +5010,7 @@ Style: Default,DejaVu Sans,${fontSize},${secondaryAss},${primaryAss},&H00000000,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 ${lines}
 `;
-        await fs.promises.writeFile(assPath, assDoc, 'utf8');
+        fs.writeFileSync(assPath, assDoc, 'utf8');
         vf += `,ass='${assPath}'`;
       }
 
@@ -5685,23 +5304,13 @@ ${lines}
         return;
       }
       res.setHeader('Content-Type', mime);
-      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Export-Audio-Status', audioStatus);
       res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
       const stream = fs.createReadStream(outPath);
-      const cleanupServerFiles = () => {
+      stream.on('close', () => {
         safeUnlinkQuiet(assPath);
         safeUnlinkQuiet(outPath);
-      };
-      stream.on('close', cleanupServerFiles);
-      stream.on('error', () => {
-        cleanupServerFiles();
-        if (!res.headersSent) res.status(500).end();
-        else res.destroy();
-      });
-      res.on('close', () => {
-        if (!res.writableEnded) stream.destroy();
       });
       stream.pipe(res);
     } catch (err) {
@@ -5715,20 +5324,8 @@ ${lines}
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(
-      express.static(distDir, {
-        maxAge: '7d',
-        etag: true,
-        acceptRanges: true,
-        setHeaders: (res, filePath) => {
-          if (filePath.endsWith('index.html')) {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
-        },
-      })
-    );
+    app.use(express.static(distDir));
     app.get('/{*splat}', (_req, res) => {
-      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
@@ -5758,14 +5355,10 @@ ${lines}
     app.use(vite.middlewares);
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+  app.listen(PORT, '0.0.0.0', () => {
     console.log(`KlipStudio server listening on http://localhost:${PORT}`);
     // Sample videos are generated lazily on demand so VPS boot uses 0% FFmpeg CPU
   });
-  // Align Node HTTP keep-alive with Nginx/Cloudflare (60s) so mobile browsers never hit half-closed socket stalls
-  httpServer.keepAliveTimeout = 65_000;
-  httpServer.headersTimeout = 66_000;
-  httpServer.requestTimeout = 0;
 }
 
 startServer().catch((err) => {
