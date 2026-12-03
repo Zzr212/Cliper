@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applyDecipheredUrlClientVersion,
+  buildTvPlayerRequest,
   buildYouTubeStreamRequestHeaders,
+  classifyPlayerFailureReason,
+  classifyYouTubeExtractionFailure,
   computeProbeAudioSliceWindow,
+  detectAdHoldDelayMs,
   findReusableYtAudioCacheEntry,
   isOAuthTokenNearExpiry,
   mergeOAuthTokensPreservingClient,
+  parseYtDlpSingleJson,
 } from './youtubeAudioSync';
 
 test('mergeOAuthTokensPreservingClient retains TV client credentials during token refresh', () => {
@@ -52,6 +58,63 @@ test('buildYouTubeStreamRequestHeaders omits Referer/Origin for native mobile us
   );
   assert.equal(tvHeaders.Referer, 'https://www.youtube.com/');
   assert.equal(tvHeaders.Origin, 'https://www.youtube.com');
+});
+
+test('buildTvPlayerRequest builds clean Samsung Tizen 5.20260707 and TVHTML5_SIMPLY (75) payloads', () => {
+  const samsung = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_samsung', 'ya29.token123');
+  assert.equal(samsung.headers.Authorization, 'Bearer ya29.token123');
+  assert.equal(samsung.headers['X-Youtube-Client-Name'], '7');
+  assert.equal(samsung.headers['X-Youtube-Client-Version'], '5.20260707');
+  const samsungBody = JSON.parse(samsung.body);
+  assert.equal(samsungBody.context.client.clientVersion, '5.20260707');
+  assert.equal(samsungBody.context.client.deviceMake, 'Samsung');
+  assert.equal(samsungBody.context.client.mainAppWebInfo, undefined);
+  assert.equal(samsungBody.playbackContext.contentPlaybackContext.signatureTimestamp, 20788);
+
+  const simply = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_simply', 'ya29.token123');
+  assert.equal(simply.headers['X-Youtube-Client-Name'], '75');
+});
+
+test('applyDecipheredUrlClientVersion restores 5.20260707 over youtubei.js 7.x override', () => {
+  const overridden = 'https://rr1.googlevideo.com/videoplayback?itag=140&c=TVHTML5&cver=7.20260311.12.00';
+  const fixed = applyDecipheredUrlClientVersion(overridden, 'TVHTML5', '5.20260707');
+  assert.equal(new URL(fixed).searchParams.get('cver'), '5.20260707');
+});
+
+test('detectAdHoldDelayMs flags 5.2s ad hold delay when adPlacements are present', () => {
+  assert.equal(detectAdHoldDelayMs({ adPlacements: [{ adSlotRenderer: {} }] }), 5200);
+  assert.equal(detectAdHoldDelayMs({ adPlacements: [] }), 0);
+});
+
+test('parseYtDlpSingleJson extracts audio URL, HTTP headers, and TVHTML5 ad flag', () => {
+  const sample = JSON.stringify({
+    url: 'https://rr5.googlevideo.com/videoplayback?itag=140&c=TVHTML5&sig=abc',
+    http_headers: {
+      'User-Agent': 'Mozilla/5.0 Chrome/154.0.0.0',
+      Accept: 'text/html',
+    },
+  });
+  const parsed = parseYtDlpSingleJson(sample);
+  assert.equal(parsed.url, 'https://rr5.googlevideo.com/videoplayback?itag=140&c=TVHTML5&sig=abc');
+  assert.equal(parsed.httpHeaders['User-Agent'], 'Mozilla/5.0 Chrome/154.0.0.0');
+  assert.equal(parsed.hasAds, true);
+});
+
+test('classifyPlayerFailureReason and classifyYouTubeExtractionFailure produce accurate messages', () => {
+  assert.equal(
+    classifyPlayerFailureReason({ httpStatus: 401, playabilityReason: 'UNAUTHENTICATED' }),
+    'oauth_token_expired'
+  );
+  assert.equal(
+    classifyPlayerFailureReason({
+      playabilityStatus: 'LOGIN_REQUIRED',
+      playabilityReason: "Sign in to confirm you're not a bot",
+    }),
+    'bot_check'
+  );
+  assert.match(classifyYouTubeExtractionFailure(['bot_check', 'oauth_token_expired']), /Relink Device/i);
+  assert.match(classifyYouTubeExtractionFailure(['bot_check']), /bot check/i);
+  assert.match(classifyYouTubeExtractionFailure(['http_403']), /403/);
 });
 
 test('findReusableYtAudioCacheEntry matches exact and padded-slice hits even with seek jitter', () => {

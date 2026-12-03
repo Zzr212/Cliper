@@ -14,6 +14,17 @@ export interface ReusableAudioCacheMatch {
   offsetInCachedSec: number;
 }
 
+export type TvPlayerVariant = 'tv_samsung' | 'tv_downgraded' | 'tv_simply';
+
+export interface TvPlayerRequestSpec {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  clientName: string;
+  clientVersion: string;
+  userAgent: string;
+}
+
 /**
  * Merges refreshed OAuth2 tokens with previously persisted tokens so the
  * YouTube TV `client: { client_id, client_secret }` credentials are never lost
@@ -74,6 +85,239 @@ export function buildYouTubeStreamRequestHeaders(
         }
       : {}),
   };
+}
+
+/**
+ * Builds clean InnerTube `/youtubei/v1/player` payloads for TV profiles without
+ * polluting `context.client` with desktop/Cobalt properties from `youtubei.js`.
+ */
+export function buildTvPlayerRequest(
+  videoId: string,
+  signatureTimestamp: number,
+  variant: TvPlayerVariant,
+  accessToken?: string
+): TvPlayerRequestSpec {
+  const sts = Number.isFinite(signatureTimestamp) && signatureTimestamp > 0 ? Math.floor(signatureTimestamp) : 20788;
+
+  const profile =
+    variant === 'tv_samsung'
+      ? {
+          clientId: '7',
+          clientName: 'TVHTML5',
+          clientVersion: '5.20260707',
+          userAgent:
+            'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1',
+          extraClient: {
+            deviceMake: 'Samsung',
+            deviceModel: 'UKS9800',
+            osName: 'Tizen',
+            osVersion: '2.4.0',
+          },
+        }
+      : variant === 'tv_downgraded'
+      ? {
+          clientId: '7',
+          clientName: 'TVHTML5',
+          clientVersion: '5.20260707',
+          userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+          extraClient: {},
+        }
+      : {
+          clientId: '75',
+          clientName: 'TVHTML5_SIMPLY',
+          clientVersion: '1.0',
+          userAgent:
+            'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+          extraClient: {},
+        };
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': profile.userAgent,
+    'X-Youtube-Client-Name': profile.clientId,
+    'X-Youtube-Client-Version': profile.clientVersion,
+    Origin: 'https://www.youtube.com',
+  };
+  if (accessToken?.trim()) {
+    headers.Authorization = `Bearer ${accessToken.trim()}`;
+  }
+
+  const body = JSON.stringify({
+    videoId,
+    context: {
+      client: {
+        clientName: profile.clientName,
+        clientVersion: profile.clientVersion,
+        userAgent: profile.userAgent,
+        hl: 'en',
+        gl: 'US',
+        ...profile.extraClient,
+      },
+    },
+    playbackContext: {
+      contentPlaybackContext: {
+        signatureTimestamp: sts,
+      },
+    },
+  });
+
+  return {
+    url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    headers,
+    body,
+    clientName: profile.clientName,
+    clientVersion: profile.clientVersion,
+    userAgent: profile.userAgent,
+  };
+}
+
+/**
+ * Restores the exact client version (`cver`) on deciphered URLs so `youtubei.js`'s
+ * `Player.decipher()` does not overwrite `TVHTML5` `5.20260707` with legacy `7.x`.
+ */
+export function applyDecipheredUrlClientVersion(
+  decipheredUrl: string,
+  expectedClientName: string,
+  expectedClientVersion: string
+): string {
+  try {
+    const parsed = new URL(decipheredUrl);
+    const urlClient = parsed.searchParams.get('c');
+    if (!urlClient || urlClient === expectedClientName) {
+      parsed.searchParams.set('cver', expectedClientVersion);
+    }
+    return parsed.toString();
+  } catch {
+    return decipheredUrl;
+  }
+}
+
+/**
+ * YouTube TV streams with pre-roll `adPlacements` return HTTP 403 on `googlevideo.com`
+ * for the first ~5 seconds (matching skippable ad hold) before returning HTTP 206.
+ */
+export function detectAdHoldDelayMs(playerResponse: {
+  adPlacements?: unknown[];
+  playerAds?: unknown[];
+} | null | undefined): number {
+  if (!playerResponse) return 0;
+  const hasAds =
+    (Array.isArray(playerResponse.adPlacements) && playerResponse.adPlacements.length > 0) ||
+    (Array.isArray(playerResponse.playerAds) && playerResponse.playerAds.length > 0);
+  return hasAds ? 5200 : 0;
+}
+
+/**
+ * Parses `yt-dlp --dump-single-json` output and extracts the direct stream URL,
+ * upstream HTTP headers, and whether an ad hold may apply.
+ */
+export function parseYtDlpSingleJson(stdout: string): {
+  url: string | null;
+  httpHeaders: Record<string, string>;
+  hasAds: boolean;
+} {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return { url: null, httpHeaders: {}, hasAds: false };
+  }
+  try {
+    const data = JSON.parse(trimmed) as {
+      url?: unknown;
+      http_headers?: Record<string, unknown>;
+      requested_formats?: Array<{
+        url?: unknown;
+        vcodec?: unknown;
+        acodec?: unknown;
+        http_headers?: Record<string, unknown>;
+      }>;
+    };
+
+    const audioFormat = Array.isArray(data.requested_formats)
+      ? data.requested_formats.find(
+          (f) =>
+            typeof f?.url === 'string' &&
+            f.url.startsWith('http') &&
+            (f.vcodec === 'none' || (typeof f.acodec === 'string' && f.acodec !== 'none'))
+        ) ?? data.requested_formats.find((f) => typeof f?.url === 'string' && f.url.startsWith('http'))
+      : undefined;
+
+    const rawUrl =
+      typeof audioFormat?.url === 'string' && audioFormat.url.startsWith('http')
+        ? audioFormat.url
+        : typeof data.url === 'string' && data.url.startsWith('http')
+        ? data.url
+        : null;
+
+    const rawHeaders = audioFormat?.http_headers ?? data.http_headers ?? {};
+    const httpHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (typeof v === 'string' && v.trim()) {
+        httpHeaders[k] = v.trim();
+      }
+    }
+
+    const hasAds = Boolean(rawUrl && /[?&]c=TVHTML5(?:&|$)/.test(rawUrl));
+    return { url: rawUrl, httpHeaders, hasAds };
+  } catch {
+    const fallbackUrl =
+      trimmed
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.startsWith('http')) ?? null;
+    return { url: fallbackUrl, httpHeaders: {}, hasAds: false };
+  }
+}
+
+export function classifyPlayerFailureReason(params: {
+  httpStatus?: number;
+  playabilityStatus?: string;
+  playabilityReason?: string;
+  stderr?: string;
+}): string {
+  const statusText = `${params.playabilityStatus || ''} ${params.playabilityReason || ''} ${params.stderr || ''}`.toLowerCase();
+  if (params.httpStatus === 401 || statusText.includes('invalid_grant') || statusText.includes('unauthenticated')) {
+    return 'oauth_token_expired';
+  }
+  if (
+    statusText.includes('not a bot') ||
+    statusText.includes('confirm you’re not a bot') ||
+    statusText.includes("confirm you're not a bot") ||
+    params.playabilityStatus === 'LOGIN_REQUIRED'
+  ) {
+    return 'bot_check';
+  }
+  if (
+    statusText.includes('private video') ||
+    statusText.includes('video unavailable') ||
+    statusText.includes('this video is unavailable') ||
+    statusText.includes('sign in to confirm your age')
+  ) {
+    return 'unavailable';
+  }
+  if (params.httpStatus === 403 || statusText.includes('http error 403') || statusText.includes('status 403')) {
+    return 'http_403';
+  }
+  if (params.playabilityStatus === 'UNPLAYABLE' || params.playabilityStatus === 'ERROR') {
+    return 'unplayable';
+  }
+  return 'unknown';
+}
+
+export function classifyYouTubeExtractionFailure(reasons: string[]): string {
+  const set = new Set(reasons);
+  if (set.has('oauth_token_expired') || set.has('oauth_unauthorized')) {
+    return 'Your Google Device Link authorization expired or was revoked. Click Relink Device below to authorize again.';
+  }
+  if (set.has('unavailable')) {
+    return 'This video is private, age-restricted, or unavailable for server audio extraction.';
+  }
+  if (set.has('bot_check')) {
+    return 'YouTube requested human verification (bot check) for this server IP. Click Relink Device to refresh your Google link, or paste YouTube cookies if needed.';
+  }
+  if (set.has('http_403')) {
+    return 'YouTube CDN returned HTTP 403 for the audio stream (possible ad hold or IP rate limit). Click Retry Sync Audio to try again.';
+  }
+  return 'YouTube blocked audio extraction for this video session. Try Relink Device in Audio Sync and retry.';
 }
 
 /**

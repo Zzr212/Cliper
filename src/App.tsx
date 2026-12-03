@@ -1879,8 +1879,6 @@ export default function App() {
           onEnterStudio={handleEnterStudio}
           onResetUpload={handleResetUpload}
           onCancelUpload={handleCancelUpload}
-          samples={samples}
-          onLoadSample={handleLoadSample}
           syncingYtAudio={syncingYtAudio}
           onSyncYouTubeAudio={() => void handleRequestSyncYouTubeAudio()}
           authUser={authUser}
