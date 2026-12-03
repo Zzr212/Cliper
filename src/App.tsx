@@ -148,6 +148,7 @@ export default function App() {
   const activeUploadRef = useRef<ActiveServerJobRef | null>(null);
   const activeMediaUploadRef = useRef<ActiveServerJobRef | null>(null);
   const activeExportRef = useRef<ActiveServerJobRef | null>(null);
+  const activeSyncRef = useRef<ActiveServerJobRef | null>(null);
 
   const notifyServerCancel = useCallback(
     (payload: { uploadId?: string; jobId?: string }, useBeacon = false) => {
@@ -179,7 +180,7 @@ export default function App() {
 
   const abortAllActiveServerWork = useCallback(
     (useBeacon: boolean) => {
-      for (const ref of [activeUploadRef, activeMediaUploadRef, activeExportRef]) {
+      for (const ref of [activeUploadRef, activeMediaUploadRef, activeExportRef, activeSyncRef]) {
         const current = ref.current;
         if (!current) continue;
         ref.current = null;
@@ -828,6 +829,12 @@ export default function App() {
       activeUploadRef.current = null;
       prev.controller.abort();
       notifyServerCancel({ uploadId: prev.uploadId, jobId: prev.jobId }, false);
+    }
+    if (activeSyncRef.current) {
+      const prevSync = activeSyncRef.current;
+      activeSyncRef.current = null;
+      prevSync.controller.abort();
+      notifyServerCancel({ jobId: prevSync.jobId }, false);
     }
     setReadySource(null);
     setYtCaptureTarget(null);
@@ -1615,120 +1622,161 @@ export default function App() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const syncYouTubeAudioForTarget = useCallback(async (targetSource: VideoSource | null) => {
-    if (!targetSource || !targetSource.youtubeId || targetSource.embedOnly) return false;
-    setSyncingYtAudio(true);
-    setYtSyncError(null);
-    try {
-      const res = await fetch(
-        `/api/media/${encodeURIComponent(targetSource.id)}/sync-youtube-audio?async=1`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            youtubeId: targetSource.youtubeId,
-            clipStartOffset: targetSource.clipStartOffset ?? 0,
-            async: true,
-          }),
+  const syncYouTubeAudioForTarget = useCallback(
+    async (targetSource: VideoSource | null) => {
+      if (!targetSource || !targetSource.youtubeId || targetSource.embedOnly) return false;
+      if (activeSyncRef.current) {
+        const prevSync = activeSyncRef.current;
+        activeSyncRef.current = null;
+        try {
+          prevSync.controller.abort();
+        } catch {
+          // Ignore
         }
-      );
-      const data = await safeJson<{
-        ok?: boolean;
-        jobId?: string;
-        status?: 'queued' | 'processing' | 'ready' | 'error';
-        hasAudio?: boolean;
-        streamUrl?: string;
-        error?: string;
-      }>(res);
-
-      let finalHasAudio = Boolean(res.ok && data.hasAudio);
-      let finalStreamUrl = data.streamUrl;
-      let finalError = data.error;
-
-      if (res.ok && data.jobId && !finalHasAudio) {
-        const startedAt = Date.now();
-        let netErrors = 0;
-        while (Date.now() - startedAt < 3 * 60 * 1000) {
-          await new Promise((r) => window.setTimeout(r, 800));
-          let pollRes: Response;
-          try {
-            pollRes = await fetch(
-              `/api/media/sync-status/${encodeURIComponent(data.jobId)}`,
-              { cache: 'no-store' }
-            );
-            netErrors = 0;
-          } catch {
-            netErrors += 1;
-            if (netErrors >= 8) {
-              finalError = 'Connection interrupted while syncing YouTube audio. Please try again.';
-              break;
-            }
-            continue;
-          }
-
-          if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504) {
-            netErrors += 1;
-            if (netErrors >= 8) {
-              finalError = `Server temporarily busy (${pollRes.status}). Please retry audio sync.`;
-              break;
-            }
-            continue;
-          }
-
-          const pollData = await safeJson<{
-            status?: 'queued' | 'processing' | 'ready' | 'error';
-            hasAudio?: boolean;
-            streamUrl?: string;
-            error?: string;
-          }>(pollRes);
-
-          if (!pollRes.ok || pollData.status === 'error') {
-            finalError =
-              pollData.error ||
-              'YouTube temporarily blocked audio extraction for this video. Try Relink Device and retry.';
-            break;
-          }
-          if (pollData.status === 'ready' && pollData.hasAudio) {
-            finalHasAudio = true;
-            finalStreamUrl = pollData.streamUrl;
-            break;
-          }
-        }
+        notifyServerCancel({ jobId: prevSync.jobId }, false);
       }
 
-      if (finalHasAudio) {
-        const nextStream = finalStreamUrl || targetSource.streamUrl;
-        setSource((prev) =>
-          prev && prev.id === targetSource.id
-            ? { ...prev, hasAudio: true, streamUrl: nextStream }
-            : prev
+      const controller = new AbortController();
+      const syncJobState: ActiveServerJobRef = { controller };
+      activeSyncRef.current = syncJobState;
+
+      setSyncingYtAudio(true);
+      setYtSyncError(null);
+      try {
+        const res = await fetch(
+          `/api/media/${encodeURIComponent(targetSource.id)}/sync-youtube-audio?async=1`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              youtubeId: targetSource.youtubeId,
+              clipStartOffset: targetSource.clipStartOffset ?? 0,
+              clipDuration: targetSource.duration,
+              async: true,
+            }),
+          }
         );
-        setReadySource((prev) =>
-          prev && prev.id === targetSource.id
-            ? { ...prev, hasAudio: true, streamUrl: nextStream }
-            : prev
+        const data = await safeJson<{
+          ok?: boolean;
+          jobId?: string;
+          status?: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
+          hasAudio?: boolean;
+          streamUrl?: string;
+          error?: string;
+        }>(res);
+
+        if (data.jobId) {
+          syncJobState.jobId = data.jobId;
+        }
+
+        let finalHasAudio = Boolean(res.ok && data.hasAudio);
+        let finalStreamUrl = data.streamUrl;
+        let finalError = data.error;
+
+        if (res.ok && data.jobId && !finalHasAudio) {
+          const startedAt = Date.now();
+          let netErrors = 0;
+          while (Date.now() - startedAt < 3 * 60 * 1000) {
+            if (controller.signal.aborted) return false;
+            await new Promise((r) => window.setTimeout(r, 800));
+            if (controller.signal.aborted) return false;
+            let pollRes: Response;
+            try {
+              pollRes = await fetch(
+                `/api/media/sync-status/${encodeURIComponent(data.jobId)}`,
+                { cache: 'no-store', signal: controller.signal }
+              );
+              netErrors = 0;
+            } catch (pollErr) {
+              if (controller.signal.aborted || isAbortError(pollErr)) return false;
+              netErrors += 1;
+              if (netErrors >= 8) {
+                finalError = 'Connection interrupted while syncing YouTube audio. Please try again.';
+                break;
+              }
+              continue;
+            }
+
+            if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504) {
+              netErrors += 1;
+              if (netErrors >= 8) {
+                finalError = `Server temporarily busy (${pollRes.status}). Please retry audio sync.`;
+                break;
+              }
+              continue;
+            }
+
+            const pollData = await safeJson<{
+              status?: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
+              hasAudio?: boolean;
+              streamUrl?: string;
+              error?: string;
+            }>(pollRes);
+
+            if (pollData.status === 'canceled') {
+              return false;
+            }
+            if (!pollRes.ok || pollData.status === 'error') {
+              finalError =
+                pollData.error ||
+                'YouTube temporarily blocked audio extraction for this video. Try Relink Device and retry.';
+              break;
+            }
+            if (pollData.status === 'ready' && pollData.hasAudio) {
+              finalHasAudio = true;
+              finalStreamUrl = pollData.streamUrl;
+              break;
+            }
+          }
+        }
+
+        if (controller.signal.aborted) return false;
+
+        if (finalHasAudio) {
+          const nextStream = finalStreamUrl || targetSource.streamUrl;
+          setSource((prev) =>
+            prev && prev.id === targetSource.id
+              ? { ...prev, hasAudio: true, streamUrl: nextStream }
+              : prev
+          );
+          setReadySource((prev) =>
+            prev && prev.id === targetSource.id
+              ? { ...prev, hasAudio: true, streamUrl: nextStream }
+              : prev
+          );
+          setCaptionError(null);
+          setSourceError(null);
+          setYtSyncError(null);
+          return true;
+        }
+        setYtSyncError(
+          finalError ||
+            'YouTube temporarily blocked audio extraction for this video. Try clicking Retry Sync Audio or Relink Device.'
         );
-        setCaptionError(null);
-        setSourceError(null);
-        setYtSyncError(null);
-        return true;
+        return false;
+      } catch (err) {
+        if (controller.signal.aborted || isAbortError(err)) {
+          if (syncJobState.jobId) {
+            notifyServerCancel({ jobId: syncJobState.jobId }, false);
+          }
+          return false;
+        }
+        setYtSyncError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Could not connect to server to sync YouTube audio. Please try again.'
+        );
+        return false;
+      } finally {
+        if (activeSyncRef.current === syncJobState) {
+          activeSyncRef.current = null;
+        }
+        setSyncingYtAudio(false);
       }
-      setYtSyncError(
-        finalError ||
-          'YouTube temporarily blocked audio extraction for this video. Try clicking Retry Sync Audio or Relink Device.'
-      );
-      return false;
-    } catch (err) {
-      setYtSyncError(
-        err instanceof Error && err.message
-          ? err.message
-          : 'Could not connect to server to sync YouTube audio. Please try again.'
-      );
-      return false;
-    } finally {
-      setSyncingYtAudio(false);
-    }
-  }, []);
+    },
+    [notifyServerCancel]
+  );
 
   const handleRequestSyncYouTubeAudio = useCallback(async () => {
     const activeTarget = studioPhase === 'studio' ? source : readySource;
@@ -1853,9 +1901,7 @@ export default function App() {
             const ok = await syncYouTubeAudioForTarget(readySource);
             if (ok) setYtSyncModalOpen(false);
           }}
-          onConnected={async () => {
-            await syncYouTubeAudioForTarget(readySource);
-          }}
+          onConnected={() => syncYouTubeAudioForTarget(readySource)}
         />
       </>
     );
@@ -2206,9 +2252,7 @@ export default function App() {
           const ok = await syncYouTubeAudioForTarget(source);
           if (ok) setYtSyncModalOpen(false);
         }}
-        onConnected={async () => {
-          await syncYouTubeAudioForTarget(source);
-        }}
+        onConnected={() => syncYouTubeAudioForTarget(source)}
       />
     </div>
   );

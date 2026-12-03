@@ -239,16 +239,30 @@ export function drawOutroFrameOnCanvas(
   // 2. Energetic ClipStudio Logo (Phase 1–2: Slam-in -> Fast Up-Down Shake -> Snappy Vanish)
   if (state.logoAlpha > 0.01 && state.logoScale > 0.01) {
     const emblemSize = baseDim * 0.34;
+    const emblemCenterY = cy + state.logoOffsetY * baseDim;
+
+    // Fast soft contact glow ellipse (avoids expensive per-frame 48px Gaussian shadowBlur on mobile/export)
+    ctx.save();
+    ctx.globalAlpha = state.logoAlpha * 0.85;
+    const glowR = emblemSize * 0.62 * Math.max(0.35, state.logoScale);
+    const glowY = emblemCenterY + baseDim * 0.022;
+    const glow = ctx.createRadialGradient(cx, glowY, glowR * 0.1, cx, glowY, glowR);
+    glow.addColorStop(0, 'rgba(0, 72, 214, 0.24)');
+    glow.addColorStop(0.55, 'rgba(0, 72, 214, 0.09)');
+    glow.addColorStop(1, 'rgba(0, 72, 214, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(cx, glowY, glowR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
     ctx.save();
     ctx.globalAlpha = state.logoAlpha;
-    ctx.translate(cx, cy + state.logoOffsetY * baseDim);
+    ctx.translate(cx, emblemCenterY);
     if (state.logoRotationRad !== 0) {
       ctx.rotate(state.logoRotationRad);
     }
     ctx.scale(state.logoScale, state.logoScale);
-    ctx.shadowColor = 'rgba(0, 72, 214, 0.24)';
-    ctx.shadowBlur = baseDim * 0.045;
-    ctx.shadowOffsetY = baseDim * 0.018;
     drawClipStudioEmblemVector(ctx, emblemSize, localSec);
     ctx.restore();
   }

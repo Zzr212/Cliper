@@ -42,7 +42,7 @@ import {
 import { PLATFORM_SPECS } from '../utils/captionTiming';
 import { nextPlayerHeightMode } from '../utils/localCaptions';
 import { drawOutroFrameOnCanvas } from '../utils/outroRenderer';
-import { createOutroAudioBuffer } from '../utils/outroSound';
+import { createOutroAudioBuffer, getOutroStingerPcm } from '../utils/outroSound';
 import {
   computeInitialOverlayBox,
   resizeOverlayHeight,
@@ -99,6 +99,21 @@ const OverlayVideoElement: React.FC<OverlayVideoItemProps> = ({
       v.pause();
     }
   }, [clip.muted, clip.sourceOffset, clip.start, currentTime, isPlaying, globalMuted]);
+
+  useEffect(() => {
+    const v = vidRef.current;
+    return () => {
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+    };
+  }, []);
 
   return (
     <video
@@ -214,7 +229,8 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const outroAudioBufRef = useRef<AudioBuffer | null>(null);
   const outroAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const outroAudioGainRef = useRef<GainNode | null>(null);
-  const outroAudioClockRef = useRef<{ ctxStart: number; localOffset: number } | null>(null);
+  const outroWallClockRef = useRef<{ startedAtMs: number; localOffset: number } | null>(null);
+  const outroAudioUnlockedRef = useRef<boolean>(false);
   const activeCropRef = useRef<NormalizedCropRect>(FULL_CROP);
   const lastCropProbeMsRef = useRef<number>(0);
   const stageViewportRef = useRef<HTMLDivElement>(null);
@@ -259,7 +275,9 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   clipsRef.current = timelineClips;
 
   const currentTimeRef = useRef(currentTime);
-  currentTimeRef.current = currentTime;
+  if (!isPlaying) {
+    currentTimeRef.current = currentTime;
+  }
 
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
@@ -267,8 +285,20 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
 
+  // Pre-warm End Scene PCM synthesis off the critical playback transition path
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        getOutroStingerPcm();
+      } catch {
+        // Ignore pre-warm errors
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   /** Synchronously creates & unlocks Web Audio inside user gestures so mobile Safari/Chrome never stutters or blocks End Scene audio */
-  const unlockOutroAudioContext = useCallback((): AudioContext | null => {
+  const unlockOutroAudioContext = useCallback((fromUserGesture = false): AudioContext | null => {
     if (typeof window === 'undefined') return null;
     const AudioCtxCtor =
       window.AudioContext ||
@@ -278,6 +308,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       if (!outroAudioCtxRef.current || outroAudioCtxRef.current.state === 'closed') {
         outroAudioCtxRef.current = new AudioCtxCtor();
         outroAudioBufRef.current = null;
+        outroAudioUnlockedRef.current = false;
       }
       const ctx = outroAudioCtxRef.current;
       if (!outroAudioBufRef.current) {
@@ -286,15 +317,18 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       if (ctx.state === 'suspended') {
         void ctx.resume().catch(() => {});
       }
-      // Play a 1-sample silent tick inside the gesture to permanently unlock iOS WebKit audio output
-      try {
-        const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
-        const tick = ctx.createBufferSource();
-        tick.buffer = silent;
-        tick.connect(ctx.destination);
-        tick.start(0);
-      } catch {
-        // Ignore unlock tick errors
+      // Play a 1-sample silent tick once inside a user gesture to permanently unlock iOS WebKit audio output
+      if (fromUserGesture && !outroAudioUnlockedRef.current) {
+        try {
+          const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+          const tick = ctx.createBufferSource();
+          tick.buffer = silent;
+          tick.connect(ctx.destination);
+          tick.start(0);
+          outroAudioUnlockedRef.current = true;
+        } catch {
+          // Ignore unlock tick errors
+        }
       }
       return ctx;
     } catch {
@@ -303,7 +337,6 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   }, []);
 
   const stopOutroAudio = useCallback(() => {
-    outroAudioClockRef.current = null;
     const src = outroAudioSourceRef.current;
     const gain = outroAudioGainRef.current;
     const ctx = outroAudioCtxRef.current;
@@ -327,9 +360,9 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   }, []);
 
   const startOutroAudioAt = useCallback(
-    (localSec: number) => {
+    (localSec: number, fromUserGesture = false) => {
       stopOutroAudio();
-      const ctx = unlockOutroAudioContext();
+      const ctx = unlockOutroAudioContext(fromUserGesture);
       const buf = outroAudioBufRef.current;
       if (!ctx || !buf) return;
       const safeOffset = Math.max(0, Math.min(Math.max(0, buf.duration - 0.05), localSec));
@@ -352,29 +385,51 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         src.start(now, safeOffset);
         outroAudioSourceRef.current = src;
         outroAudioGainRef.current = gain;
-        outroAudioClockRef.current = { ctxStart: now, localOffset: safeOffset };
         src.onended = () => {
           if (outroAudioSourceRef.current === src) {
             outroAudioSourceRef.current = null;
             outroAudioGainRef.current = null;
-            outroAudioClockRef.current = null;
           }
         };
       } catch {
-        outroAudioClockRef.current = null;
+        // Audio playback is best-effort; visual wall-clock never blocks on audio
       }
     },
     [stopOutroAudio, unlockOutroAudioContext]
   );
 
-  // Clean up Web Audio resources on unmount
+  // Clean up Web Audio, video decoders, and offscreen canvases on unmount
   useEffect(() => {
     return () => {
+      outroWallClockRef.current = null;
       stopOutroAudio();
       if (outroAudioCtxRef.current && outroAudioCtxRef.current.state !== 'closed') {
         void outroAudioCtxRef.current.close().catch(() => {});
         outroAudioCtxRef.current = null;
       }
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+      for (const c of [
+        blurScratchCanvasRef.current,
+        blurProbeCanvasRef.current,
+        blurCanvasRef.current,
+        outroCanvasRef.current,
+      ]) {
+        if (c) {
+          c.width = 0;
+          c.height = 0;
+        }
+      }
+      blurScratchCanvasRef.current = null;
+      blurProbeCanvasRef.current = null;
     };
   }, [stopOutroAudio]);
 
@@ -482,11 +537,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       if (isOutroClip(mapped.clip)) {
         if (!videoRef.current.paused) videoRef.current.pause();
         if (isPlayingRef.current) {
+          outroWallClockRef.current = {
+            startedAtMs: performance.now(),
+            localOffset: mapped.clipLocalTime,
+          };
           startOutroAudioAt(mapped.clipLocalTime);
         } else {
+          outroWallClockRef.current = null;
           stopOutroAudio();
         }
       } else {
+        outroWallClockRef.current = null;
         stopOutroAudio();
         videoRef.current.currentTime = mapped.sourceTime;
       }
@@ -496,7 +557,8 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   // External play-from-start trigger (e.g. Live listen)
   useEffect(() => {
     if (!playFromStartSeq) return;
-    unlockOutroAudioContext();
+    unlockOutroAudioContext(true);
+    outroWallClockRef.current = null;
     stopOutroAudio();
     const mapped = mapTimelineTimeToClip(clipsRef.current, 0);
     onTimeUpdate(0);
@@ -599,7 +661,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     (localSec: number) => {
       const canvas = outroCanvasRef.current;
       if (!canvas) return;
-      const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+      const dpr = Math.min(1.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
       const cw = Math.max(120, Math.round(frameSize.width * dpr));
       const ch = Math.max(120, Math.round(frameSize.height * dpr));
       if (canvas.width !== cw) canvas.width = cw;
@@ -611,16 +673,16 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     [frameSize.width, frameSize.height]
   );
 
-  // Paint End Scene outro frame whenever scrubbing or paused on the outro clip
+  // Paint End Scene outro frame ONLY when scrubbed or paused (never fight the 60fps playback loop!)
   useEffect(() => {
-    if (!activeIsOutro) return;
+    if (!activeIsOutro || isPlaying) return;
     if (videoRef.current && !videoRef.current.paused) {
       videoRef.current.pause();
     }
     paintOutroCanvas(activeMapping?.clipLocalTime ?? 0);
-  }, [activeIsOutro, activeMapping?.clipLocalTime, paintOutroCanvas]);
+  }, [activeIsOutro, isPlaying, activeMapping?.clipLocalTime, paintOutroCanvas]);
 
-  // Master hardware-clock playback loop (with seamless 60fps wall-clock handoff for End Scene outro clip)
+  // Master hardware-clock playback loop (with seamless monotonic 60fps wall-clock handoff for End Scene outro clip)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -637,25 +699,33 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       const activeSegNow = clips[activeIdx];
 
       if (!source.embedOnly && vid && clips.length > 0 && isOutroClip(activeSegNow)) {
-        // Playing the ClipStudio End Scene outro clip: lock 60fps visuals directly to the Web Audio hardware clock!
+        // Playing the ClipStudio End Scene outro clip: drive visuals from a rock-solid monotonic wall clock
+        // so animation NEVER stalls or freezes even if mobile Web Audio suspends or steps coarsely.
         if (!vid.paused) vid.pause();
         const spans = getClipTimelineSpans(clips);
         const span = spans[activeIdx];
-        const ctx = outroAudioCtxRef.current;
-        const clock = outroAudioClockRef.current;
 
-        let localSec: number;
-        if (ctx && ctx.state === 'running' && clock) {
-          localSec = Math.max(0, clock.localOffset + (ctx.currentTime - clock.ctxStart));
-        } else {
-          localSec = Math.max(0, currentTimeRef.current - span.timelineStart + dt);
-          if (!clock && localSec < Math.max(0.2, span.duration - 0.15)) {
-            startOutroAudioAt(localSec);
+        let wallClock = outroWallClockRef.current;
+        if (!wallClock) {
+          const initialLocal = Math.max(
+            0,
+            Math.min(span.duration, currentTimeRef.current - span.timelineStart)
+          );
+          wallClock = { startedAtMs: now, localOffset: initialLocal };
+          outroWallClockRef.current = wallClock;
+          if (!outroAudioSourceRef.current && initialLocal < Math.max(0.2, span.duration - 0.15)) {
+            startOutroAudioAt(initialLocal);
           }
         }
 
+        const localSec = Math.max(
+          0,
+          wallClock.localOffset + (now - wallClock.startedAtMs) / 1000
+        );
         const nextTime = span.timelineStart + localSec;
+
         if (localSec >= span.duration - 0.01) {
+          outroWallClockRef.current = null;
           stopOutroAudio();
           const nextIdx = (activeIdx + 1) % spans.length;
           const nextSpan = spans[nextIdx];
@@ -678,11 +748,15 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       } else if (!source.embedOnly && vid && clips.length > 0) {
         // Never fight the video decoder while a boundary seek is in flight
         if (!vid.seeking) {
+          const nearMediaEnd =
+            Number.isFinite(vid.duration) &&
+            vid.duration > 0.2 &&
+            vid.currentTime >= vid.duration - 0.04;
           const step = stepPlaybackFromVideoClock(
             clips,
             activePlayClipIndexRef.current,
             vid.currentTime,
-            vid.ended
+            vid.ended || nearMediaEnd
           );
 
           activePlayClipIndexRef.current = step.activeClipIndex;
@@ -691,9 +765,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           const activeSeg = clips[step.activeClipIndex] ?? clips[0];
           if (isOutroClip(activeSeg)) {
             if (!vid.paused) vid.pause();
+            outroWallClockRef.current = { startedAtMs: now, localOffset: 0 };
             paintOutroCanvas(0);
             startOutroAudioAt(0);
           } else {
+            outroWallClockRef.current = null;
             if (outroAudioSourceRef.current) {
               stopOutroAudio();
             }
@@ -753,6 +829,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     rafId = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(rafId);
+      outroWallClockRef.current = null;
       if (videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
       }
@@ -773,13 +850,14 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const togglePlay = () => {
     if (isPlaying) {
       setIsPlaying(false);
+      outroWallClockRef.current = null;
       videoRef.current?.pause();
       stopOutroAudio();
       return;
     }
 
     // Unlock Web Audio SYNCHRONOUSLY inside user tap gesture so transitioning into End Scene plays with 0ms stutter on iOS/Android
-    unlockOutroAudioContext();
+    unlockOutroAudioContext(true);
 
     const mapped = mapTimelineTimeToClip(clipsRef.current, currentTimeRef.current);
     if (mapped) {
@@ -788,8 +866,14 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     if (videoRef.current && mapped && !source.embedOnly) {
       if (isOutroClip(mapped.clip)) {
         videoRef.current.pause();
-        startOutroAudioAt(mapped.clipLocalTime);
+        outroWallClockRef.current = {
+          startedAtMs: performance.now(),
+          localOffset: mapped.clipLocalTime,
+        };
+        paintOutroCanvas(mapped.clipLocalTime);
+        startOutroAudioAt(mapped.clipLocalTime, true);
       } else {
+        outroWallClockRef.current = null;
         stopOutroAudio();
         const vid = videoRef.current;
         const combinedSpeed = Math.max(
@@ -818,12 +902,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   };
 
   const seekToStart = () => {
+    outroWallClockRef.current = null;
+    stopOutroAudio();
     onTimeUpdate(0);
     currentTimeRef.current = 0;
     activePlayClipIndexRef.current = 0;
     const mapped = mapTimelineTimeToClip(clipsRef.current, 0);
     if (videoRef.current && mapped && !isOutroClip(mapped.clip)) {
       videoRef.current.currentTime = mapped.sourceTime;
+      if (isPlayingRef.current) {
+        void videoRef.current.play().catch(() => {});
+      }
     }
   };
 
@@ -1311,15 +1400,15 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                 />
               )}
 
-              {/* Live ClipStudio End Scene Outro Canvas (when playhead is on the End Scene clip) */}
-              {activeIsOutro && (
-                <canvas
-                  ref={outroCanvasRef}
-                  data-testid="player-outro-canvas"
-                  data-outro-sound-engine="webaudio"
-                  className="pointer-events-none absolute inset-0 z-[16] h-full w-full bg-white"
-                />
-              )}
+              {/* Live ClipStudio End Scene Outro Canvas (kept mounted for 0ms flicker-free handoff) */}
+              <canvas
+                ref={outroCanvasRef}
+                data-testid="player-outro-canvas"
+                data-outro-active={activeIsOutro ? 'true' : 'false'}
+                data-outro-sound-engine="webaudio"
+                style={{ display: activeIsOutro ? 'block' : 'none' }}
+                className="pointer-events-none absolute inset-0 z-[16] h-full w-full bg-white"
+              />
 
               {videoError && !activeIsOutro && (
                 <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 p-4 text-center text-xs font-medium text-white">

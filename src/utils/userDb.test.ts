@@ -69,3 +69,46 @@ test('SlidingWindowRateLimiter enforces max attempts per key', () => {
   assert.equal(limiter.check('1.2.3.4'), false);
   assert.equal(limiter.check('5.6.7.8'), true);
 });
+
+test('EncryptedUserStore registerAsync and loginAsync hash off the event loop and persist encrypted data', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'klipstudio-userdb-async-'));
+  try {
+    const store = new EncryptedUserStore({ workDir: tmpDir, secretKey: 'async-unit-test-secret-key-ok!' });
+    const reg = await store.registerAsync({
+      name: 'Lejla Editor',
+      email: 'Lejla@ClipperBalkan.com',
+      password: 'AsyncPassword99',
+    });
+    assert.equal(reg.ok, true);
+    if (!reg.ok) return;
+
+    const dup = await store.registerAsync({
+      name: 'Lejla Dup',
+      email: 'lejla@clipperbalkan.com',
+      password: 'AsyncPassword99',
+    });
+    assert.equal(dup.ok, false);
+    if (!dup.ok) assert.equal(dup.status, 409);
+
+    const storeReloaded = new EncryptedUserStore({
+      workDir: tmpDir,
+      secretKey: 'async-unit-test-secret-key-ok!',
+    });
+    const bad = await storeReloaded.loginAsync({
+      email: 'lejla@clipperbalkan.com',
+      password: 'WrongPassword',
+    });
+    assert.equal(bad.ok, false);
+
+    const ok = await storeReloaded.loginAsync({
+      email: 'LEJLA@clipperbalkan.com',
+      password: 'AsyncPassword99',
+    });
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.equal(storeReloaded.verifySession(ok.token)?.id, reg.user.id);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

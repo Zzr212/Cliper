@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { ArrowLeft, Check, Link2, LogOut, Upload, X } from 'lucide-react';
-import type { AuthUser, QueueStatusInfo, SampleClip, VideoSource } from '../types/studio';
+import type { AuthUser, QueueStatusInfo, VideoSource } from '../types/studio';
 import { extractYouTubeId, formatTimecode } from '../utils/youtube';
 import { ClipStudioLogo } from './ClipStudioLogo';
 
@@ -20,8 +20,6 @@ interface LandingScreenProps {
   onEnterStudio: () => void;
   onResetUpload: () => void;
   onCancelUpload?: () => void;
-  samples: SampleClip[];
-  onLoadSample: (sample: SampleClip) => Promise<void>;
   syncingYtAudio?: boolean;
   onSyncYouTubeAudio?: () => void;
   authUser?: AuthUser | null;
@@ -45,8 +43,6 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   onEnterStudio,
   onResetUpload,
   onCancelUpload,
-  samples,
-  onLoadSample,
   syncingYtAudio = false,
   onSyncYouTubeAudio,
   authUser = null,
@@ -70,9 +66,10 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       phase === 'idle'
     ) {
       lastPickerSignalRef.current = autoOpenFilePickerSignal;
-      window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
         fileInputRef.current?.click();
       }, 120);
+      return () => window.clearTimeout(timer);
     }
   }, [autoOpenFilePickerSignal, phase]);
 
@@ -298,16 +295,6 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
               </p>
             )}
           </div>
-
-          {samples.length > 0 && !showUrlDrawer && (
-            <button
-              type="button"
-              onClick={() => void onLoadSample(samples[0])}
-              className="mt-8 text-[11px] font-medium text-[#86868B] underline-offset-4 transition-colors hover:text-[#1D1D1F] hover:underline cursor-pointer"
-            >
-              Open demo clip in ClipStudio
-            </button>
-          )}
         </div>
       )}
 

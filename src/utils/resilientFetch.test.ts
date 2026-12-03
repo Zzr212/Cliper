@@ -6,6 +6,7 @@ import http from 'node:http';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import {
+  createIpv4StreamProxy,
   downloadUrlToFileIpv4,
   formatFetchError,
   ipv4NodeFetch,
@@ -137,6 +138,57 @@ test('downloadUrlToFileIpv4 streams redirected binary audio to disk and enforces
     assert.equal(cappedRes.ok, false);
   } finally {
     if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('createIpv4StreamProxy forwards HTTP Range seeks, headers, and redirects cleanly', async () => {
+  const fullData = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  let seenUa = '';
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redir') {
+      res.writeHead(302, { Location: '/media.m4a' });
+      res.end();
+      return;
+    }
+    seenUa = String(req.headers['user-agent'] || '');
+    const range = String(req.headers.range || '');
+    const m = range.match(/^bytes=(\d+)-(\d*)$/);
+    if (m) {
+      const start = Number(m[1]);
+      const end = m[2] ? Math.min(fullData.length - 1, Number(m[2])) : fullData.length - 1;
+      const slice = fullData.subarray(start, end + 1);
+      res.writeHead(206, {
+        'Content-Type': 'audio/mp4',
+        'Content-Range': `bytes ${start}-${end}/${fullData.length}`,
+        'Content-Length': String(slice.length),
+        'Accept-Ranges': 'bytes',
+      });
+      res.end(slice);
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'audio/mp4',
+      'Content-Length': String(fullData.length),
+      'Accept-Ranges': 'bytes',
+    });
+    res.end(fullData);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const proxy = await createIpv4StreamProxy(`http://127.0.0.1:${address.port}/redir`, {
+    headers: { 'User-Agent': 'ClipStudioTestUA/1.0' },
+  });
+
+  try {
+    const r = await fetch(proxy.proxyUrl, { headers: { Range: 'bytes=10-15' } });
+    assert.equal(r.status, 206);
+    assert.equal(await r.text(), 'ABCDEF');
+    assert.equal(seenUa, 'ClipStudioTestUA/1.0');
+  } finally {
+    await proxy.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

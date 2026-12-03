@@ -61,6 +61,7 @@ const PATH_UPPER_WING =
 export const HeroAnimatedLogo: React.FC<HeroAnimatedLogoProps> = ({ className = '' }) => {
   const uid = useId().replace(/:/g, '');
   const [stepIdx, setStepIdx] = useState(1); // Start right in a subtle first reveal so hero feels alive immediately
+  const [loadedFacets, setLoadedFacets] = useState<[boolean, boolean, boolean]>([true, false, false]);
   const videoRefs = useRef<Array<HTMLVideoElement | null>>([null, null, null]);
 
   const currentPhase = SEQUENCE[stepIdx].phase;
@@ -71,6 +72,19 @@ export const HeroAnimatedLogo: React.FC<HeroAnimatedLogoProps> = ({ className = 
     }, SEQUENCE[stepIdx].durationMs);
     return () => window.clearTimeout(timer);
   }, [stepIdx]);
+
+  // Lazily activate each facet's MP4 only when its reveal beat starts (prevents 3 parallel video downloads on mobile load)
+  useEffect(() => {
+    if (currentPhase.mode === 'video') {
+      const idx = currentPhase.facet;
+      setLoadedFacets((prev) => {
+        if (prev[idx]) return prev;
+        const next: [boolean, boolean, boolean] = [prev[0], prev[1], prev[2]];
+        next[idx] = true;
+        return next;
+      });
+    }
+  }, [currentPhase]);
 
   // Only decode/play the currently visible facet video (and pause all when tab is backgrounded)
   useEffect(() => {
@@ -92,6 +106,22 @@ export const HeroAnimatedLogo: React.FC<HeroAnimatedLogoProps> = ({ className = 
       document.removeEventListener('visibilitychange', syncPlayback);
     };
   }, [currentPhase]);
+
+  // On unmount (e.g., clicking "Create clip"), immediately abort all hero video sockets so iOS/mobile connections are free for Upload
+  useEffect(() => {
+    return () => {
+      videoRefs.current.forEach((v) => {
+        if (!v) return;
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // Ignore media teardown race
+        }
+      });
+    };
+  }, []);
 
   const activeFacet = currentPhase.mode === 'video' ? currentPhase.facet : null;
 
@@ -277,13 +307,13 @@ export const HeroAnimatedLogo: React.FC<HeroAnimatedLogoProps> = ({ className = 
                 ref={(el) => {
                   videoRefs.current[idx] = el;
                 }}
-                src={reel.src}
+                src={loadedFacets[idx] ? reel.src : undefined}
                 poster={reel.poster}
-                autoPlay
+                autoPlay={isVisible}
                 muted
                 loop
                 playsInline
-                preload="auto"
+                preload={loadedFacets[idx] ? 'metadata' : 'none'}
                 className="h-full w-full object-cover"
               />
               {/* Soft blue optical vignette along the seam so video merges naturally into the logo */}

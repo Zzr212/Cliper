@@ -265,6 +265,7 @@ export interface DownloadUrlToFileOptions {
   maxBytes?: number;
   timeoutMs?: number;
   maxRedirects?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -276,6 +277,9 @@ export async function downloadUrlToFileIpv4(
   opts: DownloadUrlToFileOptions,
   redirectCount = 0
 ): Promise<{ ok: boolean; bytes: number; status: number }> {
+  if (opts.signal?.aborted) {
+    return { ok: false, bytes: 0, status: 499 };
+  }
   const maxBytes = opts.maxBytes ?? 35 * 1024 * 1024;
   const timeoutMs = opts.timeoutMs ?? 20000;
   const maxRedirects = opts.maxRedirects ?? 5;
@@ -285,12 +289,16 @@ export async function downloadUrlToFileIpv4(
   return await new Promise<{ ok: boolean; bytes: number; status: number }>((resolve) => {
     let settled = false;
     let wallTimer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
     const finish = (result: { ok: boolean; bytes: number; status: number }) => {
       if (settled) return;
       settled = true;
       if (wallTimer) {
         clearTimeout(wallTimer);
         wallTimer = null;
+      }
+      if (onAbort && opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
       }
       resolve(result);
     };
@@ -331,6 +339,9 @@ export async function downloadUrlToFileIpv4(
           if (wallTimer) {
             clearTimeout(wallTimer);
             wallTimer = null;
+          }
+          if (onAbort && opts.signal) {
+            opts.signal.removeEventListener('abort', onAbort);
           }
           const nextUrl = new URL(location, parsedUrl).toString();
           void downloadUrlToFileIpv4(nextUrl, opts, redirectCount + 1).then(finish);
@@ -380,6 +391,15 @@ export async function downloadUrlToFileIpv4(
       }
     );
 
+    if (opts.signal) {
+      onAbort = () => {
+        req.destroy();
+        cleanupFile();
+        finish({ ok: false, bytes: 0, status: 499 });
+      };
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     wallTimer = setTimeout(() => {
       req.destroy();
       cleanupFile();
@@ -400,3 +420,156 @@ export async function downloadUrlToFileIpv4(
     req.end();
   });
 }
+
+export interface Ipv4StreamProxyHandle {
+  proxyUrl: string;
+  close: () => Promise<void>;
+}
+
+/**
+ * Starts an ephemeral 127.0.0.1 HTTP relay that forwards FFmpeg's Range requests upstream
+ * strictly over IPv4 (`family: 4`). Prevents FFmpeg from resolving IPv6 AAAA records on cloud
+ * VPS servers and getting 403 / 18s TLS stalls on IP-locked `googlevideo.com` URLs.
+ */
+export async function createIpv4StreamProxy(
+  targetUrl: string,
+  opts?: {
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    maxRedirects?: number;
+  }
+): Promise<Ipv4StreamProxyHandle> {
+  const timeoutMs = opts?.timeoutMs ?? 12000;
+  const maxRedirects = opts?.maxRedirects ?? 5;
+  const activeUpstreams = new Set<http.ClientRequest>();
+
+  const forwardUpstream = (
+    remoteUrl: string,
+    method: 'GET' | 'HEAD',
+    rangeHeader: string | undefined,
+    clientRes: http.ServerResponse,
+    redirectCount = 0
+  ) => {
+    const parsedUrl = new URL(remoteUrl);
+    const transport = parsedUrl.protocol === 'http:' ? http : https;
+    const reqHeaders: Record<string, string> = {
+      ...(opts?.headers ?? {}),
+      Connection: 'close',
+    };
+    if (rangeHeader) {
+      reqHeaders.Range = rangeHeader;
+    }
+
+    const upstreamReq = transport.request(
+      parsedUrl,
+      {
+        method,
+        headers: reqHeaders,
+        family: 4,
+        timeout: timeoutMs,
+        maxHeaderSize: DEFAULT_MAX_HEADER_SIZE,
+      },
+      (upRes) => {
+        const status = upRes.statusCode || 502;
+        const location = upRes.headers.location;
+        if (
+          location &&
+          redirectCount < maxRedirects &&
+          (status === 301 ||
+            status === 302 ||
+            status === 303 ||
+            status === 307 ||
+            status === 308)
+        ) {
+          upRes.resume();
+          activeUpstreams.delete(upstreamReq);
+          const nextUrl = new URL(location, parsedUrl).toString();
+          forwardUpstream(nextUrl, method, rangeHeader, clientRes, redirectCount + 1);
+          return;
+        }
+
+        const relayHeaders: Record<string, string | string[]> = {};
+        for (const h of [
+          'content-type',
+          'content-length',
+          'content-range',
+          'accept-ranges',
+          'cache-control',
+        ]) {
+          const val = upRes.headers[h];
+          if (val !== undefined) relayHeaders[h] = val;
+        }
+
+        if (!clientRes.headersSent) {
+          clientRes.writeHead(status, relayHeaders);
+        }
+        if (method === 'HEAD') {
+          upRes.resume();
+          clientRes.end();
+          return;
+        }
+
+        upRes.on('error', () => {
+          if (!clientRes.destroyed) clientRes.destroy();
+        });
+        clientRes.on('close', () => {
+          upRes.destroy();
+          upstreamReq.destroy();
+        });
+        upRes.pipe(clientRes);
+      }
+    );
+
+    activeUpstreams.add(upstreamReq);
+    upstreamReq.on('close', () => {
+      activeUpstreams.delete(upstreamReq);
+    });
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy(new Error('Upstream IPv4 stream request timed out'));
+    });
+    upstreamReq.on('error', () => {
+      activeUpstreams.delete(upstreamReq);
+      if (!clientRes.headersSent) {
+        clientRes.writeHead(502);
+        clientRes.end();
+      } else if (!clientRes.destroyed) {
+        clientRes.destroy();
+      }
+    });
+    upstreamReq.end();
+  };
+
+  const server = http.createServer((req, res) => {
+    const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    forwardUpstream(targetUrl, method, rangeHeader, res, 0);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const port = addr && typeof addr === 'object' ? addr.port : 0;
+  return {
+    proxyUrl: `http://127.0.0.1:${port}/stream`,
+    close: async () => {
+      for (const req of activeUpstreams) {
+        try {
+          req.destroy();
+        } catch {
+          // Ignore
+        }
+      }
+      activeUpstreams.clear();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    },
+  };
+}
+

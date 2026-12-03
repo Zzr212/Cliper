@@ -17,7 +17,7 @@ import type { YouTubeAuthStatusSummary } from '../utils/youtubeAuth';
 interface YouTubeAudioSyncModalProps {
   open: boolean;
   onClose: () => void;
-  onConnected: () => void | Promise<void>;
+  onConnected: () => boolean | void | Promise<boolean | void>;
   onDisconnected?: () => void | Promise<void>;
   syncError?: string | null;
   syncing?: boolean;
@@ -42,6 +42,9 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [justConnected, setJustConnected] = useState(false);
+  const openRef = React.useRef(open);
+  openRef.current = open;
+  const autoCloseTimerRef = React.useRef<number | null>(null);
 
   const startDeviceFlow = useCallback(async () => {
     setLoading(true);
@@ -71,6 +74,10 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
 
   useEffect(() => {
     if (!open) {
+      if (autoCloseTimerRef.current !== null) {
+        window.clearTimeout(autoCloseTimerRef.current);
+        autoCloseTimerRef.current = null;
+      }
       setJustConnected(false);
       setError(null);
       return;
@@ -116,11 +123,16 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
         if (!active) return;
         setAuthStatus(next);
         if (next.connected || next.pending?.status === 'authorized') {
+          window.clearInterval(timer);
+          setError(null);
           setJustConnected(true);
-          await onConnected();
-          window.setTimeout(() => {
-            if (active) onClose();
-          }, 900);
+          const connectedOk = await onConnected();
+          if (openRef.current && connectedOk !== false) {
+            autoCloseTimerRef.current = window.setTimeout(() => {
+              autoCloseTimerRef.current = null;
+              if (openRef.current) onClose();
+            }, 900);
+          }
         } else if (next.pending?.status === 'error' && next.pending.error) {
           setError(next.pending.error);
         }
