@@ -3,8 +3,11 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
+  KeyRound,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -42,6 +45,10 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [justConnected, setJustConnected] = useState(false);
+  const [showCookiePanel, setShowCookiePanel] = useState(false);
+  const [cookieInput, setCookieInput] = useState('');
+  const [savingCookie, setSavingCookie] = useState(false);
+  const [cookieSuccess, setCookieSuccess] = useState(false);
   const openRef = React.useRef(open);
   openRef.current = open;
   const autoCloseTimerRef = React.useRef<number | null>(null);
@@ -80,7 +87,12 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
       }
       setJustConnected(false);
       setError(null);
+      setCookieSuccess(false);
+      setShowCookiePanel(false);
       return;
+    }
+    if (syncError && /bot|blocked|cookie|403/i.test(syncError)) {
+      setShowCookiePanel(true);
     }
     let active = true;
     setLoading(true);
@@ -109,7 +121,7 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
     return () => {
       active = false;
     };
-  }, [open, startDeviceFlow]);
+  }, [open, syncError, startDeviceFlow]);
 
   // Poll backend while waiting for user to authorize on google.com/device
   useEffect(() => {
@@ -169,6 +181,7 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
     setLoading(true);
     setError(null);
     setJustConnected(false);
+    setCookieSuccess(false);
     try {
       const res = await fetch('/api/youtube/auth/disconnect', { method: 'POST' });
       const data = (await res.json()) as { status?: YouTubeAuthStatusSummary };
@@ -183,7 +196,114 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
     }
   };
 
+  const handleSaveCookie = async () => {
+    const trimmed = cookieInput.trim();
+    if (!trimmed) {
+      setError('Paste a valid YouTube Cookie header, Netscape cookies.txt, or JSON cookie export.');
+      return;
+    }
+    setSavingCookie(true);
+    setError(null);
+    setCookieSuccess(false);
+    try {
+      const res = await fetch('/api/youtube/auth/cookie', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cookie: trimmed }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        status?: YouTubeAuthStatusSummary;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not save YouTube cookies.');
+      }
+      if (data.status) setAuthStatus(data.status);
+      setCookieInput('');
+      setCookieSuccess(true);
+      setJustConnected(true);
+      if (onRetrySync) {
+        await onRetrySync();
+      } else {
+        const connectedOk = await onConnected();
+        if (openRef.current && connectedOk !== false) {
+          autoCloseTimerRef.current = window.setTimeout(() => {
+            autoCloseTimerRef.current = null;
+            if (openRef.current) onClose();
+          }, 900);
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save YouTube cookies.');
+    } finally {
+      setSavingCookie(false);
+    }
+  };
+
   const isConnected = Boolean(authStatus?.connected);
+  const connectedMethodLabel =
+    authStatus?.method === 'cookie'
+      ? 'Connected via YouTube Cookies. Recordings and exports automatically attach original YouTube audio.'
+      : authStatus?.method === 'proxy'
+      ? 'Connected via Audio Proxy. Recordings and exports automatically attach original YouTube audio.'
+      : 'Linked via Google Device Link. Recordings and exports automatically attach original YouTube audio.';
+
+  const cookieFallbackSection = (
+    <div className="rounded-2xl border border-black/[0.08] bg-[#F5F5F7]/80">
+      <button
+        type="button"
+        onClick={() => setShowCookiePanel((prev) => !prev)}
+        data-testid="yt-cookie-fallback-toggle"
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-[11px] font-semibold text-[#1D1D1F] transition-colors hover:text-[#0071E3] cursor-pointer"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <KeyRound className="h-3.5 w-3.5 text-[#6E6E73]" />
+          <span>Server IP blocked? Paste YouTube Cookies (optional)</span>
+        </span>
+        {showCookiePanel ? (
+          <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[#6E6E73]" />
+        ) : (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#6E6E73]" />
+        )}
+      </button>
+
+      {showCookiePanel && (
+        <div className="space-y-2.5 border-t border-black/[0.06] px-3.5 py-3">
+          <p className="text-[11px] leading-relaxed text-[#6E6E73]">
+            Paste a Cookie header, Netscape <span className="font-semibold text-[#1D1D1F]">cookies.txt</span>, or JSON export from youtube.com to bypass datacenter bot checks.
+          </p>
+          <textarea
+            value={cookieInput}
+            onChange={(e) => setCookieInput(e.target.value)}
+            rows={3}
+            placeholder="SAPISID=...; SID=...; HSID=... (or paste cookies.txt / JSON)"
+            data-testid="yt-cookie-input"
+            className="w-full resize-none rounded-xl border border-black/[0.1] bg-white px-3 py-2 font-mono text-[11px] text-[#1D1D1F] placeholder:text-[#86868B] focus:border-[#0071E3] focus:outline-none"
+          />
+          <div className="flex items-center justify-between gap-2">
+            {cookieSuccess ? (
+              <span className="text-[11px] font-semibold text-emerald-700">
+                Cookies saved
+              </span>
+            ) : (
+              <span className="text-[10px] text-[#86868B]">Stored locally on your server</span>
+            )}
+            <button
+              type="button"
+              disabled={savingCookie || !cookieInput.trim()}
+              onClick={() => void handleSaveCookie()}
+              data-testid="yt-cookie-save-btn"
+              className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl bg-[#1D1D1F] px-3 text-[11px] font-semibold text-white transition-colors hover:bg-black disabled:opacity-40 cursor-pointer"
+            >
+              {savingCookie && <Loader2 className="h-3 w-3 animate-spin" />}
+              <span>{savingCookie ? 'Saving...' : 'Save Cookies'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div
@@ -193,7 +313,7 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
       aria-labelledby="yt-audio-sync-title"
       data-testid="yt-audio-sync-modal"
     >
-      <div className="relative w-full max-w-md rounded-3xl border border-black/[0.08] bg-white p-5 shadow-2xl sm:p-6">
+      <div className="relative max-h-[90vh] w-full max-w-md overflow-y-auto rounded-3xl border border-black/[0.08] bg-white p-5 shadow-2xl sm:p-6">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#0071E3]/10 text-[#0071E3]">
@@ -232,7 +352,7 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
                   YouTube Audio Sync is connected
                 </p>
                 <p className="mt-0.5 text-[11px] text-emerald-800/85">
-                  Linked via Google Device Link. Recordings and exports automatically attach original YouTube audio.
+                  {connectedMethodLabel}
                 </p>
               </div>
             </div>
@@ -294,6 +414,17 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
                 </button>
               )}
             </div>
+
+            {authStatus?.method !== 'proxy' && cookieFallbackSection}
+
+            {error && (
+              <p
+                role="alert"
+                className="rounded-xl border border-red-500/20 bg-red-500/[0.08] px-3 py-2 text-xs font-medium text-[#B91C1C]"
+              >
+                {error}
+              </p>
+            )}
           </div>
         ) : (
           <div className="mt-4 space-y-3.5">
@@ -370,6 +501,8 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
                 <span>New code</span>
               </button>
             </div>
+
+            {cookieFallbackSection}
 
             {(error || syncError) && (
               <p

@@ -1,3 +1,4 @@
+import vm from 'node:vm';
 import { isValidOAuthTokens, type StoredYouTubeOAuthTokens } from './youtubeAuth';
 
 export interface CachedYouTubeAudioSlice {
@@ -14,7 +15,14 @@ export interface ReusableAudioCacheMatch {
   offsetInCachedSec: number;
 }
 
-export type TvPlayerVariant = 'tv_samsung' | 'tv_downgraded' | 'tv_simply';
+export type TvPlayerVariant = 'tv_samsung' | 'tv_simply' | 'android_vr';
+
+export interface TvPlayerRequestOptions {
+  accessToken?: string;
+  visitorData?: string;
+  poToken?: string;
+  cookie?: string;
+}
 
 export interface TvPlayerRequestSpec {
   url: string;
@@ -23,6 +31,69 @@ export interface TvPlayerRequestSpec {
   clientName: string;
   clientVersion: string;
   userAgent: string;
+  isNativeMobile: boolean;
+}
+
+/**
+ * Evaluates `youtubei.js` player decipher scripts in an isolated Node VM sandbox
+ * with standard Web API globals (`URL`, `URLSearchParams`, `atob`, `btoa`, etc.).
+ * Supports both `youtubei.js` v18 (`data.output` ending in `return process(...)`)
+ * and legacy `exportedVars.nFunction`/`sigFunction` scripts.
+ */
+export function evaluateYouTubePlayerScript(
+  data: { output: string },
+  env: Record<string, unknown> = {}
+): unknown {
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    console,
+  };
+
+  const output = String(data?.output ?? '');
+  const hasV18ProcessorReturn = /\breturn\s+process\s*\(/.test(output);
+
+  let code = output;
+  if (!hasV18ProcessorReturn) {
+    const properties: string[] = [];
+    if (typeof env.n === 'string') {
+      properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
+    }
+    if (typeof env.sig === 'string') {
+      properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
+    }
+    if (properties.length > 0) {
+      code = `${output}\nreturn { ${properties.join(', ')} };`;
+    }
+  }
+
+  const result = new vm.Script(`(function() {\n${code}\n})()`).runInNewContext(sandbox, {
+    timeout: 3000,
+  });
+  return result && typeof result === 'object' ? { ...(result as Record<string, unknown>) } : result;
+}
+
+/**
+ * Returns true when an adaptive/progressive format has a direct URL or cipher
+ * (filters out SABR-only formats that expose neither `url` nor `signatureCipher`).
+ */
+export function hasDirectPlayableFormatUrl(format: {
+  url?: string;
+  signatureCipher?: string;
+  signature_cipher?: string;
+  cipher?: string;
+} | null | undefined): boolean {
+  if (!format) return false;
+  return Boolean(
+    (typeof format.url === 'string' && format.url.trim()) ||
+      (typeof format.signatureCipher === 'string' && format.signatureCipher.trim()) ||
+      (typeof format.signature_cipher === 'string' && format.signature_cipher.trim()) ||
+      (typeof format.cipher === 'string' && format.cipher.trim())
+  );
 }
 
 /**
@@ -73,7 +144,7 @@ export function buildYouTubeStreamRequestHeaders(
   const ua = (clientUserAgent || '').trim();
   const isNativeMobileApp =
     forceNoWebHeaders === true ||
-    /com\.google\.(ios|android)\.youtube/i.test(ua) ||
+    /com\.google\.(ios|android)\.(apps\.)?youtube/i.test(ua) ||
     /dalvik|okhttp/i.test(ua);
 
   return {
@@ -88,16 +159,21 @@ export function buildYouTubeStreamRequestHeaders(
 }
 
 /**
- * Builds clean InnerTube `/youtubei/v1/player` payloads for TV profiles without
+ * Builds clean InnerTube `/youtubei/v1/player` payloads for TV & VR profiles without
  * polluting `context.client` with desktop/Cobalt properties from `youtubei.js`.
  */
 export function buildTvPlayerRequest(
   videoId: string,
   signatureTimestamp: number,
   variant: TvPlayerVariant,
-  accessToken?: string
+  accessTokenOrOptions?: string | TvPlayerRequestOptions
 ): TvPlayerRequestSpec {
-  const sts = Number.isFinite(signatureTimestamp) && signatureTimestamp > 0 ? Math.floor(signatureTimestamp) : 20788;
+  const opts: TvPlayerRequestOptions =
+    typeof accessTokenOrOptions === 'string'
+      ? { accessToken: accessTokenOrOptions }
+      : accessTokenOrOptions ?? {};
+
+  const sts = Number.isFinite(signatureTimestamp) && signatureTimestamp > 0 ? Math.floor(signatureTimestamp) : 20789;
 
   const profile =
     variant === 'tv_samsung'
@@ -107,6 +183,8 @@ export function buildTvPlayerRequest(
           clientVersion: '5.20260707',
           userAgent:
             'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1',
+          allowBearerAuth: true,
+          isNativeMobile: false,
           extraClient: {
             deviceMake: 'Samsung',
             deviceModel: 'UKS9800',
@@ -114,77 +192,119 @@ export function buildTvPlayerRequest(
             osVersion: '2.4.0',
           },
         }
-      : variant === 'tv_downgraded'
+      : variant === 'android_vr'
       ? {
-          clientId: '7',
-          clientName: 'TVHTML5',
-          clientVersion: '5.20260707',
-          userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
-          extraClient: {},
+          clientId: '28',
+          clientName: 'ANDROID_VR',
+          clientVersion: '1.60.19',
+          userAgent:
+            'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+          allowBearerAuth: false,
+          isNativeMobile: true,
+          extraClient: {
+            deviceMake: 'Oculus',
+            deviceModel: 'Quest 3',
+            osName: 'Android',
+            osVersion: '12L',
+            androidSdkVersion: 32,
+          },
         }
       : {
-          clientId: '75',
+          // TVHTML5_SIMPLY is client ID 74 and must NOT send TV OAuth Bearer headers
+          clientId: '74',
           clientName: 'TVHTML5_SIMPLY',
           clientVersion: '1.0',
-          userAgent:
-            'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+          userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+          allowBearerAuth: false,
+          isNativeMobile: false,
           extraClient: {},
         };
+
+  const visitorData = opts.visitorData?.trim() || undefined;
+  const poToken = opts.poToken?.trim() || undefined;
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'User-Agent': profile.userAgent,
     'X-Youtube-Client-Name': profile.clientId,
     'X-Youtube-Client-Version': profile.clientVersion,
-    Origin: 'https://www.youtube.com',
+    ...(!profile.isNativeMobile
+      ? {
+          Origin: 'https://www.youtube.com',
+          'X-Origin': 'https://www.youtube.com',
+          Referer: 'https://www.youtube.com/tv',
+        }
+      : {}),
+    ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
   };
-  if (accessToken?.trim()) {
-    headers.Authorization = `Bearer ${accessToken.trim()}`;
+
+  if (profile.allowBearerAuth && opts.accessToken?.trim()) {
+    headers.Authorization = `Bearer ${opts.accessToken.trim()}`;
+  }
+  if (!profile.isNativeMobile && opts.cookie?.trim()) {
+    headers.Cookie = opts.cookie.trim();
   }
 
-  const body = JSON.stringify({
+  const clientContext: Record<string, unknown> = {
+    clientName: profile.clientName,
+    clientVersion: profile.clientVersion,
+    userAgent: profile.userAgent,
+    hl: 'en',
+    gl: 'US',
+    ...profile.extraClient,
+    ...(visitorData ? { visitorData } : {}),
+  };
+
+  const payload: Record<string, unknown> = {
     videoId,
+    racyCheckOk: true,
+    contentCheckOk: true,
     context: {
-      client: {
-        clientName: profile.clientName,
-        clientVersion: profile.clientVersion,
-        userAgent: profile.userAgent,
-        hl: 'en',
-        gl: 'US',
-        ...profile.extraClient,
-      },
+      client: clientContext,
     },
-    playbackContext: {
-      contentPlaybackContext: {
-        signatureTimestamp: sts,
-      },
-    },
-  });
+    ...(profile.isNativeMobile
+      ? {}
+      : {
+          playbackContext: {
+            contentPlaybackContext: {
+              signatureTimestamp: sts,
+            },
+          },
+        }),
+    ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
+  };
 
   return {
     url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
     headers,
-    body,
+    body: JSON.stringify(payload),
     clientName: profile.clientName,
     clientVersion: profile.clientVersion,
     userAgent: profile.userAgent,
+    isNativeMobile: profile.isNativeMobile,
   };
 }
 
 /**
  * Restores the exact client version (`cver`) on deciphered URLs so `youtubei.js`'s
- * `Player.decipher()` does not overwrite `TVHTML5` `5.20260707` with legacy `7.x`.
+ * `Player.decipher()` does not overwrite `TVHTML5` `5.20260707` with legacy `7.x`,
+ * and optionally attaches a BotGuard PO token (`pot`) for non-SABR CDN streams.
  */
 export function applyDecipheredUrlClientVersion(
   decipheredUrl: string,
   expectedClientName: string,
-  expectedClientVersion: string
+  expectedClientVersion: string,
+  poToken?: string
 ): string {
   try {
     const parsed = new URL(decipheredUrl);
     const urlClient = parsed.searchParams.get('c');
     if (!urlClient || urlClient === expectedClientName) {
       parsed.searchParams.set('cver', expectedClientVersion);
+    }
+    const cleanPot = poToken?.trim();
+    if (cleanPot && parsed.searchParams.get('sabr') !== '1' && !parsed.searchParams.get('pot')) {
+      parsed.searchParams.set('pot', cleanPot);
     }
     return parsed.toString();
   } catch {

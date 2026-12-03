@@ -4,7 +4,6 @@ import express from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import vm from 'vm';
 import { execFile, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -89,12 +88,15 @@ import {
   classifyYouTubeExtractionFailure,
   computeProbeAudioSliceWindow,
   detectAdHoldDelayMs,
+  evaluateYouTubePlayerScript,
   findReusableYtAudioCacheEntry,
+  hasDirectPlayableFormatUrl,
   isOAuthTokenNearExpiry,
   mergeOAuthTokensPreservingClient,
   parseYtDlpSingleJson,
   type TvPlayerVariant,
 } from './src/utils/youtubeAudioSync';
+import { mintYouTubePoTokens } from './src/utils/ytPoToken';
 import {
   EncryptedUserStore,
   SlidingWindowRateLimiter,
@@ -264,21 +266,11 @@ function execFileAsync(
   });
 }
 
-// Provide Node VM evaluator so youtubei.js can decipher signatureCipher and ?n= anti-throttle parameters
+// Provide sandboxed Node VM evaluator so youtubei.js v18 can decipher signatureCipher and ?n= parameters cleanly
 Platform.shim.eval = async (
   data: { output: string },
   env: Record<string, unknown>
-) => {
-  const properties: string[] = [];
-  if (typeof env.n === 'string') {
-    properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
-  }
-  if (typeof env.sig === 'string') {
-    properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
-  }
-  const code = `${data.output}\nreturn { ${properties.join(', ')} };`;
-  return new vm.Script(`(function() { ${code} })()`).runInNewContext({});
-};
+) => evaluateYouTubePlayerScript(data, env);
 
 // Route all youtubei.js requests (InnerTube & OAuth2 device code) through IPv4-first 512KB-header-safe fetch
 Platform.shim.fetch = resilientServerFetch as unknown as typeof Platform.shim.fetch;
@@ -295,6 +287,16 @@ const YT_COOKIE_FILE = path.join(WORK_DIR, 'yt-cookie.txt');
 
 for (const dir of [WORK_DIR, MEDIA_DIR, SAMPLE_DIR, EXPORT_DIR, MODEL_DIR, YT_CACHE_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
+}
+
+// Remove any stale cross-client cached session data left over from older versions
+try {
+  const staleSessionCache = path.join(YT_CACHE_DIR, 'innertube_session_data');
+  if (fs.existsSync(staleSessionCache)) {
+    fs.unlinkSync(staleSessionCache);
+  }
+} catch {
+  // Ignore cache cleanup errors
 }
 
 const userStore = new EncryptedUserStore({
@@ -1630,6 +1632,7 @@ async function startServer() {
           const yt = await Innertube.create({
             client_type: clientType,
             retrieve_player: false,
+            enable_session_cache: false,
           });
           const info = await yt.getInfo(videoId);
           const transcriptData = await info.getTranscript();
@@ -2018,8 +2021,8 @@ async function startServer() {
     return 20788;
   }
 
-  async function tryDownloadAudioWithTvPlayerOAuth(
-    ytTv: Innertube,
+  async function tryDownloadAudioWithCustomPlayer(
+    ytPlayerHost: Innertube | null,
     videoId: string,
     variant: TvPlayerVariant,
     safeStart: number,
@@ -2027,15 +2030,24 @@ async function startServer() {
     outAudioPath: string,
     deadlineMs: number,
     signal?: AbortSignal,
-    diag?: YouTubeExtractionDiagnostics
+    diag?: YouTubeExtractionDiagnostics,
+    options?: {
+      poToken?: string;
+      visitorData?: string;
+      cookie?: string;
+      useOAuth?: boolean;
+    }
   ): Promise<boolean> {
     if (signal?.aborted || Date.now() > deadlineMs) return false;
 
+    const useOAuth = Boolean(options?.useOAuth && variant === 'tv_samsung' && ytPlayerHost?.session.oauth);
+
     const refreshTokenSafely = async (): Promise<boolean> => {
+      if (!ytPlayerHost?.session.oauth) return false;
       try {
-        await ytTv.session.oauth.refreshAccessToken();
-        if (ytTv.session.oauth.oauth2_tokens) {
-          saveStoredYouTubeOAuthTokens(ytTv.session.oauth.oauth2_tokens);
+        await ytPlayerHost.session.oauth.refreshAccessToken();
+        if (ytPlayerHost.session.oauth.oauth2_tokens) {
+          saveStoredYouTubeOAuthTokens(ytPlayerHost.session.oauth.oauth2_tokens);
         }
         return true;
       } catch (err) {
@@ -2048,20 +2060,33 @@ async function startServer() {
     };
 
     if (
-      ytTv.session.oauth?.oauth2_tokens &&
-      isOAuthTokenNearExpiry(ytTv.session.oauth.oauth2_tokens.expiry_date)
+      useOAuth &&
+      ytPlayerHost?.session.oauth?.oauth2_tokens &&
+      isOAuthTokenNearExpiry(ytPlayerHost.session.oauth.oauth2_tokens.expiry_date)
     ) {
       await refreshTokenSafely();
     }
 
-    let accessToken = ytTv.session.oauth?.oauth2_tokens?.access_token;
-    if (!accessToken || signal?.aborted) return false;
+    let accessToken = useOAuth ? ytPlayerHost?.session.oauth?.oauth2_tokens?.access_token : undefined;
+    if (useOAuth && !accessToken) return false;
+    if (signal?.aborted) return false;
 
-    const sts = await resolveTvSignatureTimestamp(ytTv, videoId, signal);
+    const sts =
+      variant === 'android_vr'
+        ? 0
+        : ytPlayerHost
+        ? await resolveTvSignatureTimestamp(ytPlayerHost, videoId, signal)
+        : cachedTvPlayerSts?.sts || 20789;
     if (signal?.aborted || Date.now() > deadlineMs) return false;
 
-    for (const authAttempt of [0, 1]) {
-      const reqSpec = buildTvPlayerRequest(videoId, sts, variant, accessToken);
+    const attempts = useOAuth ? [0, 1] : [0];
+    for (const authAttempt of attempts) {
+      const reqSpec = buildTvPlayerRequest(videoId, sts, variant, {
+        accessToken,
+        visitorData: options?.visitorData,
+        poToken: options?.poToken,
+        cookie: options?.cookie,
+      });
       const reqDeadline = createDeadlineSignal(signal, Math.min(7000, Math.max(2000, deadlineMs - Date.now())));
       try {
         const res = await resilientServerFetch(reqSpec.url, {
@@ -2071,9 +2096,9 @@ async function startServer() {
           signal: reqDeadline.signal,
         });
 
-        if (res.status === 401 && authAttempt === 0) {
+        if (useOAuth && res.status === 401 && authAttempt === 0) {
           const refreshed = await refreshTokenSafely();
-          accessToken = ytTv.session.oauth?.oauth2_tokens?.access_token;
+          accessToken = ytPlayerHost?.session.oauth?.oauth2_tokens?.access_token;
           if (refreshed && accessToken) continue;
           diag?.reasons.push('oauth_token_expired');
           return false;
@@ -2109,7 +2134,7 @@ async function startServer() {
           ...(raw.streamingData?.adaptiveFormats ?? []),
           ...(raw.streamingData?.formats ?? []),
         ]
-          .filter((f) => (f.mimeType ?? '').includes('audio'))
+          .filter((f) => (f.mimeType ?? '').includes('audio') && hasDirectPlayableFormatUrl(f))
           .sort((a, b) => {
             const aOnly = (a.mimeType ?? '').includes('audio/') ? 1 : 0;
             const bOnly = (b.mimeType ?? '').includes('audio/') ? 1 : 0;
@@ -2130,28 +2155,43 @@ async function startServer() {
           return false;
         }
 
-        const adDelayMs = detectAdHoldDelayMs(raw);
+        const adDelayMs = reqSpec.isNativeMobile ? 0 : detectAdHoldDelayMs(raw);
         let tried = 0;
+        let adHoldAlreadyWaited = false;
         for (const cand of fmts) {
           if (tried >= 2 || signal?.aborted || Date.now() > deadlineMs) break;
           let url = cand.url;
-          if (ytTv.session.player) {
+          if (!reqSpec.isNativeMobile && ytPlayerHost?.session.player) {
             try {
-              const deciphered = await ytTv.session.player.decipher(
+              const deciphered = await ytPlayerHost.session.player.decipher(
                 cand.url || undefined,
                 cand.signatureCipher || undefined
               );
               url = applyDecipheredUrlClientVersion(
                 deciphered,
                 reqSpec.clientName,
-                reqSpec.clientVersion
+                reqSpec.clientVersion,
+                options?.poToken
               );
             } catch {
               // Keep raw url if present
             }
+          } else if (url && options?.poToken && !reqSpec.isNativeMobile) {
+            url = applyDecipheredUrlClientVersion(
+              url,
+              reqSpec.clientName,
+              reqSpec.clientVersion,
+              options.poToken
+            );
           }
           if (!url) continue;
           tried += 1;
+
+          const allowAdHoldForThisCandidate =
+            !reqSpec.isNativeMobile && !adHoldAlreadyWaited && (adDelayMs > 0 || variant === 'tv_samsung');
+          if (allowAdHoldForThisCandidate) {
+            adHoldAlreadyWaited = true;
+          }
 
           const ok = await tryDownloadStreamUrlToAudio(
             url,
@@ -2162,7 +2202,10 @@ async function startServer() {
             signal,
             deadlineMs,
             {
-              allowAdHoldRetry: adDelayMs > 0 || variant !== 'tv_simply',
+              customHeaders: reqSpec.isNativeMobile
+                ? { 'User-Agent': reqSpec.userAgent }
+                : undefined,
+              allowAdHoldRetry: allowAdHoldForThisCandidate,
               adHoldDelayMs: adDelayMs || 5200,
               diag,
             }
@@ -2187,12 +2230,16 @@ async function startServer() {
     outAudioPath: string,
     deadlineMs: number,
     signal?: AbortSignal,
-    diag?: YouTubeExtractionDiagnostics
+    diag?: YouTubeExtractionDiagnostics,
+    poToken?: string
   ): Promise<boolean> {
     if (signal?.aborted || Date.now() > deadlineMs) return false;
     let hasPlayableStreams = false;
     try {
-      const info = await yt.getBasicInfo(videoId);
+      if (poToken && yt.session.player) {
+        yt.session.player.po_token = poToken;
+      }
+      const info = await yt.getBasicInfo(videoId, poToken ? { po_token: poToken } : undefined);
       if (signal?.aborted) return false;
       const fmts = [
         ...(info.streaming_data?.adaptive_formats ?? []),
@@ -2200,7 +2247,7 @@ async function startServer() {
       ];
 
       const audioCandidates = fmts
-        .filter((f) => f.has_audio)
+        .filter((f) => f.has_audio && hasDirectPlayableFormatUrl(f))
         .sort((a, b) => {
           const aOnly = a.has_video ? 0 : 1;
           const bOnly = b.has_video ? 0 : 1;
@@ -2221,7 +2268,10 @@ async function startServer() {
         );
       }
 
-      const clientUa = (yt.session.context?.client as { userAgent?: string } | undefined)?.userAgent;
+      const clientInfo = yt.session.context?.client as
+        | { userAgent?: string; clientName?: string; clientVersion?: string }
+        | undefined;
+      const clientUa = clientInfo?.userAgent;
       let tried = 0;
       for (const cand of audioCandidates) {
         if (tried >= 2 || signal?.aborted || Date.now() > deadlineMs) break;
@@ -2230,7 +2280,16 @@ async function startServer() {
         if (yt.session.player) {
           try {
             const deciphered = await cand.decipher(yt.session.player);
-            if (deciphered) url = deciphered;
+            if (deciphered) {
+              url = poToken
+                ? applyDecipheredUrlClientVersion(
+                    deciphered,
+                    clientInfo?.clientName || '',
+                    clientInfo?.clientVersion || '',
+                    poToken
+                  )
+                : deciphered;
+            }
           } catch {
             // Keep raw cand.url if present
           }
@@ -2254,7 +2313,7 @@ async function startServer() {
       diag?.reasons.push(classifyPlayerFailureReason({ stderr: formatFetchError(err) }));
     }
 
-    // Do not waste time calling yt.download() if getBasicInfo already reported UNPLAYABLE / 0 audio streams
+    // Do not waste time calling yt.download() if getBasicInfo already reported UNPLAYABLE / 0 direct audio streams
     if (!hasPlayableStreams || signal?.aborted || Date.now() > deadlineMs - 6000) {
       return false;
     }
@@ -2560,10 +2619,50 @@ async function startServer() {
       const { ClientType, Log } = await import('youtubei.js');
       Log.setLevel(Log.Level.NONE);
       const sharedCache = new UniversalCache(true, YT_CACHE_DIR);
+      const ytCookie = loadStoredYouTubeCookie();
 
-      // 2. Authenticated OAuth2 sessions:
-      //    Start with clean Samsung Tizen (`tv_samsung` 5.20260707) + Cobalt (`tv_downgraded` 5.20260707),
-      //    then clean `tv_simply` (X-Youtube-Client-Name: 75) and `WEB_EMBEDDED`
+      let sharedVisitorData: string | undefined;
+      let mintedPoToken: string | undefined;
+      let ytPlayerHost: Innertube | null = null;
+      let triedVr = false;
+      let triedTvSimply = false;
+
+      const ensurePoTokenForVisitor = async (visitorData?: string) => {
+        const candidateVisitor = visitorData?.trim() || sharedVisitorData;
+        if (!candidateVisitor || mintedPoToken || signal?.aborted) return;
+        sharedVisitorData = candidateVisitor;
+        const poDeadline = createDeadlineSignal(signal, 4500);
+        try {
+          const minted = await mintYouTubePoTokens({
+            visitorData: candidateVisitor,
+            videoId,
+            fetchFn: resilientServerFetch as unknown as typeof fetch,
+            signal: poDeadline.signal,
+          });
+          if (minted?.sessionPoToken) {
+            mintedPoToken = minted.sessionPoToken;
+          }
+        } catch {
+          // Non-fatal: continue extraction without PO token
+        } finally {
+          poDeadline.dispose();
+        }
+      };
+
+      const recordCacheSuccess = () => {
+        ytAudioCache.set(cacheKey, {
+          videoId,
+          startSec: safeStart,
+          endSec: reqEnd,
+          filePath: outAudioPath,
+          createdAt: Date.now(),
+        });
+        return outAudioPath;
+      };
+
+      // 2. Authenticated OAuth2 TV session (with BotGuard PO Token + isolated session cache):
+      //    Try Samsung Tizen TVHTML5 (`tv_samsung` 5.20260707 + OAuth + PO token),
+      //    then fast zero-ad-hold `android_vr` (clientId 28) & `tv_simply` (clientId 74)
       const oauthTokens = loadStoredYouTubeOAuthTokens();
       if (oauthTokens && !signal?.aborted && Date.now() < innertubeDeadlineMs) {
         try {
@@ -2594,6 +2693,7 @@ async function startServer() {
             ytOAuth = await Innertube.create({
               client_type: ClientType.TV,
               retrieve_player: true,
+              enable_session_cache: false,
               fetch: resilientServerFetch as unknown as typeof fetch,
               cache: sharedCache,
             });
@@ -2615,63 +2715,37 @@ async function startServer() {
             }
           }
 
-          const activeTokens = ytOAuth.session.oauth?.oauth2_tokens ?? oauthTokens;
+          ytPlayerHost = ytOAuth;
+          const tvVisitor = (ytOAuth.session.context?.client as { visitorData?: string } | undefined)?.visitorData;
+          await ensurePoTokenForVisitor(tvVisitor);
 
-          for (const tvVariant of ['tv_samsung', 'tv_downgraded', 'tv_simply'] as const) {
+          // Try fast zero-ad-hold TVHTML5_SIMPLY (clientId 74) and ANDROID_VR (clientId 28) right alongside OAuth TV Samsung
+          for (const variant of ['tv_samsung', 'tv_simply', 'android_vr'] as const) {
             if (signal?.aborted || Date.now() >= innertubeDeadlineMs) break;
-            const okTvProfile = await tryDownloadAudioWithTvPlayerOAuth(
+            if (variant === 'tv_simply') triedTvSimply = true;
+            if (variant === 'android_vr') triedVr = true;
+            const okCustom = await tryDownloadAudioWithCustomPlayer(
               ytOAuth,
               videoId,
-              tvVariant,
+              variant,
               safeStart,
               safeDur,
               outAudioPath,
               innertubeDeadlineMs,
               signal,
-              diag
+              diag,
+              {
+                useOAuth: variant === 'tv_samsung',
+                poToken: mintedPoToken,
+                visitorData: sharedVisitorData,
+                cookie: variant === 'tv_samsung' ? ytCookie : undefined,
+              }
             );
-            if (okTvProfile) {
-              ytAudioCache.set(cacheKey, {
-                videoId,
-                startSec: safeStart,
-                endSec: reqEnd,
-                filePath: outAudioPath,
-                createdAt: Date.now(),
-              });
-              return outAudioPath;
+            if (okCustom) {
+              return recordCacheSuccess();
             }
           }
 
-          // Fallback OAuth path: WEB_EMBEDDED signed in with active tokens
-          if (!signal?.aborted && Date.now() < innertubeDeadlineMs - 2500) {
-            const ytWebEmbedded = await Innertube.create({
-              client_type: ClientType.WEB_EMBEDDED,
-              retrieve_player: true,
-              fetch: resilientServerFetch as unknown as typeof fetch,
-              cache: sharedCache,
-            });
-            await ytWebEmbedded.session.signIn(activeTokens);
-            const okEmbedded = await tryDownloadAudioWithInnertube(
-              ytWebEmbedded,
-              videoId,
-              safeStart,
-              safeDur,
-              outAudioPath,
-              innertubeDeadlineMs,
-              signal,
-              diag
-            );
-            if (okEmbedded) {
-              ytAudioCache.set(cacheKey, {
-                videoId,
-                startSec: safeStart,
-                endSec: reqEnd,
-                filePath: outAudioPath,
-                createdAt: Date.now(),
-              });
-              return outAudioPath;
-            }
-          }
           // All OAuth player attempts failed on this session; clear cache so next retry signs in cleanly
           cachedOAuthYtClient = null;
         } catch {
@@ -2679,11 +2753,30 @@ async function startServer() {
         }
       }
 
-      // 3. Fast InnerTube client fallback:
-      //    Start with VISIONOS (jsless, 280ms, no ad hold) then IOS / ANDROID / WEB (when cookie present)
-      const ytCookie = loadStoredYouTubeCookie();
+      // 3. Fast zero-ad-hold direct clients (`android_vr` clientId 28 + `tv_simply` clientId 74) when not yet attempted
+      if (!triedVr && !signal?.aborted && Date.now() < innertubeDeadlineMs) {
+        triedVr = true;
+        const okVr = await tryDownloadAudioWithCustomPlayer(
+          ytPlayerHost,
+          videoId,
+          'android_vr',
+          safeStart,
+          safeDur,
+          outAudioPath,
+          innertubeDeadlineMs,
+          signal,
+          diag,
+          {
+            poToken: mintedPoToken,
+            visitorData: sharedVisitorData,
+          }
+        );
+        if (okVr) return recordCacheSuccess();
+      }
+
+      // 4. InnerTube client cascade with isolated sessions (`enable_session_cache: false`) + BotGuard PO Token
       const clientsToTry = ytCookie
-        ? [ClientType.VISIONOS, ClientType.WEB, ClientType.IOS, ClientType.WEB_EMBEDDED]
+        ? [ClientType.WEB, ClientType.VISIONOS, ClientType.IOS, ClientType.WEB_EMBEDDED, ClientType.MWEB]
         : [ClientType.VISIONOS, ClientType.IOS, ClientType.ANDROID];
 
       for (const clientType of clientsToTry) {
@@ -2692,10 +2785,19 @@ async function startServer() {
           const yt = await Innertube.create({
             client_type: clientType,
             cookie: ytCookie,
+            enable_session_cache: false,
             fetch: resilientServerFetch as unknown as typeof fetch,
             cache: sharedCache,
             retrieve_player: clientType !== ClientType.VISIONOS,
           });
+          if (!ytPlayerHost && yt.session.player) {
+            ytPlayerHost = yt;
+          }
+          const clientVisitor = (yt.session.context?.client as { visitorData?: string } | undefined)?.visitorData;
+          if (!mintedPoToken && clientVisitor) {
+            await ensurePoTokenForVisitor(clientVisitor);
+          }
+
           const ok = await tryDownloadAudioWithInnertube(
             yt,
             videoId,
@@ -2704,24 +2806,54 @@ async function startServer() {
             outAudioPath,
             innertubeDeadlineMs,
             signal,
-            diag
+            diag,
+            mintedPoToken
           );
           if (ok) {
-            ytAudioCache.set(cacheKey, {
-              videoId,
-              startSec: safeStart,
-              endSec: reqEnd,
-              filePath: outAudioPath,
-              createdAt: Date.now(),
-            });
-            return outAudioPath;
+            return recordCacheSuccess();
           }
         } catch {
           // Try next client
         }
       }
 
-      // 4. Native yt-dlp binary fallback with Node JS runtime + forced IPv4 (18s reserved budget)
+      // Try TVHTML5_SIMPLY (clientId 74) with decipher player if OAuth wasn't configured
+      if (!triedTvSimply && !signal?.aborted && Date.now() < innertubeDeadlineMs) {
+        triedTvSimply = true;
+        try {
+          if (!ytPlayerHost?.session.player) {
+            ytPlayerHost = await Innertube.create({
+              client_type: ClientType.TV,
+              retrieve_player: true,
+              enable_session_cache: false,
+              fetch: resilientServerFetch as unknown as typeof fetch,
+              cache: sharedCache,
+            });
+          }
+          const tvVisitor = (ytPlayerHost.session.context?.client as { visitorData?: string } | undefined)?.visitorData;
+          await ensurePoTokenForVisitor(tvVisitor);
+          const okSimply = await tryDownloadAudioWithCustomPlayer(
+            ytPlayerHost,
+            videoId,
+            'tv_simply',
+            safeStart,
+            safeDur,
+            outAudioPath,
+            innertubeDeadlineMs,
+            signal,
+            diag,
+            {
+              poToken: mintedPoToken,
+              visitorData: sharedVisitorData,
+            }
+          );
+          if (okSimply) return recordCacheSuccess();
+        } catch {
+          // Continue to yt-dlp fallback
+        }
+      }
+
+      // 5. Native yt-dlp binary fallback with Node JS runtime + forced IPv4 + PO Token (18s reserved budget)
       if (!signal?.aborted && Date.now() < deadlineMs - 2000) {
         const localYtDlp = path.resolve(process.cwd(), 'bin', 'yt-dlp');
         const ytDlpCandidates = [
@@ -2744,6 +2876,10 @@ async function startServer() {
           cookieArgs.push('--add-header', `Cookie:${ytCookie}`);
         }
 
+        const poArgs = mintedPoToken
+          ? ['--extractor-args', `youtube:po_token=web.gvs+${mintedPoToken}`]
+          : [];
+
         const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
         const jsonArgs = [
           '--js-runtimes',
@@ -2754,6 +2890,7 @@ async function startServer() {
           '--cache-dir',
           YT_CACHE_DIR,
           ...cookieArgs,
+          ...poArgs,
           '-f',
           'bestaudio[ext=m4a]/bestaudio/best',
           '--dump-single-json',
@@ -2813,6 +2950,7 @@ async function startServer() {
                 '--cache-dir',
                 YT_CACHE_DIR,
                 ...cookieArgs,
+                ...poArgs,
                 '-f',
                 'bestaudio[ext=m4a]/bestaudio/best',
                 '--download-sections',
@@ -2889,6 +3027,12 @@ async function startServer() {
       } catch {
         // Ignore cleanup failure
       }
+    }
+    if (!signal?.aborted) {
+      console.warn(
+        `[YouTubeAudioSync] Audio extraction failed for ${videoId}:`,
+        Array.from(new Set(diag?.reasons ?? [])).join(', ') || 'no_reasons'
+      );
     }
     return null;
   }
@@ -3346,22 +3490,37 @@ async function startServer() {
     };
   }
 
+  const createUploadSession = async (origNameInput: string, requestedUploadId?: string) => {
+    const uploadId = requestedUploadId || `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const safeExt = path.extname(origNameInput).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
+    const rawPath = path.join(MEDIA_DIR, `${uploadId}.raw${safeExt}`);
+    await fs.promises.writeFile(rawPath, Buffer.alloc(0));
+    mediaFileRegistry.set(`raw-${uploadId}`, rawPath);
+    const now = Date.now();
+    uploadSessions.set(uploadId, {
+      uploadId,
+      rawPath,
+      createdAt: now,
+      lastActivityAt: now,
+      aborted: false,
+    });
+    return { uploadId, rawPath };
+  };
+
   app.post('/api/upload/init', async (req, res) => {
     try {
-      const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const origName = String(req.body?.filename ?? 'video.mp4');
-      const safeExt = path.extname(origName).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
-      const rawPath = path.join(MEDIA_DIR, `${uploadId}.raw${safeExt}`);
-      await fs.promises.writeFile(rawPath, Buffer.alloc(0));
-      mediaFileRegistry.set(`raw-${uploadId}`, rawPath);
-      const now = Date.now();
-      uploadSessions.set(uploadId, {
-        uploadId,
-        rawPath,
-        createdAt: now,
-        lastActivityAt: now,
-        aborted: false,
-      });
+      const origName = String(req.body?.filename ?? req.query.filename ?? 'video.mp4');
+      const { uploadId } = await createUploadSession(origName);
+      res.json({ uploadId });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not initialize upload.' });
+    }
+  });
+
+  app.get('/api/upload/init', async (req, res) => {
+    try {
+      const origName = String(req.query.filename ?? 'video.mp4');
+      const { uploadId } = await createUploadSession(origName);
       res.json({ uploadId });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Could not initialize upload.' });
@@ -3378,12 +3537,18 @@ async function startServer() {
           res.status(400).json({ error: 'Invalid upload session ID.' });
           return;
         }
-        const session = uploadSessions.get(uploadId);
+        let session = uploadSessions.get(uploadId);
         if (session?.aborted) {
           res.status(409).json({ error: 'Upload was canceled.' });
           return;
         }
-        const rawPath = session?.rawPath ?? resolveUploadRawPath(uploadId);
+        let rawPath = session?.rawPath ?? resolveUploadRawPath(uploadId);
+        if ((!rawPath || !fs.existsSync(rawPath)) && req.query.autoInit === '1') {
+          const fallbackName = String(req.query.filename ?? 'video.mp4');
+          const created = await createUploadSession(fallbackName, uploadId);
+          rawPath = created.rawPath;
+          session = uploadSessions.get(uploadId);
+        }
         if (!rawPath || !fs.existsSync(rawPath)) {
           res.status(404).json({ error: 'Upload session not found.' });
           return;
@@ -3645,6 +3810,7 @@ async function startServer() {
       const yt = await Innertube.create({
         client_type: ClientType.TV,
         retrieve_player: false,
+        enable_session_cache: false,
         fetch: resilientServerFetch,
         cache: new UniversalCache(true, YT_CACHE_DIR),
       });
@@ -4245,6 +4411,7 @@ async function startServer() {
             const yt = await Innertube.create({
               client_type: clientType,
               retrieve_player: clientType === ClientType.WEB || clientType === ClientType.MWEB,
+              enable_session_cache: false,
             });
             const info = await yt.getInfo(videoId);
 

@@ -8,11 +8,46 @@ import {
   classifyYouTubeExtractionFailure,
   computeProbeAudioSliceWindow,
   detectAdHoldDelayMs,
+  evaluateYouTubePlayerScript,
   findReusableYtAudioCacheEntry,
+  hasDirectPlayableFormatUrl,
   isOAuthTokenNearExpiry,
   mergeOAuthTokensPreservingClient,
   parseYtDlpSingleJson,
 } from './youtubeAudioSync';
+
+test('evaluateYouTubePlayerScript supports youtubei.js v18 process() with Web URL globals and legacy exports', () => {
+  const v18Output = `
+    function process(n, sp, s) {
+      const u = new URL('https://example.com/v?n=' + encodeURIComponent(n));
+      return { n: u.searchParams.get('n') + '_dec', sig: btoa(s) };
+    }
+    return process("abc123", "sig", "hello");
+  `;
+  assert.deepEqual(evaluateYouTubePlayerScript({ output: v18Output }, { n: 'abc123', sig: 'hello' }), {
+    n: 'abc123_dec',
+    sig: btoa('hello'),
+  });
+
+  const legacyOutput = `
+    const exportedVars = {
+      nFunction: (x) => x + '_n',
+      sigFunction: (x) => x + '_s',
+    };
+  `;
+  assert.deepEqual(evaluateYouTubePlayerScript({ output: legacyOutput }, { n: 'foo', sig: 'bar' }), {
+    n: 'foo_n',
+    sig: 'bar_s',
+  });
+});
+
+test('hasDirectPlayableFormatUrl filters out URL-less SABR formats', () => {
+  assert.equal(hasDirectPlayableFormatUrl({ url: 'https://rr1.googlevideo.com/videoplayback' }), true);
+  assert.equal(hasDirectPlayableFormatUrl({ signatureCipher: 's=abc&sp=sig&url=https%3A%2F%2Fexample.com' }), true);
+  assert.equal(hasDirectPlayableFormatUrl({ signature_cipher: 's=abc&url=https%3A%2F%2Fexample.com' }), true);
+  assert.equal(hasDirectPlayableFormatUrl({ url: '', signatureCipher: '' }), false);
+  assert.equal(hasDirectPlayableFormatUrl({}), false);
+});
 
 test('mergeOAuthTokensPreservingClient retains TV client credentials during token refresh', () => {
   const existing = {
@@ -45,13 +80,19 @@ test('isOAuthTokenNearExpiry flags expired, invalid, and near-expiry tokens', ()
   assert.equal(isOAuthTokenNearExpiry(undefined, now), true);
 });
 
-test('buildYouTubeStreamRequestHeaders omits Referer/Origin for native mobile user agents', () => {
+test('buildYouTubeStreamRequestHeaders omits Referer/Origin for native mobile & VR user agents', () => {
   const iosHeaders = buildYouTubeStreamRequestHeaders(
     'com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)'
   );
   assert.ok(iosHeaders['User-Agent']);
   assert.equal(iosHeaders.Referer, undefined);
   assert.equal(iosHeaders.Origin, undefined);
+
+  const vrHeaders = buildYouTubeStreamRequestHeaders(
+    'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L) gzip'
+  );
+  assert.equal(vrHeaders.Referer, undefined);
+  assert.equal(vrHeaders.Origin, undefined);
 
   const tvHeaders = buildYouTubeStreamRequestHeaders(
     'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
@@ -60,25 +101,54 @@ test('buildYouTubeStreamRequestHeaders omits Referer/Origin for native mobile us
   assert.equal(tvHeaders.Origin, 'https://www.youtube.com');
 });
 
-test('buildTvPlayerRequest builds clean Samsung Tizen 5.20260707 and TVHTML5_SIMPLY (75) payloads', () => {
-  const samsung = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_samsung', 'ya29.token123');
+test('buildTvPlayerRequest builds clean Samsung Tizen, unauthenticated TVHTML5_SIMPLY (74), and ANDROID_VR (28) payloads', () => {
+  const samsung = buildTvPlayerRequest('dQw4w9WgXcQ', 20789, 'tv_samsung', {
+    accessToken: 'ya29.token123',
+    visitorData: 'CgtVisitor123',
+    poToken: 'MnPoToken123',
+  });
   assert.equal(samsung.headers.Authorization, 'Bearer ya29.token123');
   assert.equal(samsung.headers['X-Youtube-Client-Name'], '7');
   assert.equal(samsung.headers['X-Youtube-Client-Version'], '5.20260707');
+  assert.equal(samsung.headers['X-Goog-Visitor-Id'], 'CgtVisitor123');
+  assert.equal(samsung.headers.Referer, 'https://www.youtube.com/tv');
   const samsungBody = JSON.parse(samsung.body);
   assert.equal(samsungBody.context.client.clientVersion, '5.20260707');
   assert.equal(samsungBody.context.client.deviceMake, 'Samsung');
-  assert.equal(samsungBody.context.client.mainAppWebInfo, undefined);
-  assert.equal(samsungBody.playbackContext.contentPlaybackContext.signatureTimestamp, 20788);
+  assert.equal(samsungBody.context.client.visitorData, 'CgtVisitor123');
+  assert.equal(samsungBody.serviceIntegrityDimensions.poToken, 'MnPoToken123');
+  assert.equal(samsungBody.racyCheckOk, true);
+  assert.equal(samsungBody.contentCheckOk, true);
+  assert.equal(samsungBody.playbackContext.contentPlaybackContext.signatureTimestamp, 20789);
 
-  const simply = buildTvPlayerRequest('dQw4w9WgXcQ', 20788, 'tv_simply', 'ya29.token123');
-  assert.equal(simply.headers['X-Youtube-Client-Name'], '75');
+  // TVHTML5_SIMPLY must use client ID 74 and must NOT attach OAuth Bearer tokens
+  const simply = buildTvPlayerRequest('dQw4w9WgXcQ', 20789, 'tv_simply', {
+    accessToken: 'ya29.shouldNotBeSent',
+    poToken: 'MnPoToken123',
+  });
+  assert.equal(simply.headers['X-Youtube-Client-Name'], '74');
+  assert.equal(simply.headers.Authorization, undefined);
+
+  // ANDROID_VR uses client ID 28, native mobile headers (no web Referer/Origin)
+  const vr = buildTvPlayerRequest('dQw4w9WgXcQ', 0, 'android_vr', {
+    visitorData: 'CgtVisitor123',
+  });
+  assert.equal(vr.headers['X-Youtube-Client-Name'], '28');
+  assert.equal(vr.headers.Referer, undefined);
+  assert.equal(vr.headers.Origin, undefined);
+  assert.equal(vr.isNativeMobile, true);
 });
 
-test('applyDecipheredUrlClientVersion restores 5.20260707 over youtubei.js 7.x override', () => {
+test('applyDecipheredUrlClientVersion restores cver and appends pot only for non-SABR streams', () => {
   const overridden = 'https://rr1.googlevideo.com/videoplayback?itag=140&c=TVHTML5&cver=7.20260311.12.00';
-  const fixed = applyDecipheredUrlClientVersion(overridden, 'TVHTML5', '5.20260707');
-  assert.equal(new URL(fixed).searchParams.get('cver'), '5.20260707');
+  const fixed = applyDecipheredUrlClientVersion(overridden, 'TVHTML5', '5.20260707', 'MnTokenXYZ');
+  const parsed = new URL(fixed);
+  assert.equal(parsed.searchParams.get('cver'), '5.20260707');
+  assert.equal(parsed.searchParams.get('pot'), 'MnTokenXYZ');
+
+  const sabrUrl = 'https://rr1.googlevideo.com/videoplayback?itag=140&c=WEB&sabr=1';
+  const sabrOut = applyDecipheredUrlClientVersion(sabrUrl, 'WEB', '2.2026', 'MnTokenXYZ');
+  assert.equal(new URL(sabrOut).searchParams.get('pot'), null);
 });
 
 test('detectAdHoldDelayMs flags 5.2s ad hold delay when adPlacements are present', () => {
