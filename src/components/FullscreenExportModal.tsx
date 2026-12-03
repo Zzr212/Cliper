@@ -21,6 +21,7 @@ interface FullscreenExportModalProps {
   onChangeSettings: (next: ExportSettings) => void;
   canExportVideo: boolean;
   hasSourceAudio?: boolean;
+  extraAudioCount?: number;
   hasCaptions: boolean;
   exporting: boolean;
   progress: ExportProgressInfo | null;
@@ -53,6 +54,7 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
   onChangeSettings,
   canExportVideo,
   hasSourceAudio = true,
+  extraAudioCount = 0,
   hasCaptions,
   exporting,
   progress,
@@ -222,12 +224,12 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
                   </p>
                 )}
 
-                {canExportVideo && !hasSourceAudio && !downloadResult && (
+                {canExportVideo && !hasSourceAudio && extraAudioCount === 0 && !downloadResult && (
                   <p
                     data-testid="export-no-audio-warning"
                     className="mt-4 rounded-xl border border-amber-500/25 bg-amber-500/[0.08] p-3 text-[11px] leading-relaxed text-amber-900"
                   >
-                    This screen recording has no audio track inside the file. Exported video will be silent unless you capture with tab audio enabled or upload a screen recording with sound.
+                    This screen recording has no audio track inside the file. Add Music/SFX in the Audio tab, enable tab audio, or upload a recording with sound.
                   </p>
                 )}
 

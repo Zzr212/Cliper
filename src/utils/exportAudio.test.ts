@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAtempoChain,
+  buildStandaloneExtraAudioFilterGraph,
   buildTimelineAudioFilterGraph,
   encodeExportAudioPlanHeader,
   parseExportAudioPlanHeader,
   parseMaxVolumeDb,
+  sanitizeExportAudioTrackList,
 } from './exportAudio';
 
 test('buildAtempoChain splits extreme speeds into valid [0.5, 2.0] FFmpeg stages', () => {
@@ -48,7 +50,6 @@ test('buildTimelineAudioFilterGraph handles split, reordered, muted, and sped-up
   });
 
   assert.ok(graph);
-  // Clip 0: (14-10)/2 = 2s, Clip 1: (8-4)/1 = 4s (muted), Clip 2: (18-14)/0.25 = 16s -> total 22s
   assert.equal(graph.totalDurationSec, 22);
   assert.equal(graph.minSourceStart, 4);
   assert.equal(graph.maxSourceEnd, 18);
@@ -83,7 +84,90 @@ test('buildTimelineAudioFilterGraph concatenates End Scene stinger audio when ou
   assert.match(graph.filterComplex, /\[a0\]\[aoutro\]concat=n=2:v=0:a=1\[aconcat\];\[aconcat\]apad=pad_dur=0\.5\[aout\]$/);
 });
 
-test('encodeExportAudioPlanHeader & parseExportAudioPlanHeader round-trip and sanitize', () => {
+test('buildTimelineAudioFilterGraph mixes extra Music/SFX tracks with loop, fade, adelay, amix, and A/V sync offset', () => {
+  const graph = buildTimelineAudioFilterGraph({
+    clips: [{ sourceStart: 0, sourceEnd: 10, speed: 1, volume: 100, muted: false }],
+    masterVolume: 100,
+    inputIndex: 1,
+    audioDelayMs: 185,
+    extraTracks: [
+      {
+        inputIndex: 2,
+        spec: {
+          sourceId: 'lib:music-lofi-midnight',
+          start: 1.5,
+          end: 9.5,
+          sourceOffset: 0,
+          volume: 45,
+          muted: false,
+          loop: true,
+          fadeInSec: 0.5,
+          fadeOutSec: 0.8,
+        },
+      },
+    ],
+  });
+
+  assert.ok(graph);
+  assert.match(graph.filterComplex, /aloop=loop=64/);
+  assert.match(graph.filterComplex, /afade=t=in:st=0:d=0\.500/);
+  assert.match(graph.filterComplex, /afade=t=out:st=7\.200:d=0\.800/);
+  assert.match(graph.filterComplex, /adelay=1500\|1500/);
+  assert.match(graph.filterComplex, /amix=inputs=2:duration=longest:normalize=0/);
+  assert.match(graph.filterComplex, /adelay=185\|185,aresample=async=1:first_pts=0/);
+});
+
+test('buildStandaloneExtraAudioFilterGraph builds mix for silent base videos using Music/SFX tracks', () => {
+  const graph = buildStandaloneExtraAudioFilterGraph({
+    totalTimelineSec: 12,
+    audioDelayMs: 90,
+    extraTracks: [
+      {
+        inputIndex: 1,
+        spec: {
+          sourceId: 'lib:sfx-whoosh-fast',
+          start: 2.0,
+          end: 2.9,
+          sourceOffset: 0,
+          volume: 90,
+          muted: false,
+          loop: false,
+          fadeInSec: 0,
+          fadeOutSec: 0,
+        },
+      },
+    ],
+  });
+
+  assert.ok(graph);
+  assert.equal(graph.outputLabel, '[aout]');
+  assert.match(graph.filterComplex, /\[1:a\]aresample=44100/);
+  assert.match(graph.filterComplex, /adelay=2000\|2000/);
+  assert.match(graph.filterComplex, /adelay=90\|90,aresample=async=1:first_pts=0,apad=pad_dur=0\.5\[aout\]$/);
+});
+
+test('sanitizeExportAudioTrackList & encode/parseExportAudioPlanHeader handle audioTracks and audioDelayMs cleanly', () => {
+  const sanitized = sanitizeExportAudioTrackList([
+    {
+      sourceId: 'lib:music-lofi-midnight',
+      start: 0,
+      end: 12,
+      sourceOffset: 0,
+      volume: 60,
+      muted: false,
+      loop: true,
+      fadeInSec: 0.4,
+      fadeOutSec: 0.6,
+    },
+    {
+      sourceId: '../etc/passwd',
+      start: 0,
+      end: 5,
+    },
+  ]);
+  assert.equal(sanitized.length, 1);
+  assert.equal(sanitized[0].sourceId, 'lib:music-lofi-midnight');
+
   const encoded = encodeExportAudioPlanHeader({
     videoId: 'upload-12345',
     youtubeId: 'dQw4w9WgXcQ',
@@ -91,10 +175,12 @@ test('encodeExportAudioPlanHeader & parseExportAudioPlanHeader round-trip and sa
     masterSpeed: 1.25,
     masterVolume: 90,
     outroSoundDurationSec: 3.0,
+    audioDelayMs: 240,
     clips: [
       { sourceStart: 0, sourceEnd: 10, speed: 1, volume: 100, muted: false },
       { sourceStart: 12, sourceEnd: 18, speed: 1.5, volume: 75, muted: true },
     ],
+    audioTracks: sanitized,
   });
 
   const decoded = parseExportAudioPlanHeader(encoded);
@@ -105,8 +191,11 @@ test('encodeExportAudioPlanHeader & parseExportAudioPlanHeader round-trip and sa
   assert.equal(decoded.masterSpeed, 1.25);
   assert.equal(decoded.masterVolume, 90);
   assert.equal(decoded.outroSoundDurationSec, 3.0);
+  assert.equal(decoded.audioDelayMs, 240);
   assert.equal(decoded.clips.length, 2);
   assert.equal(decoded.clips[1].muted, true);
+  assert.equal(decoded.audioTracks?.length, 1);
+  assert.equal(decoded.audioTracks?.[0].loop, true);
 
   assert.equal(parseExportAudioPlanHeader('not-valid-base64!!!'), null);
   assert.equal(parseExportAudioPlanHeader(undefined), null);

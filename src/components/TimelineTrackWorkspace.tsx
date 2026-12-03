@@ -10,7 +10,9 @@ import {
   Gauge,
   Image as ImageIcon,
   Layers,
+  Music,
   Plus,
+  Repeat,
   Scissors,
   Sparkles,
   Trash2,
@@ -24,6 +26,7 @@ import type {
   CaptionSegment,
   OverlayMediaClip,
   TextOverlayItem,
+  TimelineAudioClip,
   TimelineClipEffect,
   TimelineClipTransition,
   VideoSource,
@@ -70,6 +73,12 @@ interface TimelineTrackWorkspaceProps {
   onSelectOverlayMedia: (id: string) => void;
   onUpdateOverlayMedia: (id: string, patch: Partial<OverlayMediaClip>) => void;
   onDeleteOverlayMedia: (id: string) => void;
+  audioClips?: TimelineAudioClip[];
+  selectedAudioClipId?: string | null;
+  onSelectAudioClip?: (id: string) => void;
+  onUpdateAudioClip?: (id: string, patch: Partial<TimelineAudioClip>) => void;
+  onDeleteAudioClip?: (id: string) => void;
+  onOpenAudioLibrary?: () => void;
 }
 
 type ClipSubDrawer = 'none' | 'speed' | 'fx' | 'transition';
@@ -105,17 +114,24 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
   onSelectOverlayMedia,
   onUpdateOverlayMedia,
   onDeleteOverlayMedia,
+  audioClips = [],
+  selectedAudioClipId = null,
+  onSelectAudioClip,
+  onUpdateAudioClip,
+  onDeleteAudioClip,
+  onOpenAudioLibrary,
 }) => {
   const trackRef = useRef<HTMLDivElement>(null);
   const overlayTrackRef = useRef<HTMLDivElement>(null);
   const textTrackRef = useRef<HTMLDivElement>(null);
+  const audioTrackRef = useRef<HTMLDivElement>(null);
   const [drawer, setDrawer] = useState<ClipSubDrawer>('none');
   const [draggingPlayhead, setDraggingPlayhead] = useState(false);
   const [dragReorderIdx, setDragReorderIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
   const [trimState, setTrimState] = useState<{
-    kind: 'clip' | 'text' | 'overlay';
+    kind: 'clip' | 'text' | 'overlay' | 'audio';
     id: string;
     edge: 'start' | 'end' | 'move';
     startX: number;
@@ -163,6 +179,8 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
           ? trackRef.current
           : trimState.kind === 'overlay'
           ? overlayTrackRef.current
+          : trimState.kind === 'audio'
+          ? audioTrackRef.current
           : textTrackRef.current;
       if (!host) return;
       const rect = host.getBoundingClientRect();
@@ -180,6 +198,8 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         const applyPatch =
           trimState.kind === 'overlay'
             ? (patch: { start?: number; end?: number }) => onUpdateOverlayMedia(trimState.id, patch)
+            : trimState.kind === 'audio'
+            ? (patch: { start?: number; end?: number }) => onUpdateAudioClip?.(trimState.id, patch)
             : (patch: { start?: number; end?: number }) => onUpdateText(trimState.id, patch);
 
         if (trimState.edge === 'start') {
@@ -214,7 +234,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [trimState, totalDuration, onTrimClipEdge, onUpdateText, onUpdateOverlayMedia]);
+  }, [trimState, totalDuration, onTrimClipEdge, onUpdateText, onUpdateOverlayMedia, onUpdateAudioClip]);
 
   const playheadPct = Math.max(0, Math.min(100, (currentTime / totalDuration) * 100));
 
@@ -680,7 +700,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
 
           {/* Continuous Red Playhead across all tracks */}
           <div
-            className="pointer-events-none absolute -top-1 bottom-[-164px] z-30 w-0.5 bg-[#FF3B30]"
+            className="pointer-events-none absolute -top-1 bottom-[-196px] z-30 w-0.5 bg-[#FF3B30]"
             style={{ left: `clamp(2px, ${playheadPct}%, calc(100% - 2px))` }}
           >
             <span className="absolute -top-1 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full bg-[#FF3B30]" />
@@ -985,6 +1005,157 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                 >
                   <span className="truncate">{seg.text}</span>
                 </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Track 4: Audio, Music & SFX Track */}
+      <div className="flex w-full items-center" data-testid="timeline-audio-track">
+        <div
+          title="Music & SFX track"
+          aria-label="Music & SFX track"
+          className="flex w-10 shrink-0 items-center justify-center text-[#FF9F0A]"
+        >
+          <Music className="h-4 w-4" />
+        </div>
+
+        {audioClips.length === 0 ? (
+          <div className="flex h-10 flex-1 items-center justify-between gap-2 rounded-l-xl border-y border-l border-dashed border-black/[0.14] bg-black/[0.03] px-3">
+            <span className="truncate text-xs text-[#6E6E73]">
+              Music, melodies &amp; SFX track
+            </span>
+            <button
+              type="button"
+              data-testid="timeline-quick-add-audio-btn"
+              onClick={() => (onOpenAudioLibrary ? onOpenAudioLibrary() : onJumpToTab('audio'))}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[#FF9F0A] px-2.5 text-[11px] font-semibold text-[#1D1D1F] hover:brightness-105 cursor-pointer"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Add audio</span>
+            </button>
+          </div>
+        ) : (
+          <div
+            ref={audioTrackRef}
+            className="relative h-11 flex-1 touch-none select-none overflow-hidden rounded-l-xl bg-black/[0.05]"
+          >
+            {audioClips.map((item, idx) => {
+              const leftPct = Math.max(0, (item.start / totalDuration) * 100);
+              const widthPct = Math.max(4, ((item.end - item.start) / totalDuration) * 100);
+              const isSelected = selectedAudioClipId === item.id;
+              const overlapsOther = audioClips.some(
+                (other, oIdx) =>
+                  oIdx !== idx && item.start < other.end - 0.02 && item.end > other.start + 0.02
+              );
+              const lane =
+                !overlapsOther
+                  ? 'full'
+                  : item.kind === 'sfx'
+                  ? 'bottom'
+                  : idx % 2 === 0
+                  ? 'top'
+                  : 'bottom';
+              const laneClass =
+                lane === 'full'
+                  ? 'inset-y-1'
+                  : lane === 'top'
+                  ? 'top-1 h-[17px]'
+                  : 'bottom-1 h-[17px]';
+              return (
+                <div
+                  key={item.id}
+                  data-testid={`timeline-audio-bar-${idx}`}
+                  title={`${item.title} (${item.start.toFixed(1)}s – ${item.end.toFixed(1)}s)`}
+                  onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest('button[data-audio-action="true"]')) return;
+                    onSelectAudioClip?.(item.id);
+                    setTrimState({
+                      kind: 'audio',
+                      id: item.id,
+                      edge: 'move',
+                      startX: e.clientX,
+                      origStart: item.start,
+                      origEnd: item.end,
+                      lastClientX: e.clientX,
+                    });
+                  }}
+                  onDoubleClick={() => {
+                    onSelectAudioClip?.(item.id);
+                    onJumpToTab('audio');
+                  }}
+                  style={{ left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%` }}
+                  className={`absolute ${laneClass} flex items-center gap-1 overflow-hidden rounded-md px-3 text-[10px] font-semibold transition-colors cursor-grab active:cursor-grabbing ${
+                    isSelected
+                      ? 'z-20 bg-[#FF9F0A] text-[#1D1D1F] ring-1 ring-black/25'
+                      : 'z-10 bg-[#FF9F0A]/30 text-[#1D1D1F] hover:bg-[#FF9F0A]/45'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    data-audio-action="true"
+                    aria-label={`Trim audio ${idx + 1} start`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onSelectAudioClip?.(item.id);
+                      setTrimState({
+                        kind: 'audio',
+                        id: item.id,
+                        edge: 'start',
+                        startX: e.clientX,
+                        origStart: item.start,
+                        origEnd: item.end,
+                        lastClientX: e.clientX,
+                      });
+                    }}
+                    className="absolute inset-y-0 left-0 flex w-2 items-center justify-center bg-black/20 cursor-ew-resize"
+                  >
+                    <span className="h-2.5 w-0.5 rounded-full bg-white/90" />
+                  </button>
+
+                  <Music className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">{item.title}</span>
+                  {item.loop && <Repeat className="h-2.5 w-2.5 shrink-0 opacity-75" />}
+                  {item.muted && <VolumeX className="h-2.5 w-2.5 shrink-0 text-[#DC2626]" />}
+
+                  {isSelected && onDeleteAudioClip && widthPct >= 11 && (
+                    <button
+                      type="button"
+                      data-audio-action="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteAudioClip(item.id);
+                      }}
+                      aria-label={`Remove ${item.title}`}
+                      className="ml-auto mr-1.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded bg-black/20 text-[#1D1D1F] hover:bg-red-500 hover:text-white cursor-pointer"
+                    >
+                      <Trash2 className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    data-audio-action="true"
+                    aria-label={`Trim audio ${idx + 1} end`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onSelectAudioClip?.(item.id);
+                      setTrimState({
+                        kind: 'audio',
+                        id: item.id,
+                        edge: 'end',
+                        startX: e.clientX,
+                        origStart: item.start,
+                        origEnd: item.end,
+                        lastClientX: e.clientX,
+                      });
+                    }}
+                    className="absolute inset-y-0 right-0 flex w-2 items-center justify-center bg-black/20 cursor-ew-resize"
+                  >
+                    <span className="h-2.5 w-0.5 rounded-full bg-white/90" />
+                  </button>
+                </div>
               );
             })}
           </div>

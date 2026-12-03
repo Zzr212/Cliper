@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
 import {
   ArrowRight,
+  Check,
   ChevronDown,
+  Copy,
   Layers,
+  LifeBuoy,
   LogOut,
   Scissors,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   X,
@@ -20,6 +24,8 @@ interface HomeLandingPageProps {
   onOpenAuth: (mode: 'login' | 'register') => void;
   authUser: AuthUser | null;
   onSignOut: () => void;
+  onOpenSupport: () => void;
+  onOpenAdmin?: () => void;
 }
 
 const FAQ_ITEMS = [
@@ -50,9 +56,23 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
   onOpenAuth,
   authUser,
   onSignOut,
+  onOpenSupport,
+  onOpenAdmin,
 }) => {
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [showTermsModal, setShowTermsModal] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+
+  const handleCopyId = () => {
+    if (!authUser) return;
+    try {
+      void navigator.clipboard?.writeText(authUser.id);
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1500);
+    } catch {
+      // Ignore
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] flex flex-col">
@@ -83,14 +103,58 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
             <a href="#faq" className="hover:text-[#1D1D1F] transition-colors">
               FAQ
             </a>
+            <button
+              type="button"
+              data-testid="home-nav-support-btn"
+              onClick={onOpenSupport}
+              className="inline-flex items-center gap-1.5 text-[#1D1D1F] hover:text-[#0071E3] transition-colors cursor-pointer"
+            >
+              <LifeBuoy className="w-3.5 h-3.5 text-[#0071E3]" />
+              <span>Support</span>
+            </button>
           </nav>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onOpenSupport}
+              aria-label="Open Support"
+              className="md:hidden inline-flex h-8 items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 text-[12px] font-semibold text-[#1D1D1F] cursor-pointer"
+            >
+              <LifeBuoy className="w-3.5 h-3.5 text-[#0071E3]" />
+              <span>Support</span>
+            </button>
+
             {authUser ? (
-              <div className="flex items-center gap-2.5">
-                <span className="hidden sm:inline text-[13px] font-medium text-[#6E6E73] max-w-[140px] truncate">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="home-account-id-badge"
+                  onClick={handleCopyId}
+                  title="Copy your Account ID"
+                  className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2 py-1 font-mono-tabular text-[11px] font-semibold text-[#1D1D1F] hover:border-[#0071E3] cursor-pointer"
+                >
+                  <span>{authUser.id}</span>
+                  {copiedId ? (
+                    <Check className="w-3 h-3 text-[#248A3D]" />
+                  ) : (
+                    <Copy className="w-3 h-3 text-[#6E6E73]" />
+                  )}
+                </button>
+                <span className="hidden lg:inline text-[13px] font-medium text-[#6E6E73] max-w-[120px] truncate">
                   {authUser.name}
                 </span>
+                {authUser.role === 'admin' && onOpenAdmin && (
+                  <button
+                    type="button"
+                    data-testid="home-admin-btn"
+                    onClick={onOpenAdmin}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#0071E3]/30 bg-[#0071E3]/10 px-2.5 text-[12px] font-semibold text-[#0071E3] hover:bg-[#0071E3]/15 cursor-pointer"
+                  >
+                    <Shield className="w-3.5 h-3.5" />
+                    <span>Admin</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onSignOut}
@@ -446,6 +510,14 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
             <a href="#faq" className="hover:text-[#1D1D1F] transition-colors">
               FAQ
             </a>
+            <button
+              type="button"
+              data-testid="footer-support-btn"
+              onClick={onOpenSupport}
+              className="text-[#1D1D1F] hover:text-[#0071E3] transition-colors cursor-pointer"
+            >
+              Support
+            </button>
             <button
               type="button"
               onClick={() => setShowTermsModal(true)}

@@ -4,6 +4,7 @@ import {
   Captions,
   Crop,
   FolderPlus,
+  Music,
   SquareSplitHorizontal,
   Type,
 } from 'lucide-react';
@@ -11,6 +12,7 @@ import {
 export type DockTab =
   | 'timeline'
   | 'media'
+  | 'audio'
   | 'captions'
   | 'text'
   | 'video-edit'
@@ -24,6 +26,7 @@ interface IconDockBarProps {
 const DOCK_ITEMS: { id: DockTab; label: string; Icon: React.FC<{ className?: string }> }[] = [
   { id: 'timeline', label: 'Timeline', Icon: SquareSplitHorizontal },
   { id: 'media', label: 'Media', Icon: FolderPlus },
+  { id: 'audio', label: 'Audio', Icon: Music },
   { id: 'captions', label: 'Captions', Icon: Captions },
   { id: 'text', label: 'Text', Icon: Type },
   { id: 'video-edit', label: 'Edit', Icon: Crop },

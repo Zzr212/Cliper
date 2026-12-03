@@ -8,6 +8,7 @@ import { execFile, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
+import readline from 'readline';
 import ffmpegStatic from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { Innertube, Platform, UniversalCache } from 'youtubei.js';
@@ -39,11 +40,22 @@ import {
   splitCaptionSegmentByPace,
 } from './src/utils/localCaptions';
 import {
+  buildStandaloneExtraAudioFilterGraph,
   buildTimelineAudioFilterGraph,
   parseExportAudioPlanHeader,
   parseMaxVolumeDb,
+  sanitizeExportAudioTrackList,
   type ExportAudioClipSpec,
+  type ExportAudioTrackSpec,
+  type ExtraAudioFilterInput,
 } from './src/utils/exportAudio';
+import { AUDIO_LIBRARY_CATALOG, getAudioCatalogEntry } from './src/utils/audioCatalog';
+import { synthesizeAudioLibraryTrack } from './src/utils/audioSynth';
+import {
+  EncryptedAnalyticsStore,
+  EncryptedSupportStore,
+  SUPPORT_STATUSES,
+} from './src/utils/adminStore';
 import {
   classifyYouTubeAuthState,
   isValidOAuthTokens,
@@ -57,6 +69,7 @@ import type {
   ExportPlatform,
   ExportQuality,
   SampleClip,
+  SupportTicketStatus,
   VideoSource,
 } from './src/types/studio';
 import { extractYouTubeId } from './src/utils/youtube';
@@ -98,6 +111,7 @@ import {
 import {
   EncryptedUserStore,
   SlidingWindowRateLimiter,
+  type UserRole,
 } from './src/utils/userDb';
 
 
@@ -277,13 +291,14 @@ const PORT = Number(process.env.PORT) || 3000;
 const WORK_DIR = process.env.KLIPSTUDIO_WORK_DIR?.trim() || '/tmp/klipstudio';
 const MEDIA_DIR = path.join(WORK_DIR, 'media');
 const SAMPLE_DIR = path.join(WORK_DIR, 'samples');
+const AUDIO_LIB_DIR = path.join(WORK_DIR, 'audio-library');
 const EXPORT_DIR = path.join(WORK_DIR, 'exports');
 const MODEL_DIR = path.join(WORK_DIR, 'models');
 const YT_CACHE_DIR = path.join(WORK_DIR, 'yt-cache');
 const YT_OAUTH_FILE = path.join(WORK_DIR, 'yt-oauth.json');
 const YT_COOKIE_FILE = path.join(WORK_DIR, 'yt-cookie.txt');
 
-for (const dir of [WORK_DIR, MEDIA_DIR, SAMPLE_DIR, EXPORT_DIR, MODEL_DIR, YT_CACHE_DIR]) {
+for (const dir of [WORK_DIR, MEDIA_DIR, SAMPLE_DIR, AUDIO_LIB_DIR, EXPORT_DIR, MODEL_DIR, YT_CACHE_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -301,7 +316,16 @@ const userStore = new EncryptedUserStore({
   workDir: WORK_DIR,
   secretKey: process.env.KLIPSTUDIO_DB_KEY,
 });
+const supportStore = new EncryptedSupportStore({
+  workDir: WORK_DIR,
+  secretKey: process.env.KLIPSTUDIO_DB_KEY,
+});
+const analyticsStore = new EncryptedAnalyticsStore({
+  workDir: WORK_DIR,
+  secretKey: process.env.KLIPSTUDIO_DB_KEY,
+});
 const authRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
+const supportRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
 
 interface LocalAsrPipeline {
   (
@@ -913,6 +937,32 @@ async function inspectStreamsWithFfmpeg(filePath: string): Promise<string> {
   }
 }
 
+async function probeStreamStartOffsets(
+  filePath: string,
+  signal?: AbortSignal
+): Promise<{ vStartSec: number; aStartSec: number }> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'json', filePath],
+      { timeout: 10000, signal }
+    );
+    const parsed = JSON.parse(stdout) as {
+      streams?: { codec_type?: string; start_time?: string }[];
+    };
+    const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+    const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+    const vStart = Number.parseFloat(vStream?.start_time ?? '0');
+    const aStart = Number.parseFloat(aStream?.start_time ?? '0');
+    return {
+      vStartSec: Number.isFinite(vStart) ? vStart : 0,
+      aStartSec: Number.isFinite(aStart) ? aStart : 0,
+    };
+  } catch {
+    return { vStartSec: 0, aStartSec: 0 };
+  }
+}
+
 async function probeDuration(filePath: string, fallbackSec = 15): Promise<number> {
   try {
     const { stdout } = await execFileAsync('ffprobe', [
@@ -1451,6 +1501,336 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post('/api/analytics/visit', (req, res) => {
+    try {
+      const visitPath = typeof req.body?.path === 'string' ? req.body.path : '/';
+      const timezone = typeof req.body?.timezone === 'string' ? req.body.timezone : undefined;
+      const inc = req.body?.incrementPageView !== false;
+      analyticsStore.recordVisit({
+        ip: req.ip || 'unknown',
+        userAgent: String(req.headers['user-agent'] || ''),
+        path: visitPath,
+        timezone,
+        incrementPageView: inc,
+      });
+      const token = extractBearerToken(req);
+      const user = userStore.verifySession(token);
+      if (user) {
+        userStore.touchUserActivity(user.id);
+      }
+    } catch {
+      // Never block client page load
+    }
+    res.json({ ok: true });
+  });
+
+  // ── Support Tickets (Homepage + Authenticated Users) ──
+  app.post('/api/support/tickets', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!supportRateLimiter.check(`tkt:${clientIp}`)) {
+      res.status(429).json({ error: 'Too many ticket requests. Please wait a minute and try again.' });
+      return;
+    }
+    const token = extractBearerToken(req);
+    const authUser = userStore.verifySession(token);
+    const result = supportStore.createTicket({
+      userId: authUser?.id,
+      name: authUser?.name || req.body?.name,
+      email: authUser?.email || req.body?.email,
+      category: req.body?.category,
+      subject: req.body?.subject,
+      message: req.body?.message,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ ticket: result.ticket });
+  });
+
+  app.get('/api/support/tickets', (req, res) => {
+    const token = extractBearerToken(req);
+    const authUser = userStore.verifySession(token);
+    if (authUser) {
+      res.json({ tickets: supportStore.listTicketsForUser(authUser.id, authUser.email) });
+      return;
+    }
+    const ticketId = typeof req.query.ticketId === 'string' ? req.query.ticketId : '';
+    const email = typeof req.query.email === 'string' ? req.query.email : '';
+    if (!ticketId || !email) {
+      res.status(400).json({ error: 'Provide Ticket ID and Email to check your support status.' });
+      return;
+    }
+    const found = supportStore.lookupGuestTicket(ticketId, email);
+    if (!found) {
+      res.status(404).json({ error: 'No ticket matched that Ticket ID and Email address.' });
+      return;
+    }
+    res.json({ tickets: [found] });
+  });
+
+  app.post('/api/support/tickets/:id/reply', (req, res) => {
+    const ticketId = String(req.params.id || '').trim();
+    const token = extractBearerToken(req);
+    const authUser = userStore.verifySession(token);
+    const guestEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+
+    const ticket = authUser
+      ? supportStore
+          .listTicketsForUser(authUser.id, authUser.email)
+          .find((t) => t.id.toUpperCase() === ticketId.toUpperCase())
+      : guestEmail
+      ? supportStore.lookupGuestTicket(ticketId, guestEmail)
+      : null;
+
+    if (!ticket) {
+      res.status(404).json({ error: 'Support ticket not found or email does not match.' });
+      return;
+    }
+
+    const result = supportStore.replyToTicket({
+      ticketId: ticket.id,
+      senderRole: 'user',
+      senderName: authUser?.name || ticket.name,
+      body: req.body?.message,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ticket: result.ticket });
+  });
+
+  // ── Strictly Admin-Gated Routes ──
+  const requireAdmin = (req: express.Request, res: express.Response) => {
+    const token = extractBearerToken(req);
+    const user = userStore.verifySession(token);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return null;
+    }
+    if (user.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return null;
+    }
+    return user;
+  };
+
+  app.get('/api/admin/overview', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const users = userStore.listPublicUsers();
+    const tickets = supportStore.listAllTickets();
+    const ytStatus = getYouTubeAuthStatus();
+    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+    const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
+    const overview = analyticsStore.getSummary({
+      totalUsers: users.length,
+      adminUsers: users.filter((u) => u.role === 'admin').length,
+      openTickets: tickets.filter((t) => t.status === 'open').length,
+      totalTickets: tickets.length,
+      system: {
+        uptimeSec: Math.round(process.uptime()),
+        memoryUsedMb: Math.max(0, totalMemMb - freeMemMb),
+        memoryTotalMb: totalMemMb,
+        cpuLoad1m: Math.round((os.loadavg()[0] || 0) * 100) / 100,
+        queueActive: ffmpegQueue.activeCount,
+        queuePending: ffmpegQueue.pendingCount,
+        ytAuthConnected: ytStatus.connected,
+        ytAuthMethod: ytStatus.method,
+      },
+    });
+    res.json({ overview });
+  });
+
+  app.get('/api/admin/users', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    res.json({ users: userStore.listPublicUsers() });
+  });
+
+  app.post('/api/admin/users/:id/role', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const targetId = String(req.params.id || '').trim();
+    const role: UserRole = req.body?.role === 'admin' ? 'admin' : 'user';
+    if (targetId.toUpperCase() === admin.id.toUpperCase() && role !== 'admin') {
+      res.status(400).json({ error: 'You cannot remove your own admin role while signed in.' });
+      return;
+    }
+    const result = userStore.promoteAdminById(targetId, role);
+    if (!result.ok) {
+      res.status(404).json({ error: result.error });
+      return;
+    }
+    res.json({ user: result.user });
+  });
+
+  app.get('/api/admin/tickets', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    res.json({ tickets: supportStore.listAllTickets() });
+  });
+
+  app.post('/api/admin/tickets/:id/reply', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const result = supportStore.replyToTicket({
+      ticketId: String(req.params.id || ''),
+      senderRole: 'admin',
+      senderName: admin.name || 'ClipStudio Support',
+      body: req.body?.message,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ticket: result.ticket });
+  });
+
+  app.post('/api/admin/tickets/:id/status', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const rawStatus = String(req.body?.status || '').toLowerCase() as SupportTicketStatus;
+    if (!SUPPORT_STATUSES.includes(rawStatus)) {
+      res.status(400).json({ error: 'Invalid status value.' });
+      return;
+    }
+    const result = supportStore.updateTicketStatus(String(req.params.id || ''), rawStatus);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ticket: result.ticket });
+  });
+
+  // ── Built-in Royalty-Free Audio Library & Custom Audio Upload ──
+  const ensureAudioLibraryTrackFile = (trackId: string): string | null => {
+    const entry = getAudioCatalogEntry(trackId);
+    if (!entry) return null;
+    const outPath = path.join(AUDIO_LIB_DIR, `${entry.id}.wav`);
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 1000) {
+      return outPath;
+    }
+    const wavBytes = synthesizeAudioLibraryTrack(entry.id);
+    if (!wavBytes) return null;
+    const tmp = `${outPath}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, Buffer.from(wavBytes));
+    fs.renameSync(tmp, outPath);
+    return outPath;
+  };
+
+  const resolveExtraAudioSourcePath = (sourceId: string): string | null => {
+    if (sourceId.startsWith('lib:')) {
+      return ensureAudioLibraryTrackFile(sourceId.slice(4));
+    }
+    if (sourceId.startsWith('media:')) {
+      const safeFile = path.basename(sourceId.slice(6));
+      if (!safeFile) return null;
+      const fromReg = mediaFileRegistry.get(safeFile);
+      const candidate = fromReg ?? path.join(MEDIA_DIR, safeFile);
+      const resolvedDir = path.resolve(MEDIA_DIR);
+      const resolvedPath = path.resolve(candidate);
+      if (!resolvedPath.startsWith(resolvedDir + path.sep)) return null;
+      return fs.existsSync(resolvedPath) ? resolvedPath : null;
+    }
+    return null;
+  };
+
+  app.get('/api/audio/library', (_req, res) => {
+    res.json({
+      items: AUDIO_LIBRARY_CATALOG.map((item) => ({
+        ...item,
+        url: `/api/audio/library/${item.id}`,
+      })),
+    });
+  });
+
+  app.get('/api/audio/library/:id', (req, res) => {
+    const id = path.basename(String(req.params.id || ''));
+    const filePath = ensureAudioLibraryTrackFile(id);
+    if (!filePath) {
+      res.status(404).json({ error: 'Audio library track not found.' });
+      return;
+    }
+    streamFileWithRange(req, res, filePath, 'audio/wav');
+  });
+
+  app.post(
+    '/api/upload-audio',
+    express.raw({ type: '*/*', limit: '45mb' }),
+    async (req, res) => {
+      const buffer = req.body as Buffer;
+      if (!buffer || !Buffer.isBuffer(buffer) || buffer.length < 64) {
+        res.status(400).json({ error: 'No audio file uploaded.' });
+        return;
+      }
+      const rawName = String(req.headers['x-filename'] ?? 'audio.mp3');
+      let cleanName = rawName;
+      try {
+        cleanName = decodeURIComponent(rawName);
+      } catch {
+        cleanName = rawName;
+      }
+      const ext = path.extname(cleanName).toLowerCase();
+      const allowedExts = ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.webm', '.opus'];
+      const safeRawExt = allowedExts.includes(ext) ? ext : '.mp3';
+      const id = `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const rawPath = path.join(MEDIA_DIR, `${id}.raw${safeRawExt}`);
+      const finalFileName = `${id}.m4a`;
+      const finalPath = path.join(MEDIA_DIR, finalFileName);
+
+      try {
+        fs.writeFileSync(rawPath, buffer);
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-i',
+            rawPath,
+            '-vn',
+            '-c:a',
+            'aac',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-b:a',
+            '160k',
+            '-movflags',
+            '+faststart',
+            finalPath,
+          ],
+          { timeout: 60000 }
+        );
+        safeUnlinkQuiet(rawPath);
+        if (!fs.existsSync(finalPath) || fs.statSync(finalPath).size < 256) {
+          throw new Error('Could not decode audio file.');
+        }
+        mediaFileRegistry.set(finalFileName, finalPath);
+        mediaFileRegistry.set(id, finalPath);
+        const duration = await probeDuration(finalPath, 8);
+        res.json({
+          asset: {
+            id,
+            sourceId: `media:${finalFileName}`,
+            title: path.basename(cleanName, path.extname(cleanName)) || 'Custom Audio',
+            duration,
+            url: `/api/media/${finalFileName}`,
+          },
+        });
+      } catch (err) {
+        safeUnlinkQuiet(rawPath);
+        safeUnlinkQuiet(finalPath);
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Unsupported or corrupted audio file.',
+        });
+      }
+    }
+  );
+
   app.get('/api/health', (_req, res) => {
     const hasGroqKey = Boolean(process.env.GROQ_API_KEY?.trim());
     res.json({
@@ -1510,6 +1890,14 @@ async function startServer() {
         ? 'image/webp'
         : ext === '.gif'
         ? 'image/gif'
+        : ext === '.wav'
+        ? 'audio/wav'
+        : ext === '.mp3'
+        ? 'audio/mpeg'
+        : ext === '.m4a' || ext === '.aac'
+        ? 'audio/mp4'
+        : ext === '.ogg'
+        ? 'audio/ogg'
         : ext === '.webm'
         ? 'video/webm'
         : ext === '.mov'
@@ -3207,6 +3595,18 @@ async function startServer() {
 
     try {
       if (muxedYtAudioPath && ytMuxPlan) {
+        const { vStartSec: rawVStartSec } = await probeStreamStartOffsets(rawPath, signal);
+        const muxShiftMs =
+          ytMuxPlan.videoArgs[0] === '-c:v' &&
+          ytMuxPlan.videoArgs[1] === 'copy' &&
+          rawVStartSec > 0.015 &&
+          rawVStartSec < 2.5
+            ? Math.round(rawVStartSec * 1000)
+            : 0;
+        const ytMuxAudioFilter =
+          muxShiftMs > 0
+            ? `[1:a]adelay=${muxShiftMs}|${muxShiftMs},aresample=async=1:first_pts=0,apad=pad_dur=0.5[aout]`
+            : '[1:a]aresample=async=1:first_pts=0,apad=pad_dur=0.5[aout]';
         const buildMuxArgs = (
           audioCodec: 'libopus' | 'libvorbis' | 'aac',
           targetVideoArgs: string[],
@@ -3221,7 +3621,7 @@ async function startServer() {
           '-i',
           muxedYtAudioPath,
           '-filter_complex',
-          '[1:a]apad=pad_dur=0.5[aout]',
+          ytMuxAudioFilter,
           '-map',
           '0:v:0',
           '-map',
@@ -3617,6 +4017,13 @@ async function startServer() {
       return;
     }
     if (uploadId) uploadSessions.delete(uploadId);
+
+    const uploadBearer = extractBearerToken(req);
+    const uploadAuthUser = userStore.verifySession(uploadBearer);
+    analyticsStore.recordEvent('upload');
+    if (uploadAuthUser) {
+      userStore.incrementUserStat(uploadAuthUser.id, 'uploads');
+    }
 
     if (isAsync) {
       const jobId = `ujob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -4042,6 +4449,19 @@ async function startServer() {
     let finalFileName = `${baseId}${muxPlan.outExt}`;
     let finalPath = path.join(MEDIA_DIR, finalFileName);
 
+    const { vStartSec: syncVStartSec } = await probeStreamStartOffsets(mediaPath, signal);
+    const syncShiftMs =
+      muxPlan.videoArgs[0] === '-c:v' &&
+      muxPlan.videoArgs[1] === 'copy' &&
+      syncVStartSec > 0.015 &&
+      syncVStartSec < 2.5
+        ? Math.round(syncVStartSec * 1000)
+        : 0;
+    const syncFilterGraph =
+      syncShiftMs > 0
+        ? `[1:a]adelay=${syncShiftMs}|${syncShiftMs},aresample=async=1:first_pts=0,apad=pad_dur=0.5[aout]`
+        : '[1:a]aresample=async=1:first_pts=0,apad=pad_dur=0.5[aout]';
+
     const buildMuxArgs = (
       audioCodec: 'libopus' | 'libvorbis' | 'aac',
       targetVideoArgs: string[],
@@ -4056,7 +4476,7 @@ async function startServer() {
       '-i',
       ytAudioPath,
       '-filter_complex',
-      '[1:a]apad=pad_dur=0.5[aout]',
+      syncFilterGraph,
       '-map',
       '0:v:0',
       '-map',
@@ -4182,6 +4602,8 @@ async function startServer() {
         res.status(400).json({ error: 'Missing valid YouTube video ID.' });
         return;
       }
+
+      analyticsStore.recordEvent('yt-sync');
 
       const clipStartOffset = Math.max(0, Number(req.body?.clipStartOffset ?? 0) || 0);
       const clipDuration = Math.max(0, Number(req.body?.clipDuration ?? 0) || 0);
@@ -5145,6 +5567,7 @@ async function startServer() {
     let inWidth = 0;
     let inHeight = 0;
     let inACodec = '';
+    let inVStartSec = 0;
     try {
       const { stdout } = await execFileAsync(
         'ffprobe',
@@ -5152,7 +5575,7 @@ async function startServer() {
           '-v',
           'error',
           '-show_entries',
-          'stream=codec_type,codec_name,pix_fmt,profile,color_transfer,width,height',
+          'stream=codec_type,codec_name,pix_fmt,profile,color_transfer,width,height,start_time',
           '-of',
           'json',
           inPath,
@@ -5168,6 +5591,7 @@ async function startServer() {
           color_transfer?: string;
           width?: number;
           height?: number;
+          start_time?: string;
         }[];
       };
       const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
@@ -5179,6 +5603,8 @@ async function startServer() {
       inWidth = Number(vStream?.width ?? 0) || 0;
       inHeight = Number(vStream?.height ?? 0) || 0;
       inACodec = (aStream?.codec_name ?? '').toLowerCase();
+      const parsedStart = Number.parseFloat(vStream?.start_time ?? '0');
+      inVStartSec = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0;
     } catch {
       // Proceed with safe software transcode fallback
     }
@@ -5201,25 +5627,52 @@ async function startServer() {
     });
 
     const needsScale = inWidth !== dims.width || inHeight !== dims.height;
-    const effectiveVf = canCopyExportVideo
+    const baseVf = canCopyExportVideo
       ? null
       : needsScale
       ? scaleFilter
       : inPixFmt === 'yuv420p'
       ? null
       : 'format=yuv420p';
+    // Reset video PTS when transcoding a MediaRecorder stream whose start_time > 0.015s;
+    // when stream-copying H.264, shift [aout] by exact inVStartSec instead!
+    const effectiveVf =
+      !canCopyExportVideo && inVStartSec > 0.015
+        ? baseVf
+          ? `setpts=PTS-STARTPTS,${baseVf}`
+          : 'setpts=PTS-STARTPTS'
+        : baseVf;
 
     let externalAudioPath: string | null = null;
     let externalBaseOffsetSec = 0;
+    let syncDelayMs =
+      (canCopyExportVideo && inVStartSec > 0.015 && inVStartSec < 2.0
+        ? Math.round(inVStartSec * 1000)
+        : 0) + (audioPlan?.audioDelayMs ?? 0);
 
     const mediaPath = resolveMediaPath(audioPlan?.videoId);
-    if (audioPlan && audioPlan.clips.length > 0) {
+    let adjustedClips = audioPlan?.clips ? [...audioPlan.clips] : [];
+    if (audioPlan && adjustedClips.length > 0) {
       if (mediaPath && (await probeHasAudibleAudio(mediaPath))) {
         externalAudioPath = mediaPath;
         externalBaseOffsetSec = 0;
+        const { vStartSec: mVStart, aStartSec: mAStart } = await probeStreamStartOffsets(
+          mediaPath,
+          signal
+        );
+        const avDelta = mVStart - mAStart;
+        if (avDelta > 0.015 && avDelta < 2.0) {
+          adjustedClips = adjustedClips.map((c) => ({
+            ...c,
+            sourceStart: Math.round((c.sourceStart + avDelta) * 1000) / 1000,
+            sourceEnd: Math.round((c.sourceEnd + avDelta) * 1000) / 1000,
+          }));
+        } else if (avDelta < -0.015 && avDelta > -2.0) {
+          syncDelayMs += Math.round(Math.abs(avDelta) * 1000);
+        }
       } else if (audioPlan.youtubeId) {
-        const minSrc = Math.min(...audioPlan.clips.map((c) => c.sourceStart));
-        const maxSrc = Math.max(...audioPlan.clips.map((c) => c.sourceEnd));
+        const minSrc = Math.min(...adjustedClips.map((c) => c.sourceStart));
+        const maxSrc = Math.max(...adjustedClips.map((c) => c.sourceEnd));
         const ytSliceStart = Math.max(0, audioPlan.clipStartOffset + minSrc);
         const ytSliceDur = Math.min(240, Math.max(1, maxSrc - minSrc) + 2);
         const extractedYt = await extractYouTubeAudioSlice(
@@ -5245,27 +5698,100 @@ async function startServer() {
       outroWavPath = candidateWav;
     }
 
-    const audioGraph =
-      externalAudioPath && audioPlan && audioPlan.clips.length > 0
-        ? buildTimelineAudioFilterGraph({
-            clips: audioPlan.clips,
-            masterSpeed: audioPlan.masterSpeed,
-            masterVolume: audioPlan.masterVolume,
-            inputIndex: 1,
-            baseOffsetSec: externalBaseOffsetSec,
-            padTail: true,
-            tailPadSec: outroWavPath ? 0.5 : 0.5 + (audioPlan.tailSilenceSec ?? 0),
-            outroInputIndex: outroWavPath ? 2 : undefined,
-            outroDurationSec: outroWavPath ? outroSoundSec : 0,
-          })
-        : null;
+    const resolvedExtraFiles: { filePath: string; spec: ExportAudioTrackSpec }[] = [];
+    for (const track of audioPlan?.audioTracks ?? []) {
+      const p = resolveExtraAudioSourcePath(track.sourceId);
+      if (p) resolvedExtraFiles.push({ filePath: p, spec: track });
+    }
 
+    const hasMainExtAudio = Boolean(externalAudioPath && audioPlan && adjustedClips.length > 0);
     const webmHasAudibleAudio =
-      !audioGraph && Boolean(inACodec) ? await probeHasAudibleAudio(inPath) : false;
-    const standaloneOutroAudio =
-      !audioGraph && !webmHasAudibleAudio && Boolean(outroWavPath) && outroSoundSec > 0.1;
+      !hasMainExtAudio && Boolean(inACodec) ? await probeHasAudibleAudio(inPath) : false;
+
+    const totalTimelineEstimate = adjustedClips.reduce(
+      (sum, c) =>
+        sum +
+        Math.max(0.05, c.sourceEnd - c.sourceStart) /
+          Math.max(0.25, Math.min(4, (c.speed || 1) * (audioPlan?.masterSpeed || 1))),
+      0
+    );
+
+    let activeAudioGraph: { filterComplex: string; outputLabel: string } | null = null;
+    const extraFfmpegInputs: string[] = [];
+
+    if (hasMainExtAudio && externalAudioPath && audioPlan) {
+      extraFfmpegInputs.push('-i', externalAudioPath);
+      const baseExtInputIdx = 1;
+      let nextIdx = 2;
+      const outroIdx = outroWavPath ? nextIdx++ : undefined;
+      if (outroWavPath) extraFfmpegInputs.push('-i', outroWavPath);
+      const extraTrackInputs: ExtraAudioFilterInput[] = resolvedExtraFiles.map((item) => {
+        extraFfmpegInputs.push('-i', item.filePath);
+        return { inputIndex: nextIdx++, spec: item.spec };
+      });
+      activeAudioGraph = buildTimelineAudioFilterGraph({
+        clips: adjustedClips,
+        masterSpeed: audioPlan.masterSpeed,
+        masterVolume: audioPlan.masterVolume,
+        inputIndex: baseExtInputIdx,
+        baseOffsetSec: externalBaseOffsetSec,
+        padTail: true,
+        tailPadSec: outroWavPath ? 0.5 : 0.5 + (audioPlan.tailSilenceSec ?? 0),
+        outroInputIndex: outroIdx,
+        outroDurationSec: outroWavPath ? outroSoundSec : 0,
+        extraTracks: extraTrackInputs,
+        audioDelayMs: syncDelayMs,
+      });
+    } else if (webmHasAudibleAudio && (resolvedExtraFiles.length > 0 || outroWavPath)) {
+      let nextIdx = 1;
+      const outroIdx = outroWavPath ? nextIdx++ : undefined;
+      if (outroWavPath) extraFfmpegInputs.push('-i', outroWavPath);
+      const extraTrackInputs: ExtraAudioFilterInput[] = resolvedExtraFiles.map((item) => {
+        extraFfmpegInputs.push('-i', item.filePath);
+        return { inputIndex: nextIdx++, spec: item.spec };
+      });
+      activeAudioGraph = buildTimelineAudioFilterGraph({
+        clips: [
+          {
+            sourceStart: 0,
+            sourceEnd: Math.max(1, totalTimelineEstimate || 10),
+            speed: 1,
+            volume: audioPlan?.masterVolume ?? 100,
+            muted: false,
+          },
+        ],
+        masterSpeed: 1,
+        masterVolume: 100,
+        inputIndex: 0,
+        baseOffsetSec: 0,
+        padTail: true,
+        tailPadSec: 0.5,
+        outroInputIndex: outroIdx,
+        outroDurationSec: outroWavPath ? outroSoundSec : 0,
+        extraTracks: extraTrackInputs,
+        audioDelayMs: syncDelayMs,
+      });
+    } else if (resolvedExtraFiles.length > 0 || (outroWavPath && outroSoundSec > 0.1)) {
+      let nextIdx = 1;
+      const outroIdx = outroWavPath && outroSoundSec > 0.1 ? nextIdx++ : undefined;
+      if (outroIdx !== undefined && outroWavPath) extraFfmpegInputs.push('-i', outroWavPath);
+      const extraTrackInputs: ExtraAudioFilterInput[] = resolvedExtraFiles.map((item) => {
+        extraFfmpegInputs.push('-i', item.filePath);
+        return { inputIndex: nextIdx++, spec: item.spec };
+      });
+      activeAudioGraph = buildStandaloneExtraAudioFilterGraph({
+        extraTracks: extraTrackInputs,
+        masterVolume: audioPlan?.masterVolume ?? 100,
+        totalTimelineSec: Math.max(1, totalTimelineEstimate + outroSoundSec),
+        outroInputIndex: outroIdx,
+        outroDurationSec: outroWavPath ? outroSoundSec : 0,
+        mainDurationSec: Math.max(0, totalTimelineEstimate),
+        audioDelayMs: syncDelayMs,
+      });
+    }
+
     const audioStatus: 'included' | 'missing' =
-      audioGraph || webmHasAudibleAudio || standaloneOutroAudio ? 'included' : 'missing';
+      activeAudioGraph || webmHasAudibleAudio ? 'included' : 'missing';
 
     const videoCodecArgs = canCopyExportVideo
       ? ['-c:v', 'copy']
@@ -5298,7 +5824,7 @@ async function startServer() {
           ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
         ];
 
-    const canCopyInAudio = !audioGraph && !standaloneOutroAudio && safeExt !== 'webm' && inACodec === 'aac';
+    const canCopyInAudio = !activeAudioGraph && webmHasAudibleAudio && safeExt !== 'webm' && inACodec === 'aac';
     const audioCodecArgs = canCopyInAudio
       ? ['-c:a', 'copy']
       : safeExt === 'webm'
@@ -5306,8 +5832,7 @@ async function startServer() {
       : ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '160k'];
 
     let args: string[];
-    if (externalAudioPath && audioGraph) {
-      const outroInputArgs = outroWavPath ? ['-i', outroWavPath] : [];
+    if (activeAudioGraph) {
       args = effectiveVf
         ? [
             '-y',
@@ -5315,15 +5840,13 @@ async function startServer() {
             String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
             '-i',
             inPath,
-            '-i',
-            externalAudioPath,
-            ...outroInputArgs,
+            ...extraFfmpegInputs,
             '-filter_complex',
-            `[0:v]${effectiveVf}[vout];${audioGraph.filterComplex}`,
+            `[0:v]${effectiveVf}[vout];${activeAudioGraph.filterComplex}`,
             '-map',
             '[vout]',
             '-map',
-            audioGraph.outputLabel,
+            activeAudioGraph.outputLabel,
             ...videoCodecArgs,
             ...audioCodecArgs,
             '-shortest',
@@ -5336,15 +5859,13 @@ async function startServer() {
             String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
             '-i',
             inPath,
-            '-i',
-            externalAudioPath,
-            ...outroInputArgs,
+            ...extraFfmpegInputs,
             '-filter_complex',
-            audioGraph.filterComplex,
+            activeAudioGraph.filterComplex,
             '-map',
             '0:v:0',
             '-map',
-            audioGraph.outputLabel,
+            activeAudioGraph.outputLabel,
             ...videoCodecArgs,
             ...audioCodecArgs,
             '-shortest',
@@ -5368,60 +5889,6 @@ async function startServer() {
         ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
         outPath,
       ];
-    } else if (standaloneOutroAudio && outroWavPath) {
-      const masterSpeed = Math.max(0.25, Math.min(4, audioPlan?.masterSpeed || 1));
-      const mainDurSec = (audioPlan?.clips ?? []).reduce((sum, c) => {
-        const effSpeed = Math.max(0.25, Math.min(4, (c.speed || 1) * masterSpeed));
-        return sum + Math.max(0.05, c.sourceEnd - c.sourceStart) / effSpeed;
-      }, 0);
-      const delayMs = Math.max(0, Math.round(mainDurSec * 1000));
-      const outroVol = Math.max(0, Math.min(1.5, (audioPlan?.masterVolume ?? 100) / 100));
-      const standaloneFilter = `[1:a]atrim=start=0.000:end=${outroSoundSec.toFixed(
-        3
-      )},asetpts=PTS-STARTPTS,volume=${outroVol.toFixed(
-        3
-      )},adelay=${delayMs}|${delayMs},aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=pad_dur=0.5[aout]`;
-      args = effectiveVf
-        ? [
-            '-y',
-            '-threads',
-            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-            '-i',
-            inPath,
-            '-i',
-            outroWavPath,
-            '-filter_complex',
-            `[0:v]${effectiveVf}[vout];${standaloneFilter}`,
-            '-map',
-            '[vout]',
-            '-map',
-            '[aout]',
-            ...videoCodecArgs,
-            ...audioCodecArgs,
-            '-shortest',
-            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
-            outPath,
-          ]
-        : [
-            '-y',
-            '-threads',
-            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-            '-i',
-            inPath,
-            '-i',
-            outroWavPath,
-            '-filter_complex',
-            standaloneFilter,
-            '-map',
-            '0:v:0',
-            '-map',
-            '[aout]',
-            ...videoCodecArgs,
-            ...audioCodecArgs,
-            '-shortest',
-            ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
-            outPath,
-          ];
     } else {
       args = [
         '-y',
@@ -5497,6 +5964,13 @@ async function startServer() {
       }
 
       if (uploadId) uploadSessions.delete(uploadId);
+
+      const exportBearer = extractBearerToken(req);
+      const exportAuthUser = userStore.verifySession(exportBearer);
+      analyticsStore.recordEvent('export');
+      if (exportAuthUser) {
+        userStore.incrementUserStat(exportAuthUser.id, 'exports');
+      }
 
       if (isAsync) {
         const jobId = `ejob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -5718,6 +6192,8 @@ async function startServer() {
       startTime,
       endTime,
       timelineClips,
+      audioTracks: rawAudioTracks,
+      outroSoundDurationSec = 0,
       masterSpeed = 1,
       masterVolume = 100,
       platform = 'tiktok',
@@ -5738,6 +6214,8 @@ async function startServer() {
       startTime: number;
       endTime: number;
       timelineClips?: ExportAudioClipSpec[];
+      audioTracks?: ExportAudioTrackSpec[];
+      outroSoundDurationSec?: number;
       masterSpeed?: number;
       masterVolume?: number;
       platform: ExportPlatform;
@@ -5759,6 +6237,13 @@ async function startServer() {
         error: 'Source video file is not available on the server for direct export.',
       });
       return;
+    }
+
+    const srvBearer = extractBearerToken(req);
+    const srvAuthUser = userStore.verifySession(srvBearer);
+    analyticsStore.recordEvent('export');
+    if (srvAuthUser) {
+      userStore.incrementUserStat(srvAuthUser.id, 'exports');
     }
 
     const safeQuality = sanitizeExportQuality(quality);
@@ -5849,8 +6334,26 @@ ${lines}
         ytAudioPath = await extractYouTubeAudioSlice(validYoutubeId, ytStart, ytDur);
       }
 
+      const sanitizedExtra = sanitizeExportAudioTrackList(rawAudioTracks);
+      const resolvedExtra: { filePath: string; spec: ExportAudioTrackSpec }[] = [];
+      for (const track of sanitizedExtra) {
+        const p = resolveExtraAudioSourcePath(track.sourceId);
+        if (p) resolvedExtra.push({ filePath: p, spec: track });
+      }
+      const outroSoundSec = Math.max(0, Math.min(10, Number(outroSoundDurationSec) || 0));
+      let outroWavPath: string | null = null;
+      if (outroSoundSec > 0.1) {
+        const candidateWav = path.join(os.tmpdir(), 'clipstudio-outro-stinger-v2.wav');
+        if (!fs.existsSync(candidateWav) || fs.statSync(candidateWav).size < 1000) {
+          fs.writeFileSync(candidateWav, Buffer.from(getOutroStingerWavBytes()));
+        }
+        outroWavPath = candidateWav;
+      }
+
       const audioStatus: 'included' | 'missing' =
-        mediaHasAudio || ytAudioPath ? 'included' : 'missing';
+        mediaHasAudio || ytAudioPath || resolvedExtra.length > 0 || Boolean(outroWavPath)
+          ? 'included'
+          : 'missing';
       const codecArgs =
         safeExt === 'webm'
           ? [
@@ -5888,6 +6391,15 @@ ${lines}
               ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
             ];
 
+      const extraInputs: string[] = [];
+      let nextIdx = ytAudioPath ? 2 : 1;
+      const outroIdx = outroWavPath ? nextIdx++ : undefined;
+      if (outroWavPath) extraInputs.push('-i', outroWavPath);
+      const extraTrackInputs: ExtraAudioFilterInput[] = resolvedExtra.map((item) => {
+        extraInputs.push('-i', item.filePath);
+        return { inputIndex: nextIdx++, spec: item.spec };
+      });
+
       let args: string[];
       if (ytAudioPath) {
         const graph = buildTimelineAudioFilterGraph({
@@ -5896,7 +6408,10 @@ ${lines}
           masterVolume,
           inputIndex: 1,
           baseOffsetSec: start,
-          padTail: false,
+          padTail: true,
+          outroInputIndex: outroIdx,
+          outroDurationSec: outroWavPath ? outroSoundSec : 0,
+          extraTracks: extraTrackInputs,
         });
         args = [
           '-y',
@@ -5910,6 +6425,7 @@ ${lines}
           mediaPath,
           '-i',
           ytAudioPath,
+          ...extraInputs,
           '-filter_complex',
           `[0:v]${vf}[vout];${graph ? graph.filterComplex : '[1:a]apad=pad_dur=0.5[aout]'}`,
           '-map',
@@ -5925,6 +6441,8 @@ ${lines}
       } else if (mediaHasAudio) {
         const hasAudioEdits =
           safeClips.length > 1 ||
+          extraTrackInputs.length > 0 ||
+          Boolean(outroWavPath) ||
           Math.abs(masterSpeed - 1) > 0.01 ||
           Math.abs(masterVolume - 100) > 0.5 ||
           safeClips.some(
@@ -5939,6 +6457,9 @@ ${lines}
               inputIndex: 0,
               baseOffsetSec: start,
               padTail: true,
+              outroInputIndex: outroIdx,
+              outroDurationSec: outroWavPath ? outroSoundSec : 0,
+              extraTracks: extraTrackInputs,
             })
           : null;
         if (mediaGraph) {
@@ -5952,6 +6473,7 @@ ${lines}
             String(end),
             '-i',
             mediaPath,
+            ...extraInputs,
             '-filter_complex',
             `[0:v]${vf}[vout];${mediaGraph.filterComplex}`,
             '-map',
@@ -5983,6 +6505,38 @@ ${lines}
             outPath,
           ];
         }
+      } else if (extraTrackInputs.length > 0 || outroWavPath) {
+        const standalone = buildStandaloneExtraAudioFilterGraph({
+          extraTracks: extraTrackInputs,
+          masterVolume,
+          totalTimelineSec: Math.max(1, end - start),
+          outroInputIndex: outroIdx,
+          outroDurationSec: outroWavPath ? outroSoundSec : 0,
+          mainDurationSec: Math.max(0.5, end - start),
+        });
+        args = [
+          '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+          '-ss',
+          String(start),
+          '-to',
+          String(end),
+          '-i',
+          mediaPath,
+          ...extraInputs,
+          '-filter_complex',
+          `[0:v]${vf}[vout];${standalone ? standalone.filterComplex : '[1:a]apad=pad_dur=0.5[aout]'}`,
+          '-map',
+          '[vout]',
+          '-map',
+          '[aout]',
+          '-r',
+          String(fps),
+          ...codecArgs,
+          '-shortest',
+          outPath,
+        ];
       } else {
         args = [
           '-y',
@@ -6176,8 +6730,59 @@ ${lines}
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`KlipStudio server listening on http://localhost:${PORT}`);
+    console.log('Terminal admin commands ready: /setadmin <AccountID>, /unsetadmin <AccountID>, /users, /help');
     // Sample videos are generated lazily on demand so VPS boot uses 0% FFmpeg CPU
   });
+
+  // Safe terminal command handler (/setadmin <id>, /unsetadmin <id>, /users)
+  if (process.stdin && !process.stdin.destroyed && typeof process.stdin.on === 'function') {
+    try {
+      const rl = readline.createInterface({
+        input: process.stdin,
+        terminal: false,
+      });
+      rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const parts = trimmed.split(/\s+/);
+        const cmd = parts[0].toLowerCase();
+        if (cmd === '/setadmin' || cmd === 'setadmin') {
+          const target = parts[1] || '';
+          const res = userStore.promoteAdminById(target, 'admin');
+          if (!res.ok) {
+            console.log(`[Admin CLI] ${res.error}`);
+          } else {
+            console.log(
+              `[Admin CLI] Granted admin access to ${res.user.name} (${res.user.email}, ID: ${res.user.id})`
+            );
+          }
+        } else if (cmd === '/unsetadmin' || cmd === 'unsetadmin') {
+          const target = parts[1] || '';
+          const res = userStore.promoteAdminById(target, 'user');
+          if (!res.ok) {
+            console.log(`[Admin CLI] ${res.error}`);
+          } else {
+            console.log(
+              `[Admin CLI] Revoked admin access for ${res.user.name} (ID: ${res.user.id})`
+            );
+          }
+        } else if (cmd === '/users') {
+          const list = userStore.listPublicUsers();
+          console.log(`[Admin CLI] Registered users: ${list.length}`);
+          list.forEach((u) => {
+            console.log(`  - ${u.id} | ${u.name} <${u.email}> | role=${u.role}`);
+          });
+        } else if (cmd === '/help') {
+          console.log('[Admin CLI] Commands: /setadmin <ID|Email> | /unsetadmin <ID> | /users');
+        }
+      });
+      rl.on('error', () => {
+        // Ignore closed stdin pipes in daemon/container environments
+      });
+    } catch {
+      // Non-interactive environment without stdin
+    }
+  }
 }
 
 startServer().catch((err) => {

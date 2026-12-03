@@ -97,7 +97,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             {contextReason
               ? contextReason
               : mode === 'register'
-              ? 'Create a free ClipStudio account to upload videos and import YouTube clips.'
+              ? 'Create a free ClipStudio account to get your personal Account ID, upload videos, and import YouTube clips.'
               : 'Sign in with your ClipStudio account to continue editing.'}
           </p>
 

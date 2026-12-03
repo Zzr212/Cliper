@@ -25,6 +25,7 @@ import type {
   PlayerHeightMode,
   TextOverlayItem,
   TimeRange,
+  TimelineAudioClip,
   VideoEditSettings,
   VideoFilterPreset,
   VideoFitMode,
@@ -133,6 +134,108 @@ const OverlayVideoElement: React.FC<OverlayVideoItemProps> = ({
   );
 };
 
+interface TimelineAudioElementProps {
+  clip: TimelineAudioClip;
+  currentTime: number;
+  isPlaying: boolean;
+  globalMuted: boolean;
+  masterVolume: number;
+}
+
+const TimelineAudioElement: React.FC<TimelineAudioElementProps> = ({
+  clip,
+  currentTime,
+  isPlaying,
+  globalMuted,
+  masterVolume,
+}) => {
+  const audioRef = useRef<HTMLAudioElement>(null);
+
+  useEffect(() => {
+    const a = audioRef.current;
+    if (!a) return;
+    const isActive = currentTime >= clip.start - 0.02 && currentTime <= clip.end + 0.02;
+    const shouldMute = globalMuted || clip.muted || !isActive;
+
+    const localSec = Math.max(0, currentTime - clip.start);
+    const clipDur = Math.max(0.1, clip.end - clip.start);
+    let fadeMult = 1;
+    if (clip.fadeInSec > 0.01 && localSec < clip.fadeInSec) {
+      fadeMult = Math.min(fadeMult, Math.max(0, localSec / clip.fadeInSec));
+    }
+    if (clip.fadeOutSec > 0.01 && clipDur - localSec < clip.fadeOutSec) {
+      fadeMult = Math.min(fadeMult, Math.max(0, (clipDur - localSec) / clip.fadeOutSec));
+    }
+    const targetVol = Math.max(
+      0,
+      Math.min(1, (clip.volume / 100) * (masterVolume / 100) * fadeMult)
+    );
+    a.muted = shouldMute;
+    if (Math.abs(a.volume - targetVol) > 0.015) {
+      a.volume = targetVol;
+    }
+
+    const srcDur = clip.sourceDuration > 0.05 ? clip.sourceDuration : 0;
+    const rawPos = clip.sourceOffset + localSec;
+    const desired =
+      clip.loop && srcDur > 0.05
+        ? rawPos % srcDur
+        : Math.min(srcDur > 0.05 ? srcDur - 0.02 : rawPos, Math.max(0, rawPos));
+
+    if (isActive && (!clip.loop && srcDur > 0.05 && rawPos >= srcDur)) {
+      if (!a.paused) a.pause();
+      return;
+    }
+
+    if (isActive && Math.abs(a.currentTime - desired) > (isPlaying ? 0.28 : 0.08)) {
+      try {
+        a.currentTime = desired;
+      } catch {
+        // Ignore seek before metadata loaded
+      }
+    }
+
+    if (isPlaying && isActive && !shouldMute) {
+      if (a.paused && a.readyState >= 1) {
+        void a.play().catch(() => {});
+      }
+    } else if (!a.paused) {
+      a.pause();
+    }
+  }, [
+    clip.start,
+    clip.end,
+    clip.sourceOffset,
+    clip.sourceDuration,
+    clip.loop,
+    clip.muted,
+    clip.volume,
+    clip.fadeInSec,
+    clip.fadeOutSec,
+    currentTime,
+    isPlaying,
+    globalMuted,
+    masterVolume,
+  ]);
+
+  useEffect(() => {
+    const a = audioRef.current;
+    return () => {
+      if (a) {
+        try {
+          a.pause();
+          a.removeAttribute('src');
+          a.load();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+    };
+  }, []);
+
+  return <audio ref={audioRef} src={clip.url} preload="auto" crossOrigin="anonymous" loop={clip.loop} />;
+};
+
 interface PlayerStageProps {
   source: VideoSource;
   timeRange: TimeRange;
@@ -175,6 +278,7 @@ interface PlayerStageProps {
   onSelectCaption?: (selected: boolean) => void;
   onChangeCaptionPosition?: (next: CaptionPosition) => void;
   onChangeCaptionFontScale?: (nextScale: number) => void;
+  audioClips?: TimelineAudioClip[];
 }
 
 export const PlayerStage: React.FC<PlayerStageProps> = ({
@@ -219,6 +323,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   onSelectCaption,
   onChangeCaptionPosition,
   onChangeCaptionFontScale,
+  audioClips = [],
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const blurCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -1753,7 +1858,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
               aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
               className="flex h-8 w-8 items-center justify-center rounded-full text-white/80 hover:bg-white/10 hover:text-white cursor-pointer"
             >
-              {isMuted || source.hasAudio === false ? (
+              {isMuted || (source.hasAudio === false && audioClips.filter((c) => !c.muted).length === 0) ? (
                 <VolumeX className="h-3.5 w-3.5" />
               ) : (
                 <Volume2 className="h-3.5 w-3.5" />
@@ -1761,7 +1866,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             </button>
           )}
 
-          {source.hasAudio === false && (
+          {source.hasAudio === false && audioClips.filter((c) => !c.muted).length === 0 && (
             <div className="flex items-center gap-1.5">
               <span
                 data-testid="no-audio-badge"
@@ -1837,6 +1942,19 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Synchronized Timeline Music & SFX Audio Elements */}
+      {!source.embedOnly &&
+        audioClips.map((clip) => (
+          <TimelineAudioElement
+            key={clip.id}
+            clip={clip}
+            currentTime={currentTime}
+            isPlaying={isPlaying}
+            globalMuted={isMuted}
+            masterVolume={videoEdit.volume ?? 100}
+          />
+        ))}
     </section>
   );
 };

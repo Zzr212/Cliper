@@ -6,6 +6,18 @@ export interface ExportAudioClipSpec {
   muted: boolean;
 }
 
+export interface ExportAudioTrackSpec {
+  sourceId: string; // 'lib:<id>' or 'media:<uploadId>'
+  start: number; // timeline start seconds
+  end: number; // timeline end seconds
+  sourceOffset: number; // offset within audio source
+  volume: number; // 0 to 150
+  muted: boolean;
+  loop: boolean;
+  fadeInSec: number; // 0 to 4
+  fadeOutSec: number; // 0 to 4
+}
+
 export interface ExportAudioPlan {
   videoId?: string;
   youtubeId?: string;
@@ -14,7 +26,9 @@ export interface ExportAudioPlan {
   masterVolume: number;
   tailSilenceSec?: number;
   outroSoundDurationSec?: number;
+  audioDelayMs?: number;
   clips: ExportAudioClipSpec[];
+  audioTracks?: ExportAudioTrackSpec[];
 }
 
 export interface TimelineAudioFilterGraph {
@@ -23,6 +37,11 @@ export interface TimelineAudioFilterGraph {
   totalDurationSec: number;
   minSourceStart: number;
   maxSourceEnd: number;
+}
+
+export interface ExtraAudioFilterInput {
+  inputIndex: number;
+  spec: ExportAudioTrackSpec;
 }
 
 /**
@@ -53,12 +72,127 @@ export function buildAtempoChain(rawSpeed: number): string[] {
   return filters;
 }
 
+function buildExtraTrackFilterChain(
+  extra: ExtraAudioFilterInput,
+  idx: number,
+  masterVolMult: number
+): { filter: string; label: string } {
+  const { inputIndex, spec } = extra;
+  const tlStart = Math.max(0, Number.isFinite(spec.start) ? spec.start : 0);
+  const tlEnd = Math.max(tlStart + 0.05, Number.isFinite(spec.end) ? spec.end : tlStart + 1);
+  const durSec = Math.max(0.05, tlEnd - tlStart);
+  const srcOffset = Math.max(0, Number.isFinite(spec.sourceOffset) ? spec.sourceOffset : 0);
+  const trackVol = spec.muted
+    ? 0
+    : Math.max(0, Math.min(2, ((Number(spec.volume) || 100) / 100) * masterVolMult));
+
+  const fadeIn = Math.max(0, Math.min(durSec * 0.45, Number(spec.fadeInSec) || 0));
+  const fadeOut = Math.max(0, Math.min(durSec * 0.45, Number(spec.fadeOutSec) || 0));
+
+  const parts: string[] = [
+    'aresample=44100',
+    'aformat=sample_fmts=fltp:channel_layouts=stereo',
+  ];
+
+  if (spec.loop) {
+    // Loop seamlessly up to 64 repeats (~16+ mins max) then slice exact duration from offset
+    parts.push('aloop=loop=64:size=2147483647');
+    parts.push(`atrim=start=${srcOffset.toFixed(3)}:duration=${durSec.toFixed(3)}`);
+  } else {
+    parts.push(`atrim=start=${srcOffset.toFixed(3)}:end=${(srcOffset + durSec).toFixed(3)}`);
+  }
+
+  parts.push('asetpts=PTS-STARTPTS');
+
+  if (fadeIn > 0.02) {
+    parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
+  }
+  if (fadeOut > 0.02) {
+    const outStart = Math.max(0, durSec - fadeOut);
+    parts.push(`afade=t=out:st=${outStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
+  }
+
+  parts.push(`volume=${trackVol.toFixed(3)}`);
+
+  const delayMs = Math.max(0, Math.round(tlStart * 1000));
+  if (delayMs > 0) {
+    parts.push(`adelay=${delayMs}|${delayMs}`);
+  }
+  // Pad to keep length uniform for amix longest=false without dropping early audio
+  parts.push(`apad=pad_dur=0.25`);
+
+  const label = `[amusic${idx}]`;
+  return {
+    filter: `[${inputIndex}:a]${parts.join(',')}${label}`,
+    label,
+  };
+}
+
+function appendAmixAndSync(params: {
+  baseFilters: string[];
+  baseLabel: string;
+  extraTracks?: ExtraAudioFilterInput[];
+  masterVolMult: number;
+  padTail: boolean;
+  padDurStr: string;
+  audioDelayMs?: number;
+}): { filterComplex: string; outputLabel: string } {
+  const { baseFilters, baseLabel, extraTracks = [], masterVolMult, padTail, padDurStr, audioDelayMs = 0 } =
+    params;
+
+  const filters = [...baseFilters];
+  let currentLabel = baseLabel;
+
+  if (extraTracks.length > 0) {
+    const extraLabels: string[] = [];
+    extraTracks.forEach((track, i) => {
+      const built = buildExtraTrackFilterChain(track, i, masterVolMult);
+      filters.push(built.filter);
+      extraLabels.push(built.label);
+    });
+    const mixInputs = [currentLabel, ...extraLabels];
+    filters.push(
+      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=longest:normalize=0:dropout_transition=0[amixed]`
+    );
+    currentLabel = '[amixed]';
+  }
+
+  const clampedShiftMs = Math.max(0, Math.min(2500, Math.round(audioDelayMs || 0)));
+  const syncChainParts: string[] = [];
+  if (clampedShiftMs > 0) {
+    syncChainParts.push(`adelay=${clampedShiftMs}|${clampedShiftMs}`);
+  }
+  if (extraTracks.length > 0 || clampedShiftMs > 0) {
+    syncChainParts.push('aresample=async=1:first_pts=0');
+  }
+  if (padTail) {
+    syncChainParts.push(`apad=pad_dur=${padDurStr}`);
+  }
+
+  const outputLabel = '[aout]';
+  if (syncChainParts.length === 0) {
+    // Preserve exact clean label output for single-segment unit tests when no delay/extra tracks exist
+    const lastIdx = filters.length - 1;
+    filters[lastIdx] = filters[lastIdx].replace(
+      new RegExp(`${currentLabel.replace('[', '\\[').replace(']', '\\]')}$`),
+      outputLabel
+    );
+  } else {
+    filters.push(`${currentLabel}${syncChainParts.join(',')}${outputLabel}`);
+  }
+
+  return {
+    filterComplex: filters.join(';'),
+    outputLabel,
+  };
+}
+
 /**
  * Builds a deterministic FFmpeg `filter_complex` string that trims, time-scales,
  * adjusts per-clip & master volume/mute, resamples uniformly (44.1kHz stereo),
  * concatenates all timeline clips in order, optionally appends the End Scene stinger
- * audio input (`outroInputIndex`), and pads tail silence via `apad`
- * so `-shortest` always aligns cleanly with the rendered video duration.
+ * audio input (`outroInputIndex`), optionally mixes multi-track Music/SFX inputs
+ * (`extraTracks`), applies millisecond A/V sync offset (`audioDelayMs`), and pads tail silence via `apad`.
  */
 export function buildTimelineAudioFilterGraph(params: {
   clips: ExportAudioClipSpec[];
@@ -70,6 +204,8 @@ export function buildTimelineAudioFilterGraph(params: {
   tailPadSec?: number;
   outroInputIndex?: number;
   outroDurationSec?: number;
+  extraTracks?: ExtraAudioFilterInput[];
+  audioDelayMs?: number;
 }): TimelineAudioFilterGraph | null {
   const {
     clips,
@@ -81,6 +217,8 @@ export function buildTimelineAudioFilterGraph(params: {
     tailPadSec = 0.5,
     outroInputIndex,
     outroDurationSec = 0,
+    extraTracks = [],
+    audioDelayMs = 0,
   } = params;
 
   if (!Array.isArray(clips) || clips.length === 0) return null;
@@ -156,34 +294,106 @@ export function buildTimelineAudioFilterGraph(params: {
     totalDurationSec += safeOutroDur;
   }
 
-  const outputLabel = '[aout]';
-  let filterComplex: string;
-
   const safePadSec = Math.max(0.5, Math.min(20, Number.isFinite(tailPadSec) ? tailPadSec : 0.5));
   const padDurStr = Number.isInteger(safePadSec * 10) ? safePadSec.toFixed(1) : safePadSec.toFixed(2);
 
+  let baseLabel: string;
   if (segmentLabels.length === 1) {
-    if (padTail) {
-      filterComplex = `${segmentFilters[0]};${segmentLabels[0]}apad=pad_dur=${padDurStr}${outputLabel}`;
-    } else {
-      filterComplex = segmentFilters[0].replace(/\[a0\]$/, outputLabel);
-    }
+    baseLabel = segmentLabels[0];
   } else {
-    const joined = `${segmentLabels.join('')}concat=n=${segmentLabels.length}:v=0:a=1`;
-    if (padTail) {
-      filterComplex = `${segmentFilters.join(';')};${joined}[aconcat];[aconcat]apad=pad_dur=${padDurStr}${outputLabel}`;
-    } else {
-      filterComplex = `${segmentFilters.join(';')};${joined}${outputLabel}`;
-    }
+    baseLabel = '[aconcat]';
+    segmentFilters.push(`${segmentLabels.join('')}concat=n=${segmentLabels.length}:v=0:a=1${baseLabel}`);
   }
 
+  const mixed = appendAmixAndSync({
+    baseFilters: segmentFilters,
+    baseLabel,
+    extraTracks,
+    masterVolMult: Math.max(0, Math.min(2, safeMasterVol / 100)),
+    padTail,
+    padDurStr,
+    audioDelayMs,
+  });
+
   return {
-    filterComplex,
-    outputLabel,
+    filterComplex: mixed.filterComplex,
+    outputLabel: mixed.outputLabel,
     totalDurationSec: Math.round(totalDurationSec * 1000) / 1000,
     minSourceStart: Number.isFinite(minSourceStart) ? minSourceStart : 0,
     maxSourceEnd,
   };
+}
+
+/**
+ * Builds an audio graph solely from imported/library Music/SFX tracks (plus optional Outro stinger)
+ * when the base video clip has no original audio track or its original audio is missing.
+ */
+export function buildStandaloneExtraAudioFilterGraph(params: {
+  extraTracks: ExtraAudioFilterInput[];
+  masterVolume?: number;
+  totalTimelineSec: number;
+  outroInputIndex?: number;
+  outroDurationSec?: number;
+  mainDurationSec?: number;
+  audioDelayMs?: number;
+}): { filterComplex: string; outputLabel: string } | null {
+  const {
+    extraTracks,
+    masterVolume = 100,
+    totalTimelineSec,
+    outroInputIndex,
+    outroDurationSec = 0,
+    mainDurationSec = totalTimelineSec,
+    audioDelayMs = 0,
+  } = params;
+
+  const hasOutro =
+    typeof outroInputIndex === 'number' &&
+    Number.isInteger(outroInputIndex) &&
+    outroInputIndex >= 0 &&
+    outroDurationSec > 0.1;
+
+  if (extraTracks.length === 0 && !hasOutro) return null;
+
+  const safeMasterVol = Math.max(0, Math.min(2, (Number(masterVolume) || 100) / 100));
+  const filters: string[] = [];
+  const mixLabels: string[] = [];
+
+  extraTracks.forEach((track, i) => {
+    const built = buildExtraTrackFilterChain(track, i, safeMasterVol);
+    filters.push(built.filter);
+    mixLabels.push(built.label);
+  });
+
+  if (hasOutro) {
+    const safeOutroDur = Math.max(0.5, Math.min(10, outroDurationSec));
+    const outroDelayMs = Math.max(0, Math.round(mainDurationSec * 1000));
+    const outroLabel = '[aoutro_st]';
+    filters.push(
+      `[${outroInputIndex}:a]atrim=start=0.000:end=${safeOutroDur.toFixed(
+        3
+      )},asetpts=PTS-STARTPTS,volume=${safeMasterVol.toFixed(
+        3
+      )},adelay=${outroDelayMs}|${outroDelayMs},aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo${outroLabel}`
+    );
+    mixLabels.push(outroLabel);
+  }
+
+  let currentLabel = mixLabels[0];
+  if (mixLabels.length > 1) {
+    filters.push(
+      `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=longest:normalize=0:dropout_transition=0[amixonly]`
+    );
+    currentLabel = '[amixonly]';
+  }
+
+  const clampedShiftMs = Math.max(0, Math.min(2500, Math.round(audioDelayMs || 0)));
+  const tailChain: string[] = [];
+  if (clampedShiftMs > 0) tailChain.push(`adelay=${clampedShiftMs}|${clampedShiftMs}`);
+  tailChain.push('aresample=async=1:first_pts=0', 'apad=pad_dur=0.5');
+  filters.push(`${currentLabel}${tailChain.join(',')}[aout]`);
+
+  return { filterComplex: filters.join(';'), outputLabel: '[aout]' };
 }
 
 /**
@@ -216,11 +426,41 @@ export function encodeExportAudioPlanHeader(plan: ExportAudioPlan): string {
   return btoa(binary);
 }
 
+export function sanitizeExportAudioTrackList(rawTracks: unknown): ExportAudioTrackSpec[] {
+  if (!Array.isArray(rawTracks)) return [];
+  const out: ExportAudioTrackSpec[] = [];
+  for (const t of rawTracks.slice(0, 24)) {
+    if (!t || typeof t !== 'object') continue;
+    const rec = t as Partial<ExportAudioTrackSpec>;
+    const sourceId = typeof rec.sourceId === 'string' ? rec.sourceId.trim().slice(0, 120) : '';
+    if (!/^(lib|media):[a-zA-Z0-9._-]+$/.test(sourceId)) continue;
+    const start = Number(rec.start);
+    const end = Number(rec.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    out.push({
+      sourceId,
+      start: Math.max(0, start),
+      end: Math.max(start + 0.05, end),
+      sourceOffset: Math.max(0, Number.isFinite(Number(rec.sourceOffset)) ? Number(rec.sourceOffset) : 0),
+      volume: Number.isFinite(Number(rec.volume)) ? Math.max(0, Math.min(150, Number(rec.volume))) : 100,
+      muted: Boolean(rec.muted),
+      loop: Boolean(rec.loop),
+      fadeInSec: Number.isFinite(Number(rec.fadeInSec))
+        ? Math.max(0, Math.min(4, Number(rec.fadeInSec)))
+        : 0,
+      fadeOutSec: Number.isFinite(Number(rec.fadeOutSec))
+        ? Math.max(0, Math.min(4, Number(rec.fadeOutSec)))
+        : 0,
+    });
+  }
+  return out;
+}
+
 /**
  * Decodes and strictly sanitizes an `X-Export-Audio-Plan` header payload.
  */
 export function parseExportAudioPlanHeader(rawHeader: string | undefined): ExportAudioPlan | null {
-  if (!rawHeader || typeof rawHeader !== 'string' || rawHeader.length > 32768) {
+  if (!rawHeader || typeof rawHeader !== 'string' || rawHeader.length > 65536) {
     return null;
   }
 
@@ -252,6 +492,8 @@ export function parseExportAudioPlanHeader(rawHeader: string | undefined): Expor
         muted: Boolean(c.muted),
       });
     }
+
+    const audioTracks = sanitizeExportAudioTrackList(parsed.audioTracks);
 
     const videoId =
       typeof parsed.videoId === 'string' && parsed.videoId.trim().length > 0
@@ -286,7 +528,12 @@ export function parseExportAudioPlanHeader(rawHeader: string | undefined): Expor
         Number(parsed.outroSoundDurationSec) > 0
           ? Math.min(10, Number(parsed.outroSoundDurationSec))
           : 0,
+      audioDelayMs:
+        Number.isFinite(Number(parsed.audioDelayMs)) && Number(parsed.audioDelayMs) > 0
+          ? Math.min(2500, Math.round(Number(parsed.audioDelayMs)))
+          : 0,
       clips,
+      ...(audioTracks.length > 0 ? { audioTracks } : {}),
     };
   } catch {
     return null;

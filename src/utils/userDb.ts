@@ -2,11 +2,17 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+export type UserRole = 'user' | 'admin';
+
 export interface PublicUser {
   id: string;
   name: string;
   email: string;
   createdAt: number;
+  role: UserRole;
+  lastActiveAt: number;
+  uploadsCount: number;
+  exportsCount: number;
 }
 
 interface StoredUserRecord extends PublicUser {
@@ -151,6 +157,7 @@ export class EncryptedUserStore {
   private readonly dbPath: string;
   private readonly key: Buffer;
   private users: StoredUserRecord[] = [];
+  private loadedMtimeMs = 0;
   private readonly sessions = new Map<string, SessionRecord>();
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -160,6 +167,22 @@ export class EncryptedUserStore {
     this.dbPath = path.join(resolvedDir, 'users.enc.db');
     this.key = resolveMasterKey(resolvedDir, options.secretKey);
     this.loadFromDisk();
+  }
+
+  private normalizeStoredRecord(raw: Partial<StoredUserRecord>): StoredUserRecord {
+    const createdAt = Number(raw.createdAt) || Date.now();
+    return {
+      id: String(raw.id || ''),
+      name: String(raw.name || 'User'),
+      email: normalizeEmail(raw.email),
+      createdAt,
+      role: raw.role === 'admin' ? 'admin' : 'user',
+      lastActiveAt: Number(raw.lastActiveAt) || createdAt,
+      uploadsCount: Math.max(0, Number(raw.uploadsCount) || 0),
+      exportsCount: Math.max(0, Number(raw.exportsCount) || 0),
+      passwordSalt: String(raw.passwordSalt || ''),
+      passwordHash: String(raw.passwordHash || ''),
+    };
   }
 
   private encryptPayload(users: StoredUserRecord[]): string {
@@ -199,20 +222,39 @@ export class EncryptedUserStore {
       decipher.update(Buffer.from(parsed.ciphertext, 'base64')),
       decipher.final(),
     ]).toString('utf8');
-    const data = JSON.parse(decrypted) as { users?: StoredUserRecord[] };
-    return Array.isArray(data.users) ? data.users : [];
+    const data = JSON.parse(decrypted) as { users?: Partial<StoredUserRecord>[] };
+    return Array.isArray(data.users) ? data.users.map((u) => this.normalizeStoredRecord(u)) : [];
   }
 
   private loadFromDisk(): void {
     if (!fs.existsSync(this.dbPath)) {
       this.users = [];
+      this.loadedMtimeMs = 0;
       return;
     }
     try {
+      const stat = fs.statSync(this.dbPath);
+      this.loadedMtimeMs = stat.mtimeMs;
       const raw = fs.readFileSync(this.dbPath, 'utf8');
       this.users = this.decryptPayload(raw);
     } catch {
       this.users = [];
+    }
+  }
+
+  /**
+   * Reloads encrypted DB automatically if an external CLI process (e.g. `setadmin`)
+   * modified `users.enc.db`, applying promotions immediately without server restart.
+   */
+  syncFromDiskIfUpdated(): void {
+    try {
+      if (!fs.existsSync(this.dbPath)) return;
+      const stat = fs.statSync(this.dbPath);
+      if (stat.mtimeMs !== this.loadedMtimeMs) {
+        this.loadFromDisk();
+      }
+    } catch {
+      // Ignore stat race
     }
   }
 
@@ -223,6 +265,7 @@ export class EncryptedUserStore {
     fs.renameSync(tmpPath, this.dbPath);
     try {
       fs.chmodSync(this.dbPath, 0o600);
+      this.loadedMtimeMs = fs.statSync(this.dbPath).mtimeMs;
     } catch {
       // Ignore chmod failure
     }
@@ -236,6 +279,8 @@ export class EncryptedUserStore {
       await fs.promises.rename(tmpPath, this.dbPath);
       try {
         await fs.promises.chmod(this.dbPath, 0o600);
+        const st = await fs.promises.stat(this.dbPath);
+        this.loadedMtimeMs = st.mtimeMs;
       } catch {
         // Ignore chmod failure
       }
@@ -244,18 +289,37 @@ export class EncryptedUserStore {
     return this.writeChain;
   }
 
+  private generateAccountId(): string {
+    let maxNum = 1000;
+    for (const u of this.users) {
+      const m = u.id.match(/^CS-(\d+)$/i);
+      if (m) {
+        const n = Number.parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    let next = maxNum + 1;
+    while (this.users.some((u) => u.id.toUpperCase() === `CS-${next}`)) {
+      next += 1;
+    }
+    return `CS-${next}`;
+  }
+
   private toPublicUser(user: StoredUserRecord): PublicUser {
     return {
       id: user.id,
       name: user.name,
       email: user.email,
       createdAt: user.createdAt,
+      role: user.role === 'admin' ? 'admin' : 'user',
+      lastActiveAt: user.lastActiveAt || user.createdAt,
+      uploadsCount: user.uploadsCount || 0,
+      exportsCount: user.exportsCount || 0,
     };
   }
 
   private createSession(userId: string): string {
     const now = Date.now();
-    // Prune expired sessions occasionally
     if (this.sessions.size > 500) {
       for (const [tok, rec] of this.sessions.entries()) {
         if (rec.expiresAt <= now) this.sessions.delete(tok);
@@ -276,7 +340,81 @@ export class EncryptedUserStore {
   }
 
   get userCount(): number {
+    this.syncFromDiskIfUpdated();
     return this.users.length;
+  }
+
+  listPublicUsers(): PublicUser[] {
+    this.syncFromDiskIfUpdated();
+    return this.users
+      .map((u) => this.toPublicUser(u))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  findUserByQuery(idOrEmail: string): PublicUser | null {
+    this.syncFromDiskIfUpdated();
+    const raw = idOrEmail.trim();
+    if (!raw) return null;
+    const upper = raw.toUpperCase();
+    const lower = raw.toLowerCase();
+    const numericId = /^\d+$/.test(raw) ? `CS-${raw}` : '';
+    const found = this.users.find(
+      (u) =>
+        u.id.toUpperCase() === upper ||
+        (numericId && u.id.toUpperCase() === numericId) ||
+        u.email === lower
+    );
+    return found ? this.toPublicUser(found) : null;
+  }
+
+  promoteAdminById(
+    idOrEmail: string,
+    targetRole: UserRole = 'admin'
+  ): { ok: true; user: PublicUser; changed: boolean } | { ok: false; error: string } {
+    this.syncFromDiskIfUpdated();
+    const raw = idOrEmail.trim();
+    if (!raw) {
+      return { ok: false, error: 'Please specify a user Account ID (e.g. CS-1001) or email.' };
+    }
+    const upper = raw.toUpperCase();
+    const lower = raw.toLowerCase();
+    const numericId = /^\d+$/.test(raw) ? `CS-${raw}` : '';
+    const found = this.users.find(
+      (u) =>
+        u.id.toUpperCase() === upper ||
+        (numericId && u.id.toUpperCase() === numericId) ||
+        u.email === lower
+    );
+    if (!found) {
+      return { ok: false, error: `No registered account matches "${raw}".` };
+    }
+    const changed = found.role !== targetRole;
+    found.role = targetRole;
+    if (changed) {
+      this.saveToDisk();
+    }
+    return { ok: true, user: this.toPublicUser(found), changed };
+  }
+
+  touchUserActivity(userId: string): void {
+    this.syncFromDiskIfUpdated();
+    const found = this.users.find((u) => u.id === userId);
+    if (!found) return;
+    found.lastActiveAt = Date.now();
+    this.saveToDisk();
+  }
+
+  incrementUserStat(userId: string, field: 'uploads' | 'exports'): void {
+    this.syncFromDiskIfUpdated();
+    const found = this.users.find((u) => u.id === userId);
+    if (!found) return;
+    if (field === 'uploads') {
+      found.uploadsCount = (found.uploadsCount || 0) + 1;
+    } else {
+      found.exportsCount = (found.exportsCount || 0) + 1;
+    }
+    found.lastActiveAt = Date.now();
+    this.saveToDisk();
   }
 
   register(input: {
@@ -286,6 +424,7 @@ export class EncryptedUserStore {
   }):
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string } {
+    this.syncFromDiskIfUpdated();
     const validated = validateRegistrationInput(input);
     if (!validated.ok) {
       return { ok: false, status: 400, error: validated.error };
@@ -298,12 +437,17 @@ export class EncryptedUserStore {
       };
     }
 
+    const now = Date.now();
     const { salt, hash } = hashPassword(validated.password);
     const record: StoredUserRecord = {
-      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      id: this.generateAccountId(),
       name: validated.name,
       email: validated.email,
-      createdAt: Date.now(),
+      createdAt: now,
+      role: 'user',
+      lastActiveAt: now,
+      uploadsCount: 0,
+      exportsCount: 0,
       passwordSalt: salt,
       passwordHash: hash,
     };
@@ -322,6 +466,7 @@ export class EncryptedUserStore {
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string }
   > {
+    this.syncFromDiskIfUpdated();
     const validated = validateRegistrationInput(input);
     if (!validated.ok) {
       return { ok: false, status: 400, error: validated.error };
@@ -335,7 +480,7 @@ export class EncryptedUserStore {
     }
 
     const { salt, hash } = await hashPasswordAsync(validated.password);
-    // Re-check after async scrypt in case two concurrent registrations used the same email
+    this.syncFromDiskIfUpdated();
     if (this.users.some((u) => u.email === validated.email)) {
       return {
         ok: false,
@@ -344,11 +489,16 @@ export class EncryptedUserStore {
       };
     }
 
+    const now = Date.now();
     const record: StoredUserRecord = {
-      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      id: this.generateAccountId(),
       name: validated.name,
       email: validated.email,
-      createdAt: Date.now(),
+      createdAt: now,
+      role: 'user',
+      lastActiveAt: now,
+      uploadsCount: 0,
+      exportsCount: 0,
       passwordSalt: salt,
       passwordHash: hash,
     };
@@ -365,6 +515,7 @@ export class EncryptedUserStore {
   }):
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string } {
+    this.syncFromDiskIfUpdated();
     const validated = validateLoginInput(input);
     if (!validated.ok) {
       return { ok: false, status: 400, error: validated.error };
@@ -374,6 +525,9 @@ export class EncryptedUserStore {
     if (!found || !verifyPassword(validated.password, found.passwordSalt, found.passwordHash)) {
       return { ok: false, status: 401, error: 'Incorrect email or password.' };
     }
+
+    found.lastActiveAt = Date.now();
+    this.saveToDisk();
 
     const token = this.createSession(found.id);
     return { ok: true, user: this.toPublicUser(found), token };
@@ -386,6 +540,7 @@ export class EncryptedUserStore {
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string }
   > {
+    this.syncFromDiskIfUpdated();
     const validated = validateLoginInput(input);
     if (!validated.ok) {
       return { ok: false, status: 400, error: validated.error };
@@ -399,11 +554,15 @@ export class EncryptedUserStore {
       return { ok: false, status: 401, error: 'Incorrect email or password.' };
     }
 
+    found.lastActiveAt = Date.now();
+    await this.saveToDiskAsync();
+
     const token = this.createSession(found.id);
     return { ok: true, user: this.toPublicUser(found), token };
   }
 
   verifySession(token: string | undefined | null): PublicUser | null {
+    this.syncFromDiskIfUpdated();
     if (!token || typeof token !== 'string') return null;
     const cleaned = token.trim();
     const rec = this.sessions.get(cleaned);
@@ -436,7 +595,6 @@ export class SlidingWindowRateLimiter {
   check(key: string): boolean {
     const now = Date.now();
     const cutoff = now - this.windowMs;
-    // Periodically evict stale keys so memory stays flat under bot traffic
     if (this.hits.size > 500) {
       for (const [k, list] of this.hits.entries()) {
         const fresh = list.filter((ts) => ts > cutoff);

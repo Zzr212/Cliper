@@ -112,3 +112,58 @@ test('EncryptedUserStore registerAsync and loginAsync hash off the event loop an
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('EncryptedUserStore assigns sequential CS-1001+ Account IDs, supports admin promotion & external disk sync', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'klipstudio-userdb-admin-'));
+  try {
+    const serverStore = new EncryptedUserStore({
+      workDir: tmpDir,
+      secretKey: 'shared-admin-secret-key-for-test!',
+    });
+
+    const u1 = serverStore.register({
+      name: 'First Creator',
+      email: 'first@clipperbalkan.com',
+      password: 'Password123',
+    });
+    const u2 = serverStore.register({
+      name: 'Second Creator',
+      email: 'second@clipperbalkan.com',
+      password: 'Password123',
+    });
+    assert.equal(u1.ok, true);
+    assert.equal(u2.ok, true);
+    if (!u1.ok || !u2.ok) return;
+
+    assert.equal(u1.user.id, 'CS-1001');
+    assert.equal(u1.user.role, 'user');
+    assert.equal(u2.user.id, 'CS-1002');
+
+    // Simulate external CLI process (`npm run setadmin -- CS-1001` or `1002`)
+    const cliStore = new EncryptedUserStore({
+      workDir: tmpDir,
+      secretKey: 'shared-admin-secret-key-for-test!',
+    });
+    const promo = cliStore.promoteAdminById('cs-1001', 'admin');
+    assert.equal(promo.ok, true);
+    if (!promo.ok) return;
+    assert.equal(promo.user.role, 'admin');
+
+    const promo2 = cliStore.promoteAdminById('1002', 'admin');
+    assert.equal(promo2.ok, true);
+    if (promo2.ok) assert.equal(promo2.user.id, 'CS-1002');
+
+    // Verify existing in-memory serverStore sees the promotion immediately via syncFromDiskIfUpdated()
+    const verified = serverStore.verifySession(u1.token);
+    assert.equal(verified?.role, 'admin');
+
+    serverStore.incrementUserStat('CS-1001', 'uploads');
+    serverStore.incrementUserStat('CS-1001', 'exports');
+    const updatedList = serverStore.listPublicUsers();
+    const cs1001 = updatedList.find((u) => u.id === 'CS-1001');
+    assert.equal(cs1001?.uploadsCount, 1);
+    assert.equal(cs1001?.exportsCount, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

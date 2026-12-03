@@ -13,6 +13,7 @@ import type {
   OverlayMediaClip,
   QueueStatusInfo,
   TextOverlayItem,
+  TimelineAudioClip,
   VideoEditSettings,
   VideoFilterPreset,
   VideoTimelineClip,
@@ -36,6 +37,7 @@ import {
 } from './chunkedUpload';
 import {
   encodeExportAudioPlanHeader,
+  sanitizeExportAudioTrackList,
   type ExportAudioPlan,
 } from './exportAudio';
 import { OUTRO_DURATION_SEC, drawOutroFrameOnCanvas } from './outroRenderer';
@@ -1021,6 +1023,7 @@ export async function exportClipWithSubtitles(params: {
   endTime: number;
   timelineClips?: VideoTimelineClip[];
   overlayMediaClips?: OverlayMediaClip[];
+  audioClips?: TimelineAudioClip[];
   textOverlays?: TextOverlayItem[];
   watermark?: WatermarkSettings;
   segments: CaptionSegment[];
@@ -1031,6 +1034,7 @@ export async function exportClipWithSubtitles(params: {
   videoEdit?: VideoEditSettings;
   videoFilter?: VideoFilterPreset;
   filterIntensity?: number;
+  authToken?: string | null;
   onProgress: (info: ExportProgressInfo) => void;
   signal?: AbortSignal;
   onServerJobUpdate?: (info: { uploadId?: string; jobId?: string }) => void;
@@ -1045,6 +1049,7 @@ export async function exportClipWithSubtitles(params: {
     endTime,
     timelineClips,
     overlayMediaClips = [],
+    audioClips = [],
     textOverlays = [],
     watermark,
     segments,
@@ -1055,6 +1060,7 @@ export async function exportClipWithSubtitles(params: {
     videoEdit = DEFAULT_VIDEO_EDIT,
     videoFilter = VIDEO_FILTERS[0],
     filterIntensity = 100,
+    authToken,
     onProgress,
     signal,
     onServerJobUpdate,
@@ -1093,6 +1099,8 @@ export async function exportClipWithSubtitles(params: {
     .filter((c) => isOutroClip(c))
     .reduce((sum, c) => sum + Math.max(0.5, c.sourceEnd - c.sourceStart), 0);
 
+  const sanitizedAudioTracks = sanitizeExportAudioTrackList(audioClips);
+
   const audioPlan: ExportAudioPlan = {
     videoId,
     youtubeId,
@@ -1108,8 +1116,8 @@ export async function exportClipWithSubtitles(params: {
       volume: c.volume ?? 100,
       muted: Boolean(c.muted),
     })),
+    ...(sanitizedAudioTracks.length > 0 ? { audioTracks: sanitizedAudioTracks } : {}),
   };
-  const audioPlanHeader = encodeExportAudioPlanHeader(audioPlan);
 
   const dims = computeExportDimensions(settings.platform, settings.quality);
   const renderScale =
@@ -1128,7 +1136,7 @@ export async function exportClipWithSubtitles(params: {
   let audioCtx: AudioContext | null = null;
   if (
     canCapture &&
-    (hasSourceAudio !== false || outroSoundSec > 0) &&
+    (hasSourceAudio !== false || outroSoundSec > 0 || sanitizedAudioTracks.length > 0) &&
     typeof AudioContext !== 'undefined'
   ) {
     try {
@@ -1275,6 +1283,24 @@ export async function exportClipWithSubtitles(params: {
         })
       );
 
+      // Pre-warm the hardware video decoder BEFORE starting MediaRecorder so frame 0 renders immediately
+      try {
+        video.volume = 0;
+        const firstVideoClip = clipSpans.find((sp) => !isOutroClip(sp.clip));
+        if (firstVideoClip) {
+          video.currentTime = firstVideoClip.clip.sourceStart;
+          await new Promise<void>((res) => {
+            video.onseeked = () => res();
+            setTimeout(res, 350);
+          });
+        }
+        await video.play().catch(() => {});
+        await sleepAbortable(65);
+        video.pause();
+      } catch {
+        // Non-fatal pre-warm fallback
+      }
+
       const canvasStream = canvas.captureStream(settings.fps);
       canvasStreamRef = canvasStream;
 
@@ -1294,6 +1320,7 @@ export async function exportClipWithSubtitles(params: {
             if (hasSourceAudio !== false) {
               const srcNode = audioCtx.createMediaElementSource(video);
               gainNode = audioCtx.createGain();
+              gainNode.gain.value = 0;
               srcNode.connect(gainNode);
               gainNode.connect(audioDest);
             }
@@ -1357,6 +1384,7 @@ export async function exportClipWithSubtitles(params: {
       blurProbeCanvasEl = blurProbeCanvas;
       let detectedBlurCrop: NormalizedCropRect = FULL_CROP;
       let lastCropProbeTs = 0;
+      let videoAudioClipCounter = 0;
 
       for (let spanIdx = 0; spanIdx < clipSpans.length; spanIdx += 1) {
         if (signal?.aborted) {
@@ -1488,6 +1516,9 @@ export async function exportClipWithSubtitles(params: {
           continue;
         }
 
+        const currentAudioClipIdx = videoAudioClipCounter;
+        videoAudioClipCounter += 1;
+
         const effectiveFilter =
           clip.filterId !== null ? getVideoFilterById(clip.filterId) : videoFilter;
         const effectiveIntensity = clip.filterId !== null ? clip.filterIntensity : filterIntensity;
@@ -1509,8 +1540,218 @@ export async function exportClipWithSubtitles(params: {
               0,
               Math.min(1, ((clip.volume ?? 100) / 100) * ((videoEdit.volume ?? 100) / 100))
             );
-        if (gainNode) gainNode.gain.value = clipGain;
-        video.volume = clipGain;
+
+        // Mute during seek + decoder wakeup, then restore right as recorder begins on a live frame
+        if (gainNode) gainNode.gain.value = 0;
+        video.volume = 0;
+
+        const paintSpanFrame = (srcT: number): number => {
+          const clipLocalTime = Math.max(0, (srcT - clip.sourceStart) / speed);
+          const timelineT = Math.min(totalTimelineDuration, span.timelineStart + clipLocalTime);
+
+          const fx = computeClipEffectStyle(clip.effect, clipLocalTime, span.duration);
+          const filterParts: string[] = [];
+          if (baseCssFilter !== 'none') filterParts.push(baseCssFilter);
+          if (fx.blurPx > 0.1) filterParts.push(`blur(${fx.blurPx}px)`);
+          if (Math.abs(fx.brightnessMult - 1) > 0.01) {
+            filterParts.push(`brightness(${fx.brightnessMult.toFixed(2)})`);
+          }
+          if (Math.abs(fx.saturateMult - 1) > 0.01) {
+            filterParts.push(`saturate(${fx.saturateMult.toFixed(2)})`);
+          }
+          if (Math.abs(fx.hueShiftDeg) > 0.5) {
+            filterParts.push(`hue-rotate(${Math.round(fx.hueShiftDeg)}deg)`);
+          }
+          const combinedFilter = filterParts.length > 0 ? filterParts.join(' ') : 'none';
+          const totalVignette = Math.min(
+            100,
+            videoEdit.vignette +
+              Math.round((effectiveFilter.vignette ?? 0) * filterStrength) +
+              fx.vignetteBoost
+          );
+
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, renderW, renderH);
+
+          const vw = video.videoWidth || 1280;
+          const vh = video.videoHeight || 720;
+
+          ctx.save();
+          const cropX = (videoEdit.cropLeft / 100) * renderW;
+          const cropY = (videoEdit.cropTop / 100) * renderH;
+          const cropW = Math.max(
+            2,
+            renderW - ((videoEdit.cropLeft + videoEdit.cropRight) / 100) * renderW
+          );
+          const cropH = Math.max(
+            2,
+            renderH - ((videoEdit.cropTop + videoEdit.cropBottom) / 100) * renderH
+          );
+          ctx.beginPath();
+          ctx.rect(cropX, cropY, cropW, cropH);
+          ctx.clip();
+
+          if (settings.fitMode === 'contain-blur') {
+            const nowMs = performance.now();
+            if (lastCropProbeTs === 0 || nowMs - lastCropProbeTs > 1500) {
+              lastCropProbeTs = nowMs;
+              detectedBlurCrop = sampleVideoActiveContentCrop(video, blurProbeCanvas);
+            }
+            drawBlurredBackdropOnCanvas({
+              ctx,
+              source: video,
+              srcW: vw,
+              srcH: vh,
+              dstW: renderW,
+              dstH: renderH,
+              crop: detectedBlurCrop,
+              extraFilter: combinedFilter,
+              scratchCanvas: blurScratchCanvas,
+            });
+          }
+
+          ctx.save();
+          ctx.filter = combinedFilter;
+          const rad = ((videoEdit.rotation + videoEdit.straighten) * Math.PI) / 180;
+          const panPxX = (videoEdit.panX / 100) * renderW + (fx.translateX / 1080) * renderW;
+          const panPxY = (videoEdit.panY / 100) * renderH + (fx.translateY / 1080) * renderH;
+          ctx.translate(renderW / 2 + panPxX, renderH / 2 + panPxY);
+          if (rad !== 0) ctx.rotate(rad);
+          ctx.scale(
+            videoEdit.zoom * fx.scale * (videoEdit.flipH ? -1 : 1),
+            videoEdit.zoom * fx.scale * (videoEdit.flipV ? -1 : 1)
+          );
+
+          if (settings.fitMode === 'contain-blur') {
+            const fg = computeForegroundContainRect(vw, vh, renderW, renderH, detectedBlurCrop);
+            ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+            ctx.shadowBlur = 28 * (Math.min(renderW, renderH) / 1080);
+            ctx.drawImage(
+              video,
+              fg.sx,
+              fg.sy,
+              fg.sw,
+              fg.sh,
+              -fg.dw / 2,
+              -fg.dh / 2,
+              fg.dw,
+              fg.dh
+            );
+          } else {
+            const drawScale = Math.max(renderW / vw, renderH / vh);
+            const dw = vw * drawScale;
+            const dh = vh * drawScale;
+            ctx.drawImage(video, -dw / 2, -dh / 2, dw, dh);
+          }
+          ctx.restore();
+
+          if (
+            effectiveFilter.overlayColor &&
+            effectiveFilter.overlayOpacity &&
+            filterStrength > 0
+          ) {
+            ctx.save();
+            ctx.globalAlpha = effectiveFilter.overlayOpacity * filterStrength;
+            ctx.globalCompositeOperation = (effectiveFilter.overlayBlend ??
+              'soft-light') as GlobalCompositeOperation;
+            ctx.fillStyle = effectiveFilter.overlayColor;
+            ctx.fillRect(0, 0, renderW, renderH);
+            ctx.restore();
+          }
+
+          if (fx.flashAlpha > 0.01) {
+            ctx.save();
+            ctx.fillStyle = `rgba(255,255,255,${fx.flashAlpha})`;
+            ctx.fillRect(0, 0, renderW, renderH);
+            ctx.restore();
+          }
+
+          if (totalVignette > 0) {
+            const vigGrad = ctx.createRadialGradient(
+              renderW / 2,
+              renderH / 2,
+              Math.min(renderW, renderH) * 0.28,
+              renderW / 2,
+              renderH / 2,
+              Math.max(renderW, renderH) * 0.72
+            );
+            vigGrad.addColorStop(0, 'rgba(0,0,0,0)');
+            vigGrad.addColorStop(
+              1,
+              `rgba(0,0,0,${Math.min(0.85, (totalVignette / 100) * 0.85)})`
+            );
+            ctx.fillStyle = vigGrad;
+            ctx.fillRect(0, 0, renderW, renderH);
+          }
+
+          ctx.restore();
+
+          // Render Overlay Media Clips (Images / Secondary Videos)
+          for (const oClip of overlayMediaClips) {
+            if (timelineT < oClip.start - 0.02 || timelineT > oClip.end + 0.02) continue;
+            const el = overlayElements.get(oClip.id);
+            if (!el) continue;
+            if (el instanceof HTMLVideoElement) {
+              const targetSrcT = Math.max(0, oClip.sourceOffset + (timelineT - oClip.start));
+              if (Math.abs(el.currentTime - targetSrcT) > 0.3) {
+                try {
+                  el.currentTime = targetSrcT;
+                } catch {
+                  // Ignore seek errors
+                }
+              }
+              if (el.paused && el.readyState >= 2) {
+                void el.play().catch(() => {});
+              }
+            }
+            const ew = el instanceof HTMLVideoElement ? el.videoWidth || 640 : el.naturalWidth || 640;
+            const eh = el instanceof HTMLVideoElement ? el.videoHeight || 360 : el.naturalHeight || 360;
+            ctx.save();
+            ctx.globalAlpha = Math.max(0, Math.min(1, oClip.opacity));
+            if (oClip.fitMode === 'cover') {
+              const s = Math.max(renderW / ew, renderH / eh);
+              const dw = ew * s;
+              const dh = eh * s;
+              ctx.drawImage(el, (renderW - dw) / 2, (renderH - dh) / 2, dw, dh);
+            } else {
+              const box = computeOverlayPixelRect(
+                { ...oClip, naturalWidth: oClip.naturalWidth || ew, naturalHeight: oClip.naturalHeight || eh },
+                renderW,
+                renderH
+              );
+              const r = (oClip.borderRadius ?? 12) * (Math.min(renderW, renderH) / 1080);
+              roundRectPath(ctx, box.x, box.y, box.width, box.height, r);
+              ctx.clip();
+              const s = Math.max(box.width / ew, box.height / eh);
+              const dw = ew * s;
+              const dh = eh * s;
+              ctx.drawImage(el, box.x + (box.width - dw) / 2, box.y + (box.height - dh) / 2, dw, dh);
+            }
+            ctx.restore();
+          }
+
+          // Render custom Text Overlays
+          drawTextOverlaysOnCanvas(ctx, renderW, renderH, textOverlays, timelineT);
+
+          // Render Captions
+          if (settings.burnSubtitles) {
+            drawCaptionOnCanvas(
+              ctx,
+              renderW,
+              renderH,
+              segments,
+              timelineT,
+              style,
+              position,
+              overrides
+            );
+          }
+
+          // Render ClipStudio Watermark (when enabled)
+          drawWatermarkOnCanvas(ctx, renderW, renderH, watermark);
+
+          return timelineT;
+        };
 
         // Pause recorder during inter-clip seeks so audio & video never accumulate seek-lag drift
         if (recorderStarted && recorder.state === 'recording') {
@@ -1527,6 +1768,60 @@ export async function exportClipWithSubtitles(params: {
           setTimeout(resolve, 450);
         });
 
+        // Paint exact initial frame BEFORE decoder starts playing
+        paintSpanFrame(video.currentTime);
+
+        // Start playback & wait for the first LIVE decoded video frame so MediaRecorder
+        // clock starts in lockstep with real advancing frames (fixes audio-leads-video desync!)
+        const prePlayTime = video.currentTime;
+        await video.play();
+
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 260);
+          const videoWithRvfc = video as HTMLVideoElement & {
+            requestVideoFrameCallback?: (cb: () => void) => number;
+          };
+          if (typeof videoWithRvfc.requestVideoFrameCallback === 'function') {
+            videoWithRvfc.requestVideoFrameCallback(() => {
+              window.clearTimeout(timer);
+              finish();
+            });
+          } else {
+            const pollFrameAdvance = () => {
+              if (settled) return;
+              if (video.currentTime > prePlayTime + 0.004 || video.ended) {
+                window.clearTimeout(timer);
+                finish();
+                return;
+              }
+              requestAnimationFrame(pollFrameAdvance);
+            };
+            requestAnimationFrame(pollFrameAdvance);
+          }
+        });
+
+        // Record the exact live source time at which MediaRecorder begins capturing frames
+        const liveStartSrc = Math.max(
+          clip.sourceStart,
+          Math.min(clip.sourceEnd - 0.1, video.currentTime)
+        );
+        if (audioPlan.clips[currentAudioClipIdx]) {
+          audioPlan.clips[currentAudioClipIdx] = {
+            ...audioPlan.clips[currentAudioClipIdx],
+            sourceStart: Math.round(liveStartSrc * 1000) / 1000,
+          };
+        }
+
+        if (gainNode) gainNode.gain.value = clipGain;
+        video.volume = clipGain;
+        paintSpanFrame(video.currentTime);
+
         if (!recorderStarted) {
           recorder.start(200);
           recorderStarted = true;
@@ -1538,215 +1833,11 @@ export async function exportClipWithSubtitles(params: {
           }
         }
 
-        await video.play();
-
         await new Promise<void>((resolve) => {
           let rafId = 0;
           const drawFrame = () => {
             const srcT = video.currentTime;
-            const clipLocalTime = Math.max(0, (srcT - clip.sourceStart) / speed);
-            const timelineT = Math.min(totalTimelineDuration, span.timelineStart + clipLocalTime);
-
-            const fx = computeClipEffectStyle(clip.effect, clipLocalTime, span.duration);
-            const filterParts: string[] = [];
-            if (baseCssFilter !== 'none') filterParts.push(baseCssFilter);
-            if (fx.blurPx > 0.1) filterParts.push(`blur(${fx.blurPx}px)`);
-            if (Math.abs(fx.brightnessMult - 1) > 0.01) {
-              filterParts.push(`brightness(${fx.brightnessMult.toFixed(2)})`);
-            }
-            if (Math.abs(fx.saturateMult - 1) > 0.01) {
-              filterParts.push(`saturate(${fx.saturateMult.toFixed(2)})`);
-            }
-            if (Math.abs(fx.hueShiftDeg) > 0.5) {
-              filterParts.push(`hue-rotate(${Math.round(fx.hueShiftDeg)}deg)`);
-            }
-            const combinedFilter = filterParts.length > 0 ? filterParts.join(' ') : 'none';
-            const totalVignette = Math.min(
-              100,
-              videoEdit.vignette +
-                Math.round((effectiveFilter.vignette ?? 0) * filterStrength) +
-                fx.vignetteBoost
-            );
-
-            ctx.fillStyle = '#000000';
-            ctx.fillRect(0, 0, renderW, renderH);
-
-            const vw = video.videoWidth || 1280;
-            const vh = video.videoHeight || 720;
-
-            ctx.save();
-            const cropX = (videoEdit.cropLeft / 100) * renderW;
-            const cropY = (videoEdit.cropTop / 100) * renderH;
-            const cropW = Math.max(
-              2,
-              renderW - ((videoEdit.cropLeft + videoEdit.cropRight) / 100) * renderW
-            );
-            const cropH = Math.max(
-              2,
-              renderH - ((videoEdit.cropTop + videoEdit.cropBottom) / 100) * renderH
-            );
-            ctx.beginPath();
-            ctx.rect(cropX, cropY, cropW, cropH);
-            ctx.clip();
-
-            if (settings.fitMode === 'contain-blur') {
-              const nowMs = performance.now();
-              if (lastCropProbeTs === 0 || nowMs - lastCropProbeTs > 1500) {
-                lastCropProbeTs = nowMs;
-                detectedBlurCrop = sampleVideoActiveContentCrop(video, blurProbeCanvas);
-              }
-              drawBlurredBackdropOnCanvas({
-                ctx,
-                source: video,
-                srcW: vw,
-                srcH: vh,
-                dstW: renderW,
-                dstH: renderH,
-                crop: detectedBlurCrop,
-                extraFilter: combinedFilter,
-                scratchCanvas: blurScratchCanvas,
-              });
-            }
-
-            ctx.save();
-            ctx.filter = combinedFilter;
-            const rad = ((videoEdit.rotation + videoEdit.straighten) * Math.PI) / 180;
-            const panPxX = (videoEdit.panX / 100) * renderW + (fx.translateX / 1080) * renderW;
-            const panPxY = (videoEdit.panY / 100) * renderH + (fx.translateY / 1080) * renderH;
-            ctx.translate(renderW / 2 + panPxX, renderH / 2 + panPxY);
-            if (rad !== 0) ctx.rotate(rad);
-            ctx.scale(
-              videoEdit.zoom * fx.scale * (videoEdit.flipH ? -1 : 1),
-              videoEdit.zoom * fx.scale * (videoEdit.flipV ? -1 : 1)
-            );
-
-            if (settings.fitMode === 'contain-blur') {
-              const fg = computeForegroundContainRect(vw, vh, renderW, renderH, detectedBlurCrop);
-              ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
-              ctx.shadowBlur = 28 * (Math.min(renderW, renderH) / 1080);
-              ctx.drawImage(
-                video,
-                fg.sx,
-                fg.sy,
-                fg.sw,
-                fg.sh,
-                -fg.dw / 2,
-                -fg.dh / 2,
-                fg.dw,
-                fg.dh
-              );
-            } else {
-              const drawScale = Math.max(renderW / vw, renderH / vh);
-              const dw = vw * drawScale;
-              const dh = vh * drawScale;
-              ctx.drawImage(video, -dw / 2, -dh / 2, dw, dh);
-            }
-            ctx.restore();
-
-            if (
-              effectiveFilter.overlayColor &&
-              effectiveFilter.overlayOpacity &&
-              filterStrength > 0
-            ) {
-              ctx.save();
-              ctx.globalAlpha = effectiveFilter.overlayOpacity * filterStrength;
-              ctx.globalCompositeOperation = (effectiveFilter.overlayBlend ??
-                'soft-light') as GlobalCompositeOperation;
-              ctx.fillStyle = effectiveFilter.overlayColor;
-              ctx.fillRect(0, 0, renderW, renderH);
-              ctx.restore();
-            }
-
-            if (fx.flashAlpha > 0.01) {
-              ctx.save();
-              ctx.fillStyle = `rgba(255,255,255,${fx.flashAlpha})`;
-              ctx.fillRect(0, 0, renderW, renderH);
-              ctx.restore();
-            }
-
-            if (totalVignette > 0) {
-              const vigGrad = ctx.createRadialGradient(
-                renderW / 2,
-                renderH / 2,
-                Math.min(renderW, renderH) * 0.28,
-                renderW / 2,
-                renderH / 2,
-                Math.max(renderW, renderH) * 0.72
-              );
-              vigGrad.addColorStop(0, 'rgba(0,0,0,0)');
-              vigGrad.addColorStop(
-                1,
-                `rgba(0,0,0,${Math.min(0.85, (totalVignette / 100) * 0.85)})`
-              );
-              ctx.fillStyle = vigGrad;
-              ctx.fillRect(0, 0, renderW, renderH);
-            }
-
-            ctx.restore();
-
-            // Render Overlay Media Clips (Images / Secondary Videos)
-            for (const oClip of overlayMediaClips) {
-              if (timelineT < oClip.start - 0.02 || timelineT > oClip.end + 0.02) continue;
-              const el = overlayElements.get(oClip.id);
-              if (!el) continue;
-              if (el instanceof HTMLVideoElement) {
-                const targetSrcT = Math.max(0, oClip.sourceOffset + (timelineT - oClip.start));
-                if (Math.abs(el.currentTime - targetSrcT) > 0.3) {
-                  try {
-                    el.currentTime = targetSrcT;
-                  } catch {
-                    // Ignore seek errors
-                  }
-                }
-                if (el.paused && el.readyState >= 2) {
-                  void el.play().catch(() => {});
-                }
-              }
-              const ew = el instanceof HTMLVideoElement ? el.videoWidth || 640 : el.naturalWidth || 640;
-              const eh = el instanceof HTMLVideoElement ? el.videoHeight || 360 : el.naturalHeight || 360;
-              ctx.save();
-              ctx.globalAlpha = Math.max(0, Math.min(1, oClip.opacity));
-              if (oClip.fitMode === 'cover') {
-                const s = Math.max(renderW / ew, renderH / eh);
-                const dw = ew * s;
-                const dh = eh * s;
-                ctx.drawImage(el, (renderW - dw) / 2, (renderH - dh) / 2, dw, dh);
-              } else {
-                const box = computeOverlayPixelRect(
-                  { ...oClip, naturalWidth: oClip.naturalWidth || ew, naturalHeight: oClip.naturalHeight || eh },
-                  renderW,
-                  renderH
-                );
-                const r = (oClip.borderRadius ?? 12) * (Math.min(renderW, renderH) / 1080);
-                roundRectPath(ctx, box.x, box.y, box.width, box.height, r);
-                ctx.clip();
-                const s = Math.max(box.width / ew, box.height / eh);
-                const dw = ew * s;
-                const dh = eh * s;
-                ctx.drawImage(el, box.x + (box.width - dw) / 2, box.y + (box.height - dh) / 2, dw, dh);
-              }
-              ctx.restore();
-            }
-
-            // Render custom Text Overlays
-            drawTextOverlaysOnCanvas(ctx, renderW, renderH, textOverlays, timelineT);
-
-            // Render Captions
-            if (settings.burnSubtitles) {
-              drawCaptionOnCanvas(
-                ctx,
-                renderW,
-                renderH,
-                segments,
-                timelineT,
-                style,
-                position,
-                overrides
-              );
-            }
-
-            // Render ClipStudio Watermark (when enabled)
-            drawWatermarkOnCanvas(ctx, renderW, renderH, watermark);
+            const timelineT = paintSpanFrame(srcT);
 
             const pct = Math.min(68, Math.round(10 + (timelineT / totalTimelineDuration) * 58));
             onProgress({
@@ -1770,7 +1861,7 @@ export async function exportClipWithSubtitles(params: {
               resolve();
               return;
             }
-            if (srcT >= clip.sourceEnd - 0.03 || video.ended) {
+            if (srcT >= clip.sourceEnd - 0.01 || video.ended) {
               video.pause();
               cancelAnimationFrame(rafId);
               resolve();
@@ -1959,6 +2050,7 @@ export async function exportClipWithSubtitles(params: {
         }
       };
 
+      const finalAudioPlanHeader = encodeExportAudioPlanHeader(audioPlan);
       const startRes = await postJsonWithRetry<{
         jobId?: string;
         queueWaiting?: boolean;
@@ -1974,7 +2066,8 @@ export async function exportClipWithSubtitles(params: {
         {
           headers: {
             'Content-Type': 'application/octet-stream',
-            'X-Export-Audio-Plan': audioPlanHeader,
+            'X-Export-Audio-Plan': finalAudioPlanHeader,
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
           },
           body: new Uint8Array(0),
           maxRetries: 3,
@@ -2045,6 +2138,7 @@ export async function exportClipWithSubtitles(params: {
     maxRetries: 3,
     attemptTimeoutMs: 25_000,
     signal,
+    ...(authToken ? { headers: { Authorization: `Bearer ${authToken}` } } : {}),
     body: {
       async: true,
       videoId,
@@ -2053,6 +2147,8 @@ export async function exportClipWithSubtitles(params: {
       startTime,
       endTime,
       timelineClips: audioPlan.clips,
+      audioTracks: sanitizedAudioTracks,
+      outroSoundDurationSec: outroSoundSec,
       masterSpeed: audioPlan.masterSpeed,
       masterVolume: audioPlan.masterVolume,
       platform: settings.platform,

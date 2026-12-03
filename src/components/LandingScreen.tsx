@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ArrowLeft, Check, Link2, LogOut, Upload, X } from 'lucide-react';
+import { ArrowLeft, Check, Copy, LifeBuoy, Link2, LogOut, Shield, Upload, X } from 'lucide-react';
 import type { AuthUser, QueueStatusInfo, VideoSource } from '../types/studio';
 import { extractYouTubeId, formatTimecode } from '../utils/youtube';
 import { ClipStudioLogo } from './ClipStudioLogo';
@@ -26,6 +26,8 @@ interface LandingScreenProps {
   onRequireAuth?: (action: PendingAuthAction) => boolean;
   onBackHome?: () => void;
   onSignOut?: () => void;
+  onOpenSupport?: () => void;
+  onOpenAdmin?: () => void;
   autoOpenFilePickerSignal?: number;
 }
 
@@ -49,6 +51,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   onRequireAuth,
   onBackHome,
   onSignOut,
+  onOpenSupport,
+  onOpenAdmin,
   autoOpenFilePickerSignal = 0,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -57,6 +61,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   const [urlDraft, setUrlDraft] = useState('');
   const [ytValidationError, setYtValidationError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [copiedAccountId, setCopiedAccountId] = useState(false);
 
   // If user just completed authentication after clicking "Upload video", re-open file picker cleanly
   React.useEffect(() => {
@@ -154,7 +159,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       }`}
     >
       {/* Subtle Top Bar on Idle Screen */}
-      {phase === 'idle' && (onBackHome || authUser) && (
+      {phase === 'idle' && (onBackHome || authUser || onOpenSupport) && (
         <div className="absolute top-0 inset-x-0 h-14 px-5 sm:px-8 flex items-center justify-between">
           {onBackHome ? (
             <button
@@ -169,23 +174,69 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
             <span />
           )}
 
-          {authUser && (
-            <div className="flex items-center gap-2.5 text-xs text-[#6E6E73]">
-              <span className="font-medium text-[#1D1D1F] max-w-[150px] truncate">
-                {authUser.name}
-              </span>
-              {onSignOut && (
+          <div className="flex items-center gap-2 text-xs text-[#6E6E73]">
+            {onOpenSupport && (
+              <button
+                type="button"
+                onClick={onOpenSupport}
+                className="inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#1D1D1F] hover:border-[#0071E3] cursor-pointer"
+              >
+                <LifeBuoy className="w-3 h-3 text-[#0071E3]" />
+                <span>Support</span>
+              </button>
+            )}
+
+            {authUser && (
+              <>
                 <button
                   type="button"
-                  onClick={onSignOut}
-                  className="inline-flex items-center gap-1 text-[#6E6E73] hover:text-[#1D1D1F] transition-colors cursor-pointer"
-                  title="Sign out"
+                  data-testid="landing-account-id-badge"
+                  onClick={() => {
+                    try {
+                      void navigator.clipboard?.writeText(authUser.id);
+                      setCopiedAccountId(true);
+                      window.setTimeout(() => setCopiedAccountId(false), 1400);
+                    } catch {
+                      // Ignore
+                    }
+                  }}
+                  title="Copy your Account ID"
+                  className="inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2 py-1 font-mono-tabular text-[11px] font-semibold text-[#1D1D1F] hover:border-[#0071E3] cursor-pointer"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
+                  <span>ID: {authUser.id}</span>
+                  {copiedAccountId ? (
+                    <Check className="w-3 h-3 text-[#248A3D]" />
+                  ) : (
+                    <Copy className="w-3 h-3 text-[#6E6E73]" />
+                  )}
                 </button>
-              )}
-            </div>
-          )}
+                <span className="hidden sm:inline font-medium text-[#1D1D1F] max-w-[130px] truncate">
+                  {authUser.name}
+                </span>
+                {authUser.role === 'admin' && onOpenAdmin && (
+                  <button
+                    type="button"
+                    data-testid="landing-admin-btn"
+                    onClick={onOpenAdmin}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#0071E3]/30 bg-[#0071E3]/10 px-2 py-1 text-[11px] font-semibold text-[#0071E3] hover:bg-[#0071E3]/15 cursor-pointer"
+                  >
+                    <Shield className="w-3 h-3" />
+                    <span>Admin</span>
+                  </button>
+                )}
+                {onSignOut && (
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    className="inline-flex items-center gap-1 text-[#6E6E73] hover:text-[#1D1D1F] transition-colors cursor-pointer"
+                    title="Sign out"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
       )}
 

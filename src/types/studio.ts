@@ -113,6 +113,10 @@ export interface AuthUser {
   name: string;
   email: string;
   createdAt: number;
+  role?: 'user' | 'admin';
+  lastActiveAt?: number;
+  uploadsCount?: number;
+  exportsCount?: number;
 }
 
 export interface QueueStatusInfo {
@@ -443,3 +447,116 @@ export interface SampleClip {
   description: string;
   language: string;
 }
+
+export type AudioLibraryKind = 'music' | 'sfx';
+
+export interface AudioLibraryItem {
+  id: string;
+  title: string;
+  kind: AudioLibraryKind;
+  genre: string;
+  bpm?: number;
+  durationSec: number;
+  description: string;
+  defaultVolume: number; // 0 to 150
+  url: string;
+}
+
+export interface TimelineAudioClip {
+  id: string;
+  sourceId: string; // 'lib:<id>' for built-in library or 'media:<uploadAudioId>'
+  kind: AudioLibraryKind | 'custom';
+  title: string;
+  genre?: string;
+  url: string;
+  start: number; // timeline start seconds
+  end: number; // timeline end seconds
+  sourceOffset: number; // offset within audio source
+  sourceDuration: number; // total available audio duration
+  volume: number; // 0 to 150 (%)
+  muted: boolean;
+  loop: boolean;
+  fadeInSec: number; // 0 to 4
+  fadeOutSec: number; // 0 to 4
+}
+
+export type SupportTicketStatus = 'open' | 'answered' | 'closed';
+export type SupportTicketCategory = 'bug' | 'billing' | 'feature' | 'account' | 'other';
+
+export interface SupportTicketMessage {
+  id: string;
+  senderRole: 'user' | 'admin';
+  senderName: string;
+  body: string;
+  createdAt: number;
+}
+
+export interface SupportTicket {
+  id: string;
+  userId?: string;
+  name: string;
+  email: string;
+  category: SupportTicketCategory;
+  subject: string;
+  status: SupportTicketStatus;
+  createdAt: number;
+  updatedAt: number;
+  messages: SupportTicketMessage[];
+}
+
+export interface AdminUserRow {
+  id: string;
+  name: string;
+  email: string;
+  role: 'user' | 'admin';
+  createdAt: number;
+  lastActiveAt: number;
+  uploadsCount: number;
+  exportsCount: number;
+}
+
+export interface AdminVisitorEntry {
+  visitorHash: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  visitsCount: number;
+  lastPath: string;
+  deviceLabel: string;
+  countryOrTz?: string;
+}
+
+export interface AdminDailyStat {
+  date: string; // YYYY-MM-DD
+  uniqueVisitors: number;
+  pageViews: number;
+  uploads: number;
+  exports: number;
+}
+
+export interface AdminOverviewData {
+  stats: {
+    totalUsers: number;
+    adminUsers: number;
+    totalUniqueVisitors: number;
+    totalPageViews: number;
+    activeVisitors24h: number;
+    totalUploads: number;
+    totalExports: number;
+    totalYtSyncs: number;
+    openTickets: number;
+    totalTickets: number;
+  };
+  system: {
+    uptimeSec: number;
+    memoryUsedMb: number;
+    memoryTotalMb: number;
+    cpuLoad1m: number;
+    queueActive: number;
+    queuePending: number;
+    ytAuthConnected: boolean;
+    ytAuthMethod: string;
+  };
+  daily: AdminDailyStat[];
+  recentVisitors: AdminVisitorEntry[];
+}
+

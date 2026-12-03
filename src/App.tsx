@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download } from 'lucide-react';
+import { AdminDashboard } from './components/AdminDashboard';
+import {
+  AudioLibraryPanel,
+  type CustomAudioAsset,
+} from './components/AudioLibraryPanel';
 import { AuthScreen } from './components/AuthScreen';
 import { CaptionsHubPanel, type CaptionsSubTab } from './components/CaptionsHubPanel';
 import { ClipStudioLogo } from './components/ClipStudioLogo';
@@ -11,6 +16,7 @@ import { LandingScreen, type PendingAuthAction } from './components/LandingScree
 import { MediaLibraryPanel } from './components/MediaLibraryPanel';
 import { PlayerFramePicker } from './components/PlayerFramePicker';
 import { PlayerStage } from './components/PlayerStage';
+import { SupportModal } from './components/SupportModal';
 import { TextOverlayPanel } from './components/TextOverlayPanel';
 import { TimelineTrackWorkspace } from './components/TimelineTrackWorkspace';
 import { VideoEditPanel } from './components/VideoEditPanel';
@@ -25,6 +31,7 @@ import { CAPTION_STYLES, getStylePresetById } from './data/captionStyles';
 import { createDefaultTextOverlay } from './data/textOverlays';
 import { DEFAULT_VIDEO_EDIT, getVideoFilterById } from './data/videoFilters';
 import type {
+  AudioLibraryItem,
   AuthUser,
   CaptionOverrides,
   CaptionPosition,
@@ -38,6 +45,7 @@ import type {
   SampleClip,
   TextOverlayItem,
   TimeRange,
+  TimelineAudioClip,
   VideoEditSettings,
   VideoSource,
   VideoTimelineClip,
@@ -71,7 +79,15 @@ import {
   extractYouTubeId,
 } from './utils/youtube';
 
-type StudioPhase = 'home' | 'auth' | 'landing' | 'yt-capture' | 'uploading' | 'ready' | 'studio';
+type StudioPhase =
+  | 'home'
+  | 'auth'
+  | 'admin'
+  | 'landing'
+  | 'yt-capture'
+  | 'uploading'
+  | 'ready'
+  | 'studio';
 
 const GROQ_KEY_STORAGE_KEY = 'klipstudio_groq_api_key';
 
@@ -125,6 +141,7 @@ export default function App() {
   const [authReturnPhase, setAuthReturnPhase] = useState<'home' | 'landing'>('home');
   const [pendingAuthAction, setPendingAuthAction] = useState<PendingAuthAction | null>(null);
   const [autoOpenFilePickerSignal, setAutoOpenFilePickerSignal] = useState(0);
+  const [supportOpen, setSupportOpen] = useState(false);
 
   const [samples, setSamples] = useState<SampleClip[]>([]);
   const [source, setSource] = useState<VideoSource | null>(null);
@@ -225,6 +242,16 @@ export default function App() {
   const [mediaUploading, setMediaUploading] = useState(false);
   const [mediaUploadLabel, setMediaUploadLabel] = useState<string | null>(null);
   const [mediaUploadError, setMediaUploadError] = useState<string | null>(null);
+
+  // Audio Library, Custom Imported Audio & Timeline Audio Track
+  const [audioLibraryItems, setAudioLibraryItems] = useState<AudioLibraryItem[]>([]);
+  const [audioLibraryLoading, setAudioLibraryLoading] = useState(false);
+  const [audioLibraryError, setAudioLibraryError] = useState<string | null>(null);
+  const [customAudioAssets, setCustomAudioAssets] = useState<CustomAudioAsset[]>([]);
+  const [audioClips, setAudioClips] = useState<TimelineAudioClip[]>([]);
+  const [selectedAudioClipId, setSelectedAudioClipId] = useState<string | null>(null);
+  const [audioUploading, setAudioUploading] = useState(false);
+  const [audioUploadError, setAudioUploadError] = useState<string | null>(null);
 
   // Automatic Movable/Resizable/Deletable ClipStudio Watermark
   const [watermark, setWatermark] = useState<WatermarkSettings>(DEFAULT_WATERMARK);
@@ -346,6 +373,9 @@ export default function App() {
     setOverlayMediaClips([]);
     setSelectedOverlayMediaId(null);
     setMediaUploadError(null);
+    setAudioClips([]);
+    setSelectedAudioClipId(null);
+    setAudioUploadError(null);
     setWatermark(DEFAULT_WATERMARK);
     setWatermarkSelected(false);
     setCaptionSelected(false);
@@ -365,6 +395,79 @@ export default function App() {
     setFilterScope('all');
     setActiveDockTab('timeline');
   }, []);
+
+  const loadAudioLibrary = useCallback(async () => {
+    setAudioLibraryLoading(true);
+    setAudioLibraryError(null);
+    try {
+      const res = await fetch('/api/audio/library');
+      const data = (await res.json()) as { items?: AudioLibraryItem[]; error?: string };
+      if (!res.ok || !data.items) {
+        throw new Error(data.error || 'Could not load audio library.');
+      }
+      setAudioLibraryItems(data.items);
+    } catch (err) {
+      setAudioLibraryError(err instanceof Error ? err.message : 'Failed to load audio library.');
+    } finally {
+      setAudioLibraryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (studioPhase === 'studio' && audioLibraryItems.length === 0 && !audioLibraryLoading) {
+      void loadAudioLibrary();
+    }
+  }, [studioPhase, audioLibraryItems.length, audioLibraryLoading, loadAudioLibrary]);
+
+  // Lightweight privacy-respecting page visit tracking + optional role sync when terminal /setadmin promotes an active user
+  useEffect(() => {
+    const tz =
+      typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined;
+    void fetch('/api/analytics/visit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({
+        path: `/${studioPhase}`,
+        timezone: tz,
+        incrementPageView: true,
+      }),
+      keepalive: true,
+    }).catch(() => {});
+
+    if (!authToken || (studioPhase !== 'home' && studioPhase !== 'landing' && studioPhase !== 'admin')) {
+      return;
+    }
+
+    let active = true;
+    const refreshMe = () => {
+      void fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { user?: AuthUser } | null) => {
+          if (active && data?.user) {
+            setAuthUser((prev) =>
+              prev && prev.id === data.user!.id && prev.role === data.user!.role ? prev : data.user!
+            );
+          }
+        })
+        .catch(() => {});
+    };
+
+    refreshMe();
+    const timer = window.setInterval(refreshMe, 4000);
+    window.addEventListener('focus', refreshMe);
+    document.addEventListener('visibilitychange', refreshMe);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshMe);
+      document.removeEventListener('visibilitychange', refreshMe);
+    };
+  }, [studioPhase, authToken]);
 
   useEffect(() => {
     let cancelled = false;
@@ -650,7 +753,10 @@ export default function App() {
 
       const completeRes = await fetch('/api/upload/complete?async=1', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         signal,
         body: JSON.stringify({
           uploadId,
@@ -1172,6 +1278,104 @@ export default function App() {
     setOverlayMediaClips((prev) => prev.filter((c) => c.assetId !== assetId));
   }, []);
 
+  // Audio Library, Custom Audio Upload & Audio Timeline Actions
+  const handleAddAudioSource = useCallback(
+    (
+      opts: {
+        sourceId: string;
+        kind: 'music' | 'sfx' | 'custom';
+        title: string;
+        genre?: string;
+        url: string;
+        durationSec: number;
+        defaultVolume?: number;
+      },
+      mode: 'at-playhead' | 'full'
+    ) => {
+      const safeTotal = Math.max(0.5, totalTimelineDuration);
+      const start = mode === 'full' ? 0 : Math.min(Math.max(0, currentTime), Math.max(0, safeTotal - 0.3));
+      const desiredLen =
+        mode === 'full'
+          ? safeTotal
+          : opts.kind === 'sfx'
+          ? Math.min(Math.max(0.5, opts.durationSec), safeTotal - start)
+          : Math.min(Math.max(1.5, opts.durationSec), safeTotal - start);
+      const end = Math.round(Math.min(safeTotal, start + desiredLen) * 100) / 100;
+      const shouldLoop = mode === 'full' && opts.kind !== 'sfx' && end - start > opts.durationSec;
+      const newClip: TimelineAudioClip = {
+        id: `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        sourceId: opts.sourceId,
+        kind: opts.kind,
+        title: opts.title,
+        genre: opts.genre,
+        url: opts.url,
+        start: Math.round(start * 100) / 100,
+        end: Math.max(Math.round((start + 0.3) * 100) / 100, end),
+        sourceOffset: 0,
+        sourceDuration: opts.durationSec,
+        volume: opts.defaultVolume ?? (opts.kind === 'sfx' ? 85 : 55),
+        muted: false,
+        loop: shouldLoop,
+        fadeInSec: opts.kind === 'sfx' ? 0 : 0.4,
+        fadeOutSec: opts.kind === 'sfx' ? 0 : 0.6,
+      };
+      setAudioClips((prev) => [...prev, newClip]);
+      setSelectedAudioClipId(newClip.id);
+    },
+    [currentTime, totalTimelineDuration]
+  );
+
+  const handleUploadCustomAudio = useCallback(
+    async (file: File) => {
+      setAudioUploading(true);
+      setAudioUploadError(null);
+      try {
+        const buf = await file.arrayBuffer();
+        const res = await fetch('/api/upload-audio', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Filename': encodeURIComponent(file.name || 'audio.mp3'),
+          },
+          body: buf,
+        });
+        const data = await safeJson<{ asset?: CustomAudioAsset; error?: string }>(res);
+        if (!res.ok || !data.asset) {
+          throw new Error(data.error || 'Could not import audio file.');
+        }
+        setCustomAudioAssets((prev) => [data.asset!, ...prev]);
+        handleAddAudioSource(
+          {
+            sourceId: data.asset.sourceId,
+            kind: 'custom',
+            title: data.asset.title,
+            url: data.asset.url,
+            durationSec: data.asset.duration,
+            defaultVolume: 65,
+          },
+          'at-playhead'
+        );
+      } catch (err) {
+        setAudioUploadError(err instanceof Error ? err.message : 'Failed to import audio.');
+      } finally {
+        setAudioUploading(false);
+      }
+    },
+    [handleAddAudioSource]
+  );
+
+  const handleUpdateAudioClip = useCallback((id: string, patch: Partial<TimelineAudioClip>) => {
+    setAudioClips((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  }, []);
+
+  const handleDeleteAudioClip = useCallback((id: string) => {
+    setAudioClips((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      setSelectedAudioClipId((curr) => (curr === id ? next[0]?.id ?? null : curr));
+      return next;
+    });
+  }, []);
+
   // Multi-clip Timeline Actions
   const handleSplitAtPlayhead = useCallback(() => {
     const splitTime =
@@ -1568,6 +1772,7 @@ export default function App() {
         endTime: timeRange.end,
         timelineClips,
         overlayMediaClips,
+        audioClips,
         textOverlays,
         watermark,
         segments,
@@ -1578,6 +1783,7 @@ export default function App() {
         videoEdit,
         videoFilter: activeFilter,
         filterIntensity,
+        authToken,
         onProgress: setExportProgress,
         signal: controller.signal,
         onServerJobUpdate: (info) => {
@@ -1799,16 +2005,41 @@ export default function App() {
   // Phase 0: Modern Minimal Multi-Hero Home Page
   if (studioPhase === 'home') {
     return (
-      <HomeLandingPage
-        onCreateClip={() => setStudioPhase('landing')}
-        onOpenAuth={(mode) => {
-          setPendingAuthAction(null);
-          setAuthMode(mode);
-          setAuthReturnPhase('home');
-          setStudioPhase('auth');
-        }}
+      <>
+        <HomeLandingPage
+          onCreateClip={() => setStudioPhase('landing')}
+          onOpenAuth={(mode) => {
+            setPendingAuthAction(null);
+            setAuthMode(mode);
+            setAuthReturnPhase('home');
+            setStudioPhase('auth');
+          }}
+          authUser={authUser}
+          onSignOut={handleSignOut}
+          onOpenSupport={() => setSupportOpen(true)}
+          onOpenAdmin={authUser?.role === 'admin' ? () => setStudioPhase('admin') : undefined}
+        />
+        <SupportModal
+          open={supportOpen}
+          onClose={() => setSupportOpen(false)}
+          authUser={authUser}
+          authToken={authToken}
+        />
+      </>
+    );
+  }
+
+  // Phase 0a: Administrator Dashboard (strictly gated to role === 'admin')
+  if (studioPhase === 'admin' && authUser?.role === 'admin' && authToken) {
+    return (
+      <AdminDashboard
         authUser={authUser}
-        onSignOut={handleSignOut}
+        authToken={authToken}
+        onBackHome={() => setStudioPhase('home')}
+        onSignOut={() => {
+          handleSignOut();
+          setStudioPhase('home');
+        }}
       />
     );
   }
@@ -1885,6 +2116,8 @@ export default function App() {
           onRequireAuth={handleRequireAuthForAction}
           onBackHome={() => setStudioPhase('home')}
           onSignOut={handleSignOut}
+          onOpenSupport={() => setSupportOpen(true)}
+          onOpenAdmin={authUser?.role === 'admin' ? () => setStudioPhase('admin') : undefined}
           autoOpenFilePickerSignal={autoOpenFilePickerSignal}
         />
         <YouTubeAudioSyncModal
@@ -1900,6 +2133,12 @@ export default function App() {
             if (ok) setYtSyncModalOpen(false);
           }}
           onConnected={() => syncYouTubeAudioForTarget(readySource)}
+        />
+        <SupportModal
+          open={supportOpen}
+          onClose={() => setSupportOpen(false)}
+          authUser={authUser}
+          authToken={authToken}
         />
       </>
     );
@@ -2022,6 +2261,7 @@ export default function App() {
           onChangeCaptionFontScale={(nextScale) =>
             setOverrides((prev) => ({ ...prev, fontSizeScale: nextScale }))
           }
+          audioClips={audioClips}
         />
       </div>
 
@@ -2086,6 +2326,12 @@ export default function App() {
             onSelectOverlayMedia={setSelectedOverlayMediaId}
             onUpdateOverlayMedia={handleUpdateOverlayMedia}
             onDeleteOverlayMedia={handleDeleteOverlayMedia}
+            audioClips={audioClips}
+            selectedAudioClipId={selectedAudioClipId}
+            onSelectAudioClip={setSelectedAudioClipId}
+            onUpdateAudioClip={handleUpdateAudioClip}
+            onDeleteAudioClip={handleDeleteAudioClip}
+            onOpenAudioLibrary={() => setActiveDockTab('audio')}
           />
         )}
 
@@ -2105,6 +2351,55 @@ export default function App() {
               onUpdateOverlay={handleUpdateOverlayMedia}
               onDeleteOverlay={handleDeleteOverlayMedia}
               onRemoveAsset={handleRemoveProjectAsset}
+            />
+          </div>
+        )}
+
+        {activeDockTab === 'audio' && (
+          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
+            <AudioLibraryPanel
+              libraryItems={audioLibraryItems}
+              libraryLoading={audioLibraryLoading}
+              libraryError={audioLibraryError}
+              onRetryLoadLibrary={() => void loadAudioLibrary()}
+              customAudioAssets={customAudioAssets}
+              uploading={audioUploading}
+              uploadError={audioUploadError}
+              onUploadAudioFile={handleUploadCustomAudio}
+              audioClips={audioClips}
+              selectedAudioClipId={selectedAudioClipId}
+              totalDuration={totalTimelineDuration}
+              currentTime={currentTime}
+              onSelectAudioClip={setSelectedAudioClipId}
+              onAddLibraryTrack={(item, mode) =>
+                handleAddAudioSource(
+                  {
+                    sourceId: `lib:${item.id}`,
+                    kind: item.kind,
+                    title: item.title,
+                    genre: item.genre,
+                    url: item.url,
+                    durationSec: item.durationSec,
+                    defaultVolume: item.defaultVolume,
+                  },
+                  mode
+                )
+              }
+              onAddCustomAudio={(asset, mode) =>
+                handleAddAudioSource(
+                  {
+                    sourceId: asset.sourceId,
+                    kind: 'custom',
+                    title: asset.title,
+                    url: asset.url,
+                    durationSec: asset.duration,
+                    defaultVolume: 65,
+                  },
+                  mode
+                )
+              }
+              onUpdateAudioClip={handleUpdateAudioClip}
+              onDeleteAudioClip={handleDeleteAudioClip}
             />
           </div>
         )}
@@ -2211,6 +2506,7 @@ export default function App() {
         onChangeSettings={setExportSettings}
         canExportVideo={Boolean(source.streamUrl && !source.embedOnly)}
         hasSourceAudio={source.hasAudio !== false}
+        extraAudioCount={audioClips.filter((c) => !c.muted).length}
         hasCaptions={segments.length > 0}
         exporting={exporting}
         progress={exportProgress}
