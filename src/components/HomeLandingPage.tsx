@@ -1,20 +1,16 @@
 import React, { useState } from 'react';
 import {
   ArrowRight,
-  Check,
   ChevronDown,
-  Copy,
   Layers,
-  LifeBuoy,
-  LogOut,
   Scissors,
-  Shield,
   SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
 import { ClipStudioLogo } from './ClipStudioLogo';
 import { HeroAnimatedLogo } from './HeroAnimatedLogo';
+import { RightMenuDrawer, TopMenuTriggerButton } from './RightMenuDrawer';
 import type { AuthUser } from '../types/studio';
 import verticalFramingImg from '../assets/images/landing_vertical_framing_1796235513233.jpg';
 import creatorStudioImg from '../assets/images/landing_creator_studio_1796235512515.jpg';
@@ -61,22 +57,11 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
 }) => {
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [showTermsModal, setShowTermsModal] = useState(false);
-  const [copiedId, setCopiedId] = useState(false);
-
-  const handleCopyId = () => {
-    if (!authUser) return;
-    try {
-      void navigator.clipboard?.writeText(authUser.id);
-      setCopiedId(true);
-      window.setTimeout(() => setCopiedId(false), 1500);
-    } catch {
-      // Ignore
-    }
-  };
+  const [menuOpen, setMenuOpen] = useState(false);
 
   return (
     <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] flex flex-col">
-      {/* Minimal 3-Zone Top Navigation Bar */}
+      {/* Ultra-Clean Top Navigation Bar: Logo Left, Feature Anchors Center, Single CSS Menu Icon Top-Right */}
       <header className="sticky top-0 z-40 h-16 bg-[#F5F5F7]/85 backdrop-blur-xl border-b border-black/[0.06]">
         <div className="max-w-6xl mx-auto h-full px-5 sm:px-8 flex items-center justify-between gap-4">
           <button
@@ -103,88 +88,30 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
             <a href="#faq" className="hover:text-[#1D1D1F] transition-colors">
               FAQ
             </a>
-            <button
-              type="button"
-              data-testid="home-nav-support-btn"
-              onClick={onOpenSupport}
-              className="inline-flex items-center gap-1.5 text-[#1D1D1F] hover:text-[#0071E3] transition-colors cursor-pointer"
-            >
-              <LifeBuoy className="w-3.5 h-3.5 text-[#0071E3]" />
-              <span>Support</span>
-            </button>
           </nav>
 
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={onOpenSupport}
-              aria-label="Open Support"
-              className="md:hidden inline-flex h-8 items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 text-[12px] font-semibold text-[#1D1D1F] cursor-pointer"
-            >
-              <LifeBuoy className="w-3.5 h-3.5 text-[#0071E3]" />
-              <span>Support</span>
-            </button>
-
-            {authUser ? (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="home-account-id-badge"
-                  onClick={handleCopyId}
-                  title="Copy your Account ID"
-                  className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2 py-1 font-mono-tabular text-[11px] font-semibold text-[#1D1D1F] hover:border-[#0071E3] cursor-pointer"
-                >
-                  <span>{authUser.id}</span>
-                  {copiedId ? (
-                    <Check className="w-3 h-3 text-[#248A3D]" />
-                  ) : (
-                    <Copy className="w-3 h-3 text-[#6E6E73]" />
-                  )}
-                </button>
-                <span className="hidden lg:inline text-[13px] font-medium text-[#6E6E73] max-w-[120px] truncate">
-                  {authUser.name}
-                </span>
-                {authUser.role === 'admin' && onOpenAdmin && (
-                  <button
-                    type="button"
-                    data-testid="home-admin-btn"
-                    onClick={onOpenAdmin}
-                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#0071E3]/30 bg-[#0071E3]/10 px-2.5 text-[12px] font-semibold text-[#0071E3] hover:bg-[#0071E3]/15 cursor-pointer"
-                  >
-                    <Shield className="w-3.5 h-3.5" />
-                    <span>Admin</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={onSignOut}
-                  className="text-[12.5px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] inline-flex items-center gap-1 transition-colors cursor-pointer"
-                  title="Sign out"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Sign out</span>
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onOpenAuth('login')}
-                className="text-[13.5px] font-medium text-[#1D1D1F] hover:text-[#0071E3] transition-colors px-2 py-1 cursor-pointer"
-              >
-                Sign in
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onCreateClip}
-              className="h-9 px-4 rounded-lg bg-[#1D1D1F] hover:bg-[#323236] text-white text-[13px] font-semibold tracking-tight transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              Create clip
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
+          <div className="flex items-center">
+            <TopMenuTriggerButton
+              onClick={() => setMenuOpen(true)}
+              authUser={authUser}
+              testId="top-menu-drawer-btn"
+            />
           </div>
         </div>
       </header>
+
+      <RightMenuDrawer
+        open={menuOpen}
+        onClose={() => setMenuOpen(false)}
+        authUser={authUser}
+        onOpenAuth={onOpenAuth}
+        onSignOut={onSignOut}
+        onOpenSupport={onOpenSupport}
+        onOpenAdmin={onOpenAdmin}
+        onCreateClip={onCreateClip}
+        onOpenTerms={() => setShowTermsModal(true)}
+        variant="home"
+      />
 
       <main className="flex-1">
         {/* HERO 1: Large Animated Video-Mask Logo (Left) + Stacked "All in one" Slogan (Right) + Single Create Clip CTA */}

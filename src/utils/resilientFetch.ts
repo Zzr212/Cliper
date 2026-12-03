@@ -263,162 +263,415 @@ export interface DownloadUrlToFileOptions {
   headers?: Record<string, string>;
   outPath: string;
   maxBytes?: number;
+  /**
+   * When true, stopping once `maxBytes` have been downloaded is treated as a successful
+   * prefix download rather than an overflow failure (ideal for slicing the first N minutes of a long stream).
+   */
+  stopAtMaxBytes?: boolean;
+  /**
+   * Size of each bounded HTTP Range request chunk (default 1.5 MB) to bypass YouTube CDN
+   * throttling on open-ended GET streams (> 256 KB). Set to 0 to disable chunked Range fetching.
+   */
+  chunkBytes?: number;
   timeoutMs?: number;
   maxRedirects?: number;
   signal?: AbortSignal;
 }
 
+export function parseByteRangeRequest(
+  rangeHeader?: string
+): { start: number; end: number | null } | null {
+  if (!rangeHeader) return null;
+  const m = rangeHeader.trim().match(/^bytes=(\d+)-(\d*)$/i);
+  if (!m) return null;
+  const start = Number.parseInt(m[1], 10);
+  const end = m[2] ? Number.parseInt(m[2], 10) : null;
+  if (!Number.isFinite(start) || start < 0) return null;
+  if (end !== null && (!Number.isFinite(end) || end < start)) return null;
+  return { start, end };
+}
+
+export function parseContentRangeHeader(
+  contentRange?: string | string[]
+): { start: number; end: number; total: number | null } | null {
+  const raw = Array.isArray(contentRange) ? contentRange[0] : contentRange;
+  if (!raw) return null;
+  const m = raw.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+  if (!m) return null;
+  const start = Number.parseInt(m[1], 10);
+  const end = Number.parseInt(m[2], 10);
+  const total = m[3] === '*' ? null : Number.parseInt(m[3], 10);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return {
+    start,
+    end,
+    total: total !== null && Number.isFinite(total) && total > 0 ? total : null,
+  };
+}
+
 /**
  * Streams a remote URL straight to disk over forced IPv4 with a 512 KB header limit,
- * keeping RAM usage flat on 1 GB VPS servers and bypassing FFmpeg IPv6 stalls.
+ * using bounded 1.5 MB Range chunks by default so `googlevideo.com` never throttles
+ * 1–3 minute audio downloads after the initial 256 KB burst.
  */
 export async function downloadUrlToFileIpv4(
   url: string,
-  opts: DownloadUrlToFileOptions,
-  redirectCount = 0
+  opts: DownloadUrlToFileOptions
 ): Promise<{ ok: boolean; bytes: number; status: number }> {
   if (opts.signal?.aborted) {
     return { ok: false, bytes: 0, status: 499 };
   }
-  const maxBytes = opts.maxBytes ?? 35 * 1024 * 1024;
-  const timeoutMs = opts.timeoutMs ?? 20000;
+  const maxBytes = opts.maxBytes ?? 45 * 1024 * 1024;
+  const stopAtMaxBytes = Boolean(opts.stopAtMaxBytes);
+  const chunkBytes = opts.chunkBytes ?? 1536 * 1024;
+  const timeoutMs = opts.timeoutMs ?? 24000;
   const maxRedirects = opts.maxRedirects ?? 5;
-  const parsedUrl = new URL(url);
-  const transport = parsedUrl.protocol === 'http:' ? http : https;
+  const startedAt = Date.now();
 
-  return await new Promise<{ ok: boolean; bytes: number; status: number }>((resolve) => {
-    let settled = false;
-    let wallTimer: ReturnType<typeof setTimeout> | null = null;
-    let onAbort: (() => void) | null = null;
-    const finish = (result: { ok: boolean; bytes: number; status: number }) => {
-      if (settled) return;
-      settled = true;
-      if (wallTimer) {
-        clearTimeout(wallTimer);
-        wallTimer = null;
-      }
-      if (onAbort && opts.signal) {
-        opts.signal.removeEventListener('abort', onAbort);
-      }
-      resolve(result);
-    };
+  const cleanupFile = () => {
+    try {
+      if (fs.existsSync(opts.outPath)) fs.unlinkSync(opts.outPath);
+    } catch {
+      // Ignore cleanup failure
+    }
+  };
 
-    const cleanupFile = () => {
-      try {
-        if (fs.existsSync(opts.outPath)) fs.unlinkSync(opts.outPath);
-      } catch {
-        // Ignore cleanup failure
-      }
-    };
+  cleanupFile();
 
-    const req = transport.request(
-      parsedUrl,
-      {
-        method: 'GET',
-        headers: {
-          Connection: 'close',
-          ...(opts.headers ?? {}),
-        },
-        family: 4,
-        timeout: timeoutMs,
-        maxHeaderSize: DEFAULT_MAX_HEADER_SIZE,
-      },
-      (res) => {
-        const status = res.statusCode || 500;
-        const location = res.headers.location;
-        if (
-          location &&
-          redirectCount < maxRedirects &&
-          (status === 301 ||
-            status === 302 ||
-            status === 303 ||
-            status === 307 ||
-            status === 308)
-        ) {
-          res.resume();
-          if (wallTimer) {
-            clearTimeout(wallTimer);
-            wallTimer = null;
-          }
-          if (onAbort && opts.signal) {
-            opts.signal.removeEventListener('abort', onAbort);
-          }
-          const nextUrl = new URL(location, parsedUrl).toString();
-          void downloadUrlToFileIpv4(nextUrl, opts, redirectCount + 1).then(finish);
-          return;
-        }
-
-        if (status < 200 || status >= 300) {
-          res.resume();
-          cleanupFile();
-          finish({ ok: false, bytes: 0, status });
-          return;
-        }
-
-        const ws = fs.createWriteStream(opts.outPath);
-        let bytes = 0;
-        let overflowed = false;
-
-        res.on('data', (chunk: Buffer) => {
-          bytes += chunk.length;
-          if (bytes > maxBytes) {
-            overflowed = true;
-            req.destroy();
-            ws.destroy();
-            cleanupFile();
-            finish({ ok: false, bytes, status });
-          }
-        });
-
-        res.on('error', () => {
-          ws.destroy();
-          cleanupFile();
-          finish({ ok: false, bytes, status });
-        });
-
-        ws.on('error', () => {
-          req.destroy();
-          cleanupFile();
-          finish({ ok: false, bytes, status });
-        });
-
-        ws.on('finish', () => {
-          if (overflowed) return;
-          finish({ ok: bytes > 0, bytes, status });
-        });
-
-        res.pipe(ws);
-      }
-    );
-
-    if (opts.signal) {
-      onAbort = () => {
-        req.destroy();
-        cleanupFile();
-        finish({ ok: false, bytes: 0, status: 499 });
+  const fetchSingleChunk = async (
+    targetUrl: string,
+    rangeHeader: string | undefined,
+    appendMode: boolean,
+    remainingBudgetBytes: number,
+    chunkTimeoutMs: number,
+    redirectCount = 0
+  ): Promise<{
+    ok: boolean;
+    bytesWritten: number;
+    status: number;
+    totalSize: number | null;
+    rangeEnd: number | null;
+    effectiveUrl: string;
+    hitBudgetLimit: boolean;
+  }> => {
+    if (opts.signal?.aborted) {
+      return {
+        ok: false,
+        bytesWritten: 0,
+        status: 499,
+        totalSize: null,
+        rangeEnd: null,
+        effectiveUrl: targetUrl,
+        hitBudgetLimit: false,
       };
-      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const parsedUrl = new URL(targetUrl);
+    const transport = parsedUrl.protocol === 'http:' ? http : https;
+
+    return await new Promise((resolve) => {
+      let settled = false;
+      let wallTimer: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
+      const finish = (resObj: {
+        ok: boolean;
+        bytesWritten: number;
+        status: number;
+        totalSize: number | null;
+        rangeEnd: number | null;
+        effectiveUrl: string;
+        hitBudgetLimit: boolean;
+      }) => {
+        if (settled) return;
+        settled = true;
+        if (wallTimer) {
+          clearTimeout(wallTimer);
+          wallTimer = null;
+        }
+        if (onAbort && opts.signal) {
+          opts.signal.removeEventListener('abort', onAbort);
+        }
+        resolve(resObj);
+      };
+
+      const reqHeaders: Record<string, string> = {
+        Connection: 'close',
+        ...(opts.headers ?? {}),
+      };
+      if (rangeHeader && !opts.headers?.Range && !opts.headers?.range) {
+        reqHeaders.Range = rangeHeader;
+      }
+
+      const req = transport.request(
+        parsedUrl,
+        {
+          method: 'GET',
+          headers: reqHeaders,
+          family: 4,
+          timeout: chunkTimeoutMs,
+          maxHeaderSize: DEFAULT_MAX_HEADER_SIZE,
+        },
+        (res) => {
+          const status = res.statusCode || 500;
+          const location = res.headers.location;
+          if (
+            location &&
+            redirectCount < maxRedirects &&
+            (status === 301 ||
+              status === 302 ||
+              status === 303 ||
+              status === 307 ||
+              status === 308)
+          ) {
+            res.resume();
+            if (wallTimer) {
+              clearTimeout(wallTimer);
+              wallTimer = null;
+            }
+            if (onAbort && opts.signal) {
+              opts.signal.removeEventListener('abort', onAbort);
+            }
+            const nextUrl = new URL(location, parsedUrl).toString();
+            void fetchSingleChunk(
+              nextUrl,
+              rangeHeader,
+              appendMode,
+              remainingBudgetBytes,
+              chunkTimeoutMs,
+              redirectCount + 1
+            ).then(finish);
+            return;
+          }
+
+          if (status < 200 || status >= 300) {
+            res.resume();
+            finish({
+              ok: false,
+              bytesWritten: 0,
+              status,
+              totalSize: null,
+              rangeEnd: null,
+              effectiveUrl: targetUrl,
+              hitBudgetLimit: false,
+            });
+            return;
+          }
+
+          const cr = parseContentRangeHeader(res.headers['content-range']);
+          const ws = fs.createWriteStream(opts.outPath, {
+            flags: appendMode ? 'a' : 'w',
+          });
+          let bytesWritten = 0;
+          let overflowed = false;
+          let truncatedToBudget = false;
+
+          res.on('data', (chunk: Buffer) => {
+            if (overflowed || truncatedToBudget) return;
+            if (bytesWritten + chunk.length > remainingBudgetBytes) {
+              if (stopAtMaxBytes) {
+                const sliceLen = Math.max(0, remainingBudgetBytes - bytesWritten);
+                if (sliceLen > 0) {
+                  ws.write(chunk.subarray(0, sliceLen));
+                  bytesWritten += sliceLen;
+                }
+                truncatedToBudget = true;
+                req.destroy();
+                ws.end();
+                return;
+              }
+              overflowed = true;
+              req.destroy();
+              ws.destroy();
+              finish({
+                ok: false,
+                bytesWritten,
+                status,
+                totalSize: cr?.total ?? null,
+                rangeEnd: cr?.end ?? null,
+                effectiveUrl: targetUrl,
+                hitBudgetLimit: true,
+              });
+              return;
+            }
+            bytesWritten += chunk.length;
+            ws.write(chunk);
+          });
+
+          res.on('end', () => {
+            if (!overflowed && !truncatedToBudget) {
+              ws.end();
+            }
+          });
+
+          res.on('error', () => {
+            if (truncatedToBudget) return;
+            ws.destroy();
+            finish({
+              ok: false,
+              bytesWritten,
+              status,
+              totalSize: cr?.total ?? null,
+              rangeEnd: cr?.end ?? null,
+              effectiveUrl: targetUrl,
+              hitBudgetLimit: false,
+            });
+          });
+
+          ws.on('error', () => {
+            req.destroy();
+            finish({
+              ok: false,
+              bytesWritten,
+              status,
+              totalSize: cr?.total ?? null,
+              rangeEnd: cr?.end ?? null,
+              effectiveUrl: targetUrl,
+              hitBudgetLimit: false,
+            });
+          });
+
+          ws.on('finish', () => {
+            if (overflowed) return;
+            finish({
+              ok: bytesWritten > 0,
+              bytesWritten,
+              status,
+              totalSize: cr?.total ?? null,
+              rangeEnd: cr?.end ?? null,
+              effectiveUrl: targetUrl,
+              hitBudgetLimit: truncatedToBudget,
+            });
+          });
+        }
+      );
+
+      if (opts.signal) {
+        onAbort = () => {
+          req.destroy();
+          finish({
+            ok: false,
+            bytesWritten: 0,
+            status: 499,
+            totalSize: null,
+            rangeEnd: null,
+            effectiveUrl: targetUrl,
+            hitBudgetLimit: false,
+          });
+        };
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      wallTimer = setTimeout(() => {
+        req.destroy();
+        finish({
+          ok: false,
+          bytesWritten: 0,
+          status: 408,
+          totalSize: null,
+          rangeEnd: null,
+          effectiveUrl: targetUrl,
+          hitBudgetLimit: false,
+        });
+      }, chunkTimeoutMs);
+
+      req.on('timeout', () => {
+        req.destroy();
+        finish({
+          ok: false,
+          bytesWritten: 0,
+          status: 408,
+          totalSize: null,
+          rangeEnd: null,
+          effectiveUrl: targetUrl,
+          hitBudgetLimit: false,
+        });
+      });
+
+      req.on('error', () => {
+        finish({
+          ok: false,
+          bytesWritten: 0,
+          status: 0,
+          totalSize: null,
+          rangeEnd: null,
+          effectiveUrl: targetUrl,
+          hitBudgetLimit: false,
+        });
+      });
+
+      req.end();
+    });
+  };
+
+  let totalBytes = 0;
+  let currentUrl = url;
+  let lastStatus = 200;
+  const useChunkedRanges =
+    chunkBytes > 0 && !opts.headers?.Range && !opts.headers?.range;
+
+  while (totalBytes < maxBytes) {
+    const elapsed = Date.now() - startedAt;
+    const remainingTimeMs = timeoutMs - elapsed;
+    if (remainingTimeMs <= 800 || opts.signal?.aborted) {
+      if (totalBytes > 0 && stopAtMaxBytes) {
+        return { ok: true, bytes: totalBytes, status: lastStatus };
+      }
+      cleanupFile();
+      return { ok: false, bytes: totalBytes, status: opts.signal?.aborted ? 499 : 408 };
     }
 
-    wallTimer = setTimeout(() => {
-      req.destroy();
-      cleanupFile();
-      finish({ ok: false, bytes: 0, status: 408 });
-    }, timeoutMs);
+    const remainingBudget = maxBytes - totalBytes;
+    const thisChunkLen = useChunkedRanges
+      ? Math.min(chunkBytes, remainingBudget)
+      : remainingBudget;
+    const rangeEndTarget = totalBytes + thisChunkLen - 1;
+    const rangeHeader = useChunkedRanges
+      ? `bytes=${totalBytes}-${rangeEndTarget}`
+      : undefined;
 
-    req.on('timeout', () => {
-      req.destroy();
-      cleanupFile();
-      finish({ ok: false, bytes: 0, status: 408 });
-    });
+    const perChunkTimeout = useChunkedRanges
+      ? Math.min(remainingTimeMs, Math.max(4500, Math.round(timeoutMs * 0.6)))
+      : remainingTimeMs;
 
-    req.on('error', () => {
-      cleanupFile();
-      finish({ ok: false, bytes: 0, status: 0 });
-    });
+    const chunkRes = await fetchSingleChunk(
+      currentUrl,
+      rangeHeader,
+      totalBytes > 0,
+      remainingBudget,
+      perChunkTimeout
+    );
 
-    req.end();
-  });
+    lastStatus = chunkRes.status;
+    currentUrl = chunkRes.effectiveUrl;
+
+    if (!chunkRes.ok) {
+      cleanupFile();
+      return { ok: false, bytes: 0, status: chunkRes.status };
+    }
+
+    totalBytes += chunkRes.bytesWritten;
+
+    // If server returned 200 OK (full non-ranged response) or we disabled chunked ranges, we're done
+    if (!useChunkedRanges || chunkRes.status === 200 || chunkRes.hitBudgetLimit) {
+      break;
+    }
+
+    // If Content-Range tells us the total stream length and we've reached the end, stop
+    if (chunkRes.totalSize !== null && totalBytes >= chunkRes.totalSize) {
+      break;
+    }
+
+    // If the server returned fewer bytes than requested in this chunk, we reached EOF
+    if (chunkRes.bytesWritten < thisChunkLen) {
+      break;
+    }
+  }
+
+  if (totalBytes <= 0) {
+    cleanupFile();
+    return { ok: false, bytes: 0, status: lastStatus };
+  }
+
+  return { ok: true, bytes: totalBytes, status: lastStatus };
 }
 
 export interface Ipv4StreamProxyHandle {
@@ -428,8 +681,9 @@ export interface Ipv4StreamProxyHandle {
 
 /**
  * Starts an ephemeral 127.0.0.1 HTTP relay that forwards FFmpeg's Range requests upstream
- * strictly over IPv4 (`family: 4`). Prevents FFmpeg from resolving IPv6 AAAA records on cloud
- * VPS servers and getting 403 / 18s TLS stalls on IP-locked `googlevideo.com` URLs.
+ * strictly over IPv4 (`family: 4`) and automatically breaks open-ended or large Range
+ * requests into sequential 1.5 MB bounded chunks so `googlevideo.com` never throttles
+ * 1–3 minute audio streams after 256 KB.
  */
 export async function createIpv4StreamProxy(
   targetUrl: string,
@@ -437,112 +691,200 @@ export async function createIpv4StreamProxy(
     headers?: Record<string, string>;
     timeoutMs?: number;
     maxRedirects?: number;
+    chunkBytes?: number;
   }
 ): Promise<Ipv4StreamProxyHandle> {
-  const timeoutMs = opts?.timeoutMs ?? 12000;
+  const timeoutMs = opts?.timeoutMs ?? 15000;
   const maxRedirects = opts?.maxRedirects ?? 5;
+  const chunkBytes = opts?.chunkBytes ?? 1536 * 1024;
   const activeUpstreams = new Set<http.ClientRequest>();
 
-  const forwardUpstream = (
-    remoteUrl: string,
+  const streamChunkedUpstream = (
+    initialRemoteUrl: string,
     method: 'GET' | 'HEAD',
-    rangeHeader: string | undefined,
-    clientRes: http.ServerResponse,
-    redirectCount = 0
+    clientRangeHeader: string | undefined,
+    clientRes: http.ServerResponse
   ) => {
-    const parsedUrl = new URL(remoteUrl);
-    const transport = parsedUrl.protocol === 'http:' ? http : https;
-    const reqHeaders: Record<string, string> = {
-      ...(opts?.headers ?? {}),
-      Connection: 'close',
-    };
-    if (rangeHeader) {
-      reqHeaders.Range = rangeHeader;
-    }
+    const parsedClientRange = parseByteRangeRequest(clientRangeHeader);
+    const requestedStart = parsedClientRange ? parsedClientRange.start : 0;
+    let requestedEnd = parsedClientRange ? parsedClientRange.end : null;
+    const useChunking = method === 'GET' && chunkBytes > 0;
 
-    const upstreamReq = transport.request(
-      parsedUrl,
-      {
-        method,
-        headers: reqHeaders,
-        family: 4,
-        timeout: timeoutMs,
-        maxHeaderSize: DEFAULT_MAX_HEADER_SIZE,
-      },
-      (upRes) => {
-        const status = upRes.statusCode || 502;
-        const location = upRes.headers.location;
-        if (
-          location &&
-          redirectCount < maxRedirects &&
-          (status === 301 ||
-            status === 302 ||
-            status === 303 ||
-            status === 307 ||
-            status === 308)
-        ) {
-          upRes.resume();
-          activeUpstreams.delete(upstreamReq);
-          const nextUrl = new URL(location, parsedUrl).toString();
-          forwardUpstream(nextUrl, method, rangeHeader, clientRes, redirectCount + 1);
-          return;
+    let currentOffset = requestedStart;
+    let currentUrl = initialRemoteUrl;
+    let isFirstChunk = true;
+
+    const fetchNextChunk = (redirectCount = 0) => {
+      if (clientRes.destroyed || clientRes.writableEnded) return;
+
+      const parsedUrl = new URL(currentUrl);
+      const transport = parsedUrl.protocol === 'http:' ? http : https;
+      const reqHeaders: Record<string, string> = {
+        ...(opts?.headers ?? {}),
+        Connection: 'close',
+      };
+
+      let chunkEndTarget: number | null = null;
+      if (useChunking) {
+        chunkEndTarget =
+          requestedEnd !== null
+            ? Math.min(requestedEnd, currentOffset + chunkBytes - 1)
+            : currentOffset + chunkBytes - 1;
+        reqHeaders.Range = `bytes=${currentOffset}-${chunkEndTarget}`;
+      } else if (clientRangeHeader) {
+        reqHeaders.Range = clientRangeHeader;
+      }
+
+      const upstreamReq = transport.request(
+        parsedUrl,
+        {
+          method,
+          headers: reqHeaders,
+          family: 4,
+          timeout: timeoutMs,
+          maxHeaderSize: DEFAULT_MAX_HEADER_SIZE,
+        },
+        (upRes) => {
+          const status = upRes.statusCode || 502;
+          const location = upRes.headers.location;
+          if (
+            location &&
+            redirectCount < maxRedirects &&
+            (status === 301 ||
+              status === 302 ||
+              status === 303 ||
+              status === 307 ||
+              status === 308)
+          ) {
+            upRes.resume();
+            activeUpstreams.delete(upstreamReq);
+            currentUrl = new URL(location, parsedUrl).toString();
+            fetchNextChunk(redirectCount + 1);
+            return;
+          }
+
+          const cr = parseContentRangeHeader(upRes.headers['content-range']);
+          const isChunked206 = useChunking && status === 206 && cr !== null;
+
+          if (isFirstChunk) {
+            isFirstChunk = false;
+            const relayHeaders: Record<string, string | string[]> = {};
+            for (const h of ['content-type', 'accept-ranges', 'cache-control']) {
+              const val = upRes.headers[h];
+              if (val !== undefined) relayHeaders[h] = val;
+            }
+
+            if (isChunked206 && cr && cr.total !== null) {
+              const total = cr.total;
+              const finalEnd =
+                requestedEnd !== null ? Math.min(requestedEnd, total - 1) : total - 1;
+              requestedEnd = finalEnd;
+              const totalSliceLen = Math.max(0, finalEnd - requestedStart + 1);
+              if (clientRangeHeader) {
+                relayHeaders['content-range'] = `bytes ${requestedStart}-${finalEnd}/${total}`;
+                relayHeaders['content-length'] = String(totalSliceLen);
+                if (!clientRes.headersSent) {
+                  clientRes.writeHead(206, relayHeaders);
+                }
+              } else {
+                relayHeaders['content-length'] = String(totalSliceLen);
+                if (!clientRes.headersSent) {
+                  clientRes.writeHead(200, relayHeaders);
+                }
+              }
+            } else {
+              for (const h of ['content-length', 'content-range']) {
+                const val = upRes.headers[h];
+                if (val !== undefined) relayHeaders[h] = val;
+              }
+              if (!clientRes.headersSent) {
+                clientRes.writeHead(status, relayHeaders);
+              }
+            }
+          }
+
+          if (method === 'HEAD') {
+            upRes.resume();
+            clientRes.end();
+            return;
+          }
+
+          // If upstream did not return a chunked 206 Content-Range response, pipe directly and finish
+          if (!isChunked206 || !cr) {
+            upRes.on('error', () => {
+              if (!clientRes.destroyed) clientRes.destroy();
+            });
+            upRes.pipe(clientRes);
+            return;
+          }
+
+          let chunkBytesReceived = 0;
+          const expectedChunkBytes = cr.end - cr.start + 1;
+
+          upRes.on('data', (chunk: Buffer) => {
+            if (clientRes.destroyed) return;
+            chunkBytesReceived += chunk.length;
+            const canContinue = clientRes.write(chunk);
+            if (!canContinue) {
+              upRes.pause();
+              clientRes.once('drain', () => {
+                if (!upRes.destroyed) upRes.resume();
+              });
+            }
+          });
+
+          upRes.on('end', () => {
+            activeUpstreams.delete(upstreamReq);
+            if (clientRes.destroyed || clientRes.writableEnded) return;
+            currentOffset = cr.start + chunkBytesReceived;
+            const reachedTargetEnd =
+              (requestedEnd !== null && currentOffset > requestedEnd) ||
+              (cr.total !== null && currentOffset >= cr.total) ||
+              chunkBytesReceived < expectedChunkBytes;
+            if (reachedTargetEnd) {
+              clientRes.end();
+              return;
+            }
+            fetchNextChunk(0);
+          });
+
+          upRes.on('error', () => {
+            activeUpstreams.delete(upstreamReq);
+            if (!clientRes.destroyed) clientRes.destroy();
+          });
         }
+      );
 
-        const relayHeaders: Record<string, string | string[]> = {};
-        for (const h of [
-          'content-type',
-          'content-length',
-          'content-range',
-          'accept-ranges',
-          'cache-control',
-        ]) {
-          const val = upRes.headers[h];
-          if (val !== undefined) relayHeaders[h] = val;
-        }
-
+      activeUpstreams.add(upstreamReq);
+      clientRes.once('close', () => {
+        activeUpstreams.delete(upstreamReq);
+        upstreamReq.destroy();
+      });
+      upstreamReq.on('close', () => {
+        activeUpstreams.delete(upstreamReq);
+      });
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Upstream IPv4 stream request timed out'));
+      });
+      upstreamReq.on('error', () => {
+        activeUpstreams.delete(upstreamReq);
         if (!clientRes.headersSent) {
-          clientRes.writeHead(status, relayHeaders);
-        }
-        if (method === 'HEAD') {
-          upRes.resume();
+          clientRes.writeHead(502);
           clientRes.end();
-          return;
+        } else if (!clientRes.destroyed) {
+          clientRes.destroy();
         }
+      });
+      upstreamReq.end();
+    };
 
-        upRes.on('error', () => {
-          if (!clientRes.destroyed) clientRes.destroy();
-        });
-        clientRes.on('close', () => {
-          upRes.destroy();
-          upstreamReq.destroy();
-        });
-        upRes.pipe(clientRes);
-      }
-    );
-
-    activeUpstreams.add(upstreamReq);
-    upstreamReq.on('close', () => {
-      activeUpstreams.delete(upstreamReq);
-    });
-    upstreamReq.on('timeout', () => {
-      upstreamReq.destroy(new Error('Upstream IPv4 stream request timed out'));
-    });
-    upstreamReq.on('error', () => {
-      activeUpstreams.delete(upstreamReq);
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(502);
-        clientRes.end();
-      } else if (!clientRes.destroyed) {
-        clientRes.destroy();
-      }
-    });
-    upstreamReq.end();
+    fetchNextChunk(0);
   };
 
   const server = http.createServer((req, res) => {
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
-    forwardUpstream(targetUrl, method, rangeHeader, res, 0);
+    streamChunkedUpstream(targetUrl, method, rangeHeader, res);
   });
 
   await new Promise<void>((resolve, reject) => {

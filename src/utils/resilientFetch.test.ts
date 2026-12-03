@@ -192,3 +192,96 @@ test('createIpv4StreamProxy forwards HTTP Range seeks, headers, and redirects cl
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('createIpv4StreamProxy breaks open-ended Range requests into bounded chunks to defeat YouTube CDN throttling', async () => {
+  const fullData = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  const upstreamRanges: string[] = [];
+
+  const server = http.createServer((req, res) => {
+    const range = String(req.headers.range || '');
+    upstreamRanges.push(range);
+    const m = range.match(/^bytes=(\d+)-(\d+)$/);
+    assert.ok(m, `Expected bounded Range header from proxy, got: ${range}`);
+    const start = Number(m[1]);
+    const end = Math.min(fullData.length - 1, Number(m[2]));
+    const slice = fullData.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Type': 'audio/mp4',
+      'Content-Range': `bytes ${start}-${end}/${fullData.length}`,
+      'Content-Length': String(slice.length),
+      'Accept-Ranges': 'bytes',
+    });
+    res.end(slice);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const proxy = await createIpv4StreamProxy(`http://127.0.0.1:${address.port}/stream.m4a`, {
+    chunkBytes: 10,
+  });
+
+  try {
+    // FFmpeg sends open-ended Range: bytes=6-
+    const r = await fetch(proxy.proxyUrl, { headers: { Range: 'bytes=6-' } });
+    assert.equal(r.status, 206);
+    assert.equal(r.headers.get('content-range'), `bytes 6-35/${fullData.length}`);
+    assert.equal(await r.text(), '6789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    // Proxy must have fetched 3 bounded 10-byte chunks upstream
+    assert.deepEqual(upstreamRanges, ['bytes=6-15', 'bytes=16-25', 'bytes=26-35']);
+  } finally {
+    await proxy.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('downloadUrlToFileIpv4 downloads in bounded Range chunks and supports stopAtMaxBytes prefix cap', async () => {
+  const fullData = Buffer.alloc(90 * 1024);
+  for (let i = 0; i < fullData.length; i += 1) {
+    fullData[i] = i % 251;
+  }
+  const seenRanges: string[] = [];
+
+  const server = http.createServer((req, res) => {
+    const range = String(req.headers.range || '');
+    seenRanges.push(range);
+    const m = range.match(/^bytes=(\d+)-(\d+)$/);
+    if (m) {
+      const start = Number(m[1]);
+      const end = Math.min(fullData.length - 1, Number(m[2]));
+      const slice = fullData.subarray(start, end + 1);
+      res.writeHead(206, {
+        'Content-Type': 'audio/mp4',
+        'Content-Range': `bytes ${start}-${end}/${fullData.length}`,
+        'Content-Length': String(slice.length),
+      });
+      res.end(slice);
+      return;
+    }
+    res.writeHead(200);
+    res.end(fullData);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const outPath = path.join(os.tmpdir(), `ipv4-chunked-${Date.now()}.m4a`);
+
+  try {
+    const res = await downloadUrlToFileIpv4(`http://127.0.0.1:${address.port}/long-audio.m4a`, {
+      outPath,
+      chunkBytes: 16 * 1024,
+      maxBytes: 40 * 1024,
+      stopAtMaxBytes: true,
+      timeoutMs: 5000,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.bytes, 40 * 1024);
+    assert.equal(seenRanges.length, 3); // 16KB + 16KB + 8KB bounded chunks
+    assert.deepEqual(fs.readFileSync(outPath), fullData.subarray(0, 40 * 1024));
+  } finally {
+    if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

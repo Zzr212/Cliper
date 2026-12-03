@@ -768,6 +768,7 @@ export default function App() {
                   videoId: youtubeAudio.youtubeVideoId,
                   startSec: youtubeAudio.startSec,
                   endSec: youtubeAudio.endSec,
+                  hasCapturedAudio: youtubeAudio.hasCapturedAudio,
                 },
               }
             : {}),
@@ -1849,6 +1850,13 @@ export default function App() {
       setSyncingYtAudio(true);
       setYtSyncError(null);
       try {
+        const spanFromOffsets =
+          typeof targetSource.clipEndOffset === 'number' &&
+          typeof targetSource.clipStartOffset === 'number' &&
+          targetSource.clipEndOffset > targetSource.clipStartOffset
+            ? targetSource.clipEndOffset - targetSource.clipStartOffset
+            : 0;
+        const effectiveClipDuration = Math.max(targetSource.duration || 0, spanFromOffsets, 5);
         const res = await fetch(
           `/api/media/${encodeURIComponent(targetSource.id)}/sync-youtube-audio?async=1`,
           {
@@ -1858,7 +1866,7 @@ export default function App() {
             body: JSON.stringify({
               youtubeId: targetSource.youtubeId,
               clipStartOffset: targetSource.clipStartOffset ?? 0,
-              clipDuration: targetSource.duration,
+              clipDuration: effectiveClipDuration,
               async: true,
             }),
           }

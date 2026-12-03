@@ -148,6 +148,15 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
     }
   };
 
+  const musicCount = useMemo(
+    () => libraryItems.filter((item) => item.kind === 'music').length,
+    [libraryItems]
+  );
+  const sfxCount = useMemo(
+    () => libraryItems.filter((item) => item.kind === 'sfx').length,
+    [libraryItems]
+  );
+
   return (
     <div data-testid="audio-library-panel" className="flex flex-col gap-3">
       {/* Header + Mode Switcher + Quick Import */}
@@ -163,6 +172,11 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
           >
             <Music className="h-3.5 w-3.5" />
             <span>Music &amp; Melodies</span>
+            {musicCount > 0 && (
+              <span className="rounded-md bg-black/[0.06] px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-[#1D1D1F]">
+                {musicCount}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -174,6 +188,11 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
           >
             <Sparkles className="h-3.5 w-3.5" />
             <span>Sound Effects</span>
+            {sfxCount > 0 && (
+              <span className="rounded-md bg-black/[0.06] px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-[#1D1D1F]">
+                {sfxCount}
+              </span>
+            )}
           </button>
           <button
             type="button"

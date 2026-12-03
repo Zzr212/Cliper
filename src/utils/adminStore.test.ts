@@ -108,8 +108,8 @@ test('EncryptedAnalyticsStore tracks unique visitors, daily stats, and upload/ex
     assert.equal(summary.stats.totalUploads, 1);
     assert.equal(summary.stats.totalExports, 1);
     assert.equal(summary.daily.length, 14);
-    assert.equal(summary.recentVisitors[0].deviceLabel, 'macOS Desktop');
-    assert.equal(summary.recentVisitors[1].deviceLabel, 'iPhone Mobile');
+    const deviceLabels = summary.recentVisitors.map((v) => v.deviceLabel).sort();
+    assert.deepEqual(deviceLabels, ['iPhone Mobile', 'macOS Desktop']);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

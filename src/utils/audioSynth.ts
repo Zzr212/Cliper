@@ -143,21 +143,40 @@ function renderHat(
   }
 }
 
+type SynthVoice =
+  | 'rhodes'
+  | 'pluck'
+  | 'pad'
+  | 'bell'
+  | 'cowbell'
+  | 'guitar'
+  | 'synth'
+  | 'brass'
+  | 'violin'
+  | 'oriental';
+
 function renderNote(
   left: Float32Array,
   right: Float32Array,
   startSec: number,
   durSec: number,
   midi: number,
-  voice: 'rhodes' | 'pluck' | 'pad' | 'bell' | 'cowbell' | 'guitar' | 'synth',
+  voice: SynthVoice,
   gain: number,
   pan = 0
 ) {
+  if (durSec <= 0.01) return;
   const startIdx = Math.floor(startSec * SAMPLE_RATE);
   const len = Math.floor(durSec * SAMPLE_RATE);
   const freq = midiToHz(midi);
-  const attackSec = voice === 'pad' ? Math.min(0.45, durSec * 0.35) : 0.008;
+  const attackSec =
+    voice === 'pad'
+      ? Math.min(0.45, durSec * 0.35)
+      : voice === 'violin' || voice === 'brass'
+      ? Math.min(0.08, durSec * 0.2)
+      : 0.008;
 
+  let phase = 0;
   for (let i = 0; i < len; i += 1) {
     const t = i / SAMPLE_RATE;
     const atk = Math.min(1, t / attackSec);
@@ -203,6 +222,33 @@ function renderNote(
           Math.sin(2 * Math.PI * freq * 2 * t) * Math.exp(-t * 5) * 0.35 +
           Math.sin(2 * Math.PI * freq * 3 * t) * Math.exp(-t * 9) * 0.2) *
         env;
+    } else if (voice === 'brass') {
+      const env = Math.exp(-t * 1.4) * atk * rel;
+      const raw =
+        Math.sin(2 * Math.PI * freq * t) +
+        0.55 * Math.sin(2 * Math.PI * freq * 2 * t) +
+        0.35 * Math.sin(2 * Math.PI * freq * 3 * t) +
+        0.2 * Math.sin(2 * Math.PI * freq * 4 * t);
+      sig = Math.tanh(raw * 1.1) * env;
+    } else if (voice === 'violin') {
+      const vib = 1 + 0.007 * Math.sin(2 * Math.PI * 5.6 * t);
+      phase += (2 * Math.PI * freq * vib) / SAMPLE_RATE;
+      const env = atk * rel * Math.exp(-t * 0.5);
+      const bowed =
+        Math.sin(phase) * 0.6 +
+        Math.sin(phase * 2) * 0.28 +
+        Math.sin(phase * 3) * 0.16 +
+        Math.sin(phase * 4) * 0.08;
+      sig = bowed * env;
+    } else if (voice === 'oriental') {
+      const vib = 1 + 0.004 * Math.sin(2 * Math.PI * 6.5 * t);
+      phase += (2 * Math.PI * freq * vib) / SAMPLE_RATE;
+      const env = Math.exp(-t * 4.8) * atk * rel;
+      const reed =
+        Math.sin(phase) * 0.55 +
+        Math.sin(phase * 2) * 0.35 +
+        Math.sin(phase * 3) * 0.25;
+      sig = Math.tanh(reed * 1.25) * env;
     } else {
       // warm synth lead/arp
       const env = Math.exp(-t * 4.2) * atk * rel;
@@ -220,10 +266,9 @@ function renderNote(
 interface MusicRecipe {
   bpm: number;
   chords: number[][];
-  voice: 'rhodes' | 'pluck' | 'pad' | 'bell' | 'cowbell' | 'guitar' | 'synth';
-  drumStyle: 'lofi' | 'trap' | 'house' | 'minimal' | 'none';
+  voice: SynthVoice;
+  drumStyle: 'lofi' | 'trap' | 'house' | 'balkan' | 'dnb' | 'minimal' | 'none';
   arp?: boolean;
-  bassOctaveShift?: number;
 }
 
 const MUSIC_RECIPES: Record<string, MusicRecipe> = {
@@ -247,6 +292,29 @@ const MUSIC_RECIPES: Record<string, MusicRecipe> = {
       [55, 58, 62, 67],
     ],
     voice: 'rhodes',
+    drumStyle: 'lofi',
+    arp: true,
+  },
+  'music-lofi-vinyl': {
+    bpm: 82,
+    chords: [
+      [63, 67, 70, 74],
+      [60, 63, 67, 70],
+      [56, 60, 63, 67],
+      [58, 62, 65, 68],
+    ],
+    voice: 'rhodes',
+    drumStyle: 'lofi',
+  },
+  'music-lofi-study': {
+    bpm: 76,
+    chords: [
+      [60, 64, 69, 71],
+      [57, 62, 65, 69],
+      [55, 59, 64, 67],
+      [53, 57, 60, 64],
+    ],
+    voice: 'bell',
     drumStyle: 'lofi',
     arp: true,
   },
@@ -274,6 +342,78 @@ const MUSIC_RECIPES: Record<string, MusicRecipe> = {
     drumStyle: 'trap',
     arp: true,
   },
+  'music-phonk-tokyo': {
+    bpm: 136,
+    chords: [
+      [58, 61, 65],
+      [56, 60, 63],
+      [54, 58, 61],
+      [53, 56, 60],
+    ],
+    voice: 'cowbell',
+    drumStyle: 'trap',
+    arp: true,
+  },
+  'music-trap-drill': {
+    bpm: 140,
+    chords: [
+      [60, 63, 67],
+      [59, 63, 68],
+      [56, 60, 63],
+      [55, 59, 62],
+    ],
+    voice: 'bell',
+    drumStyle: 'trap',
+    arp: true,
+  },
+  'music-balkan-club': {
+    bpm: 124,
+    chords: [
+      [57, 60, 64],
+      [58, 62, 65],
+      [56, 59, 64],
+      [57, 60, 64],
+    ],
+    voice: 'oriental',
+    drumStyle: 'balkan',
+    arp: true,
+  },
+  'music-balkan-summer': {
+    bpm: 118,
+    chords: [
+      [59, 62, 66],
+      [55, 59, 62],
+      [57, 61, 64],
+      [54, 58, 61],
+    ],
+    voice: 'guitar',
+    drumStyle: 'balkan',
+    arp: true,
+  },
+  'music-balkan-melody': {
+    bpm: 128,
+    chords: [
+      [62, 65, 69],
+      [63, 67, 70],
+      [61, 64, 69],
+      [62, 65, 69],
+    ],
+    voice: 'oriental',
+    drumStyle: 'balkan',
+    arp: true,
+  },
+  'music-balkan-bass': {
+    bpm: 126,
+    chords: [
+      [55, 58, 62],
+      [56, 60, 63],
+      [54, 57, 62],
+      [55, 58, 62],
+    ],
+    voice: 'synth',
+    drumStyle: 'balkan',
+    arp: true,
+  },
   'music-podcast-pulse': {
     bpm: 100,
     chords: [
@@ -293,6 +433,30 @@ const MUSIC_RECIPES: Record<string, MusicRecipe> = {
       [57, 60, 64],
       [58, 62, 65],
       [55, 58, 62],
+    ],
+    voice: 'pluck',
+    drumStyle: 'minimal',
+    arp: true,
+  },
+  'music-podcast-crime': {
+    bpm: 94,
+    chords: [
+      [53, 56, 60],
+      [51, 55, 58],
+      [49, 53, 56],
+      [48, 52, 55],
+    ],
+    voice: 'bell',
+    drumStyle: 'minimal',
+    arp: true,
+  },
+  'music-podcast-tech': {
+    bpm: 104,
+    chords: [
+      [64, 68, 71],
+      [61, 64, 68],
+      [57, 61, 64],
+      [59, 63, 66],
     ],
     voice: 'pluck',
     drumStyle: 'minimal',
@@ -322,6 +486,29 @@ const MUSIC_RECIPES: Record<string, MusicRecipe> = {
     drumStyle: 'minimal',
     arp: true,
   },
+  'music-cinema-epic': {
+    bpm: 110,
+    chords: [
+      [50, 57, 62, 65],
+      [46, 53, 58, 62],
+      [48, 55, 60, 64],
+      [45, 52, 57, 61],
+    ],
+    voice: 'brass',
+    drumStyle: 'minimal',
+    arp: true,
+  },
+  'music-cinema-victory': {
+    bpm: 96,
+    chords: [
+      [60, 64, 67, 72],
+      [65, 69, 72, 77],
+      [69, 72, 76, 81],
+      [67, 71, 74, 79],
+    ],
+    voice: 'brass',
+    drumStyle: 'minimal',
+  },
   'music-house-sunset': {
     bpm: 122,
     chords: [
@@ -342,6 +529,30 @@ const MUSIC_RECIPES: Record<string, MusicRecipe> = {
       [55, 59, 62],
     ],
     voice: 'pluck',
+    drumStyle: 'house',
+    arp: true,
+  },
+  'music-pop-tropical': {
+    bpm: 115,
+    chords: [
+      [65, 69, 72],
+      [60, 64, 67],
+      [62, 65, 69],
+      [58, 62, 65],
+    ],
+    voice: 'pluck',
+    drumStyle: 'balkan',
+    arp: true,
+  },
+  'music-pop-fashion': {
+    bpm: 124,
+    chords: [
+      [54, 57, 61],
+      [50, 54, 57],
+      [52, 56, 59],
+      [49, 53, 56],
+    ],
+    voice: 'synth',
     drumStyle: 'house',
     arp: true,
   },
@@ -367,6 +578,30 @@ const MUSIC_RECIPES: Record<string, MusicRecipe> = {
     ],
     voice: 'bell',
     drumStyle: 'minimal',
+    arp: true,
+  },
+  'music-cyber-industrial': {
+    bpm: 120,
+    chords: [
+      [48, 55, 60],
+      [46, 53, 58],
+      [44, 51, 56],
+      [43, 50, 55],
+    ],
+    voice: 'synth',
+    drumStyle: 'house',
+    arp: true,
+  },
+  'music-dnb-liquid': {
+    bpm: 156,
+    chords: [
+      [60, 63, 67, 70],
+      [56, 60, 63, 67],
+      [58, 62, 65, 69],
+      [55, 58, 62, 65],
+    ],
+    voice: 'pad',
+    drumStyle: 'dnb',
     arp: true,
   },
   'music-acoustic-warm': {
@@ -433,7 +668,7 @@ function synthesizeMusicTrack(id: string, durationSec: number): Uint8Array {
     const beatInBar = b % 4;
     const chord = recipe.chords[barIdx];
 
-    // Harmonies on bar starts & beat 2 syncopation
+    // Harmonies on bar starts
     if (beatInBar === 0) {
       chord.forEach((midi, idx) => {
         const pan = (idx - (chord.length - 1) / 2) * 0.28;
@@ -441,7 +676,7 @@ function synthesizeMusicTrack(id: string, durationSec: number): Uint8Array {
       });
       // Bass root
       const rootHz = midiToHz(chord[0] - 24);
-      if (recipe.drumStyle === 'trap') {
+      if (recipe.drumStyle === 'trap' || recipe.drumStyle === 'balkan') {
         render808(left, right, tBeat, rootHz, beatSec * 1.4, 0.42);
       } else {
         renderNote(left, right, tBeat, beatSec * 1.8, chord[0] - 24, 'pad', 0.22, 0);
@@ -489,6 +724,28 @@ function synthesizeMusicTrack(id: string, durationSec: number): Uint8Array {
       for (let h = 0; h < subCount; h += 1) {
         renderHat(left, right, tBeat + (h * beatSec) / subCount, rng, 0.08, h === 0, h % 2 ? 0.25 : -0.25);
       }
+    } else if (recipe.drumStyle === 'balkan') {
+      // Reggaeton / Balkan dembow club groove
+      renderKick(left, right, tBeat, 0.56, 0.21);
+      if (beatInBar === 0 || beatInBar === 2) {
+        renderSnare(left, right, tBeat + beatSec * 0.75, rng, 0.26, true);
+      }
+      if (beatInBar === 1 || beatInBar === 3) {
+        renderSnare(left, right, tBeat + beatSec * 0.5, rng, 0.28, true);
+      }
+      renderHat(left, right, tBeat + beatSec * 0.5, rng, 0.085, true, 0.2);
+    } else if (recipe.drumStyle === 'dnb') {
+      if (beatInBar === 0 || (beatInBar === 2 && barIdx % 2 === 0)) {
+        renderKick(left, right, tBeat, 0.5, 0.18);
+      }
+      if (beatInBar === 2) {
+        renderKick(left, right, tBeat + beatSec * 0.5, 0.46, 0.18);
+      }
+      if (beatInBar === 1 || beatInBar === 3) {
+        renderSnare(left, right, tBeat, rng, 0.28, false);
+      }
+      renderHat(left, right, tBeat, rng, 0.07, false, -0.18);
+      renderHat(left, right, tBeat + beatSec * 0.5, rng, 0.07, false, 0.18);
     } else if (recipe.drumStyle === 'house') {
       renderKick(left, right, tBeat, 0.54, 0.22);
       if (beatInBar === 1 || beatInBar === 3) {
@@ -501,7 +758,7 @@ function synthesizeMusicTrack(id: string, durationSec: number): Uint8Array {
     }
   }
 
-  // Smooth loop boundary fade (8ms in & out) so looping never clicks
+  // Smooth loop boundary fade (12ms in & out) so looping never clicks
   const loopFadeSamples = Math.floor(0.012 * SAMPLE_RATE);
   for (let i = 0; i < loopFadeSamples && i < totalSamples; i += 1) {
     const f = i / loopFadeSamples;
@@ -518,72 +775,176 @@ function synthesizeSfx(id: string, durationSec: number): Uint8Array {
   const totalSamples = Math.max(Math.floor(0.25 * SAMPLE_RATE), Math.round(durationSec * SAMPLE_RATE));
   const left = new Float32Array(totalSamples);
   const right = new Float32Array(totalSamples);
-  const rng = seededNoise(id.length * 919 + 42);
+  const rng = seededNoise(id.split('').reduce((acc, ch) => acc * 37 + ch.charCodeAt(0), 42));
 
-  if (id === 'sfx-whoosh-fast' || id === 'sfx-whoosh-deep') {
-    const isDeep = id === 'sfx-whoosh-deep';
+  if (id === 'sfx-whoosh-fast' || id === 'sfx-whoosh-deep' || id === 'sfx-whoosh-whip' || id === 'sfx-whoosh-flame') {
+    const isDeep = id === 'sfx-whoosh-deep' || id === 'sfx-whoosh-flame';
+    const isWhip = id === 'sfx-whoosh-whip';
+    const isFlame = id === 'sfx-whoosh-flame';
     let lp = 0;
     let lp2 = 0;
     for (let i = 0; i < totalSamples; i += 1) {
       const t = i / SAMPLE_RATE;
       const u = t / durationSec;
-      const env = Math.sin(Math.PI * Math.pow(u, 0.75)) * (1 - u * 0.2);
-      const cutoff = isDeep ? 0.04 + 0.28 * Math.sin(Math.PI * u) : 0.1 + 0.5 * Math.sin(Math.PI * u);
+      const env = Math.sin(Math.PI * Math.pow(u, isWhip ? 0.55 : 0.75)) * (1 - u * 0.2);
+      const cutoff = isDeep
+        ? 0.04 + 0.28 * Math.sin(Math.PI * u)
+        : isWhip
+        ? 0.15 + 0.65 * Math.pow(u, 1.4)
+        : 0.1 + 0.5 * Math.sin(Math.PI * u);
       const n = rng();
       lp = lp + cutoff * (n - lp);
       lp2 = lp2 + cutoff * (lp - lp2);
-      const pan = -0.45 + u * 0.9;
-      const sub = isDeep ? Math.sin(2 * Math.PI * (75 - 30 * u) * t) * 0.35 : 0;
-      addStereo(left, right, i, (lp2 * 0.95 + sub) * env * 0.72, pan);
+      const pan = -0.5 + u * 1.0;
+      const sub = isDeep ? Math.sin(2 * Math.PI * (80 - 34 * u) * t) * (isFlame ? 0.48 : 0.35) : 0;
+      const crack = isWhip && u > 0.55 && u < 0.72 ? rng() * Math.exp(-(u - 0.55) * 40) * 0.75 : 0;
+      addStereo(left, right, i, (lp2 * 0.95 + sub + crack) * env * 0.76, pan);
     }
-  } else if (id === 'sfx-pop-bubble') {
-    let phase = 0;
-    for (let i = 0; i < totalSamples; i += 1) {
-      const t = i / SAMPLE_RATE;
-      const freq = 260 + 620 * Math.pow(Math.min(1, t / 0.09), 0.55);
-      phase += (2 * Math.PI * freq) / SAMPLE_RATE;
-      const env = Math.exp(-t * 28) * Math.min(1, t / 0.002);
-      addStereo(left, right, i, Math.sin(phase) * env * 0.85, 0);
-    }
-  } else if (id === 'sfx-typewriter-tick') {
-    for (let i = 0; i < totalSamples; i += 1) {
-      const t = i / SAMPLE_RATE;
-      const body = Math.sin(2 * Math.PI * 1950 * t) * Math.exp(-t * 95);
-      const n = rng() * Math.exp(-t * 110);
-      addStereo(left, right, i, (body * 0.55 + n * 0.45) * 0.78, 0);
-    }
-  } else if (id === 'sfx-notify-chime' || id === 'sfx-coin-reward') {
-    const notes = id === 'sfx-coin-reward' ? [83, 88, 95] : [79, 86];
+  } else if (id === 'sfx-pop-bubble' || id === 'sfx-pop-double') {
+    const offsets = id === 'sfx-pop-double' ? [0, 0.16] : [0];
+    offsets.forEach((off, idx) => {
+      const s0 = Math.floor(off * SAMPLE_RATE);
+      const popLen = Math.min(totalSamples - s0, Math.floor(0.32 * SAMPLE_RATE));
+      let phase = 0;
+      const baseF = idx === 1 ? 330 : 260;
+      for (let i = 0; i < popLen; i += 1) {
+        const t = i / SAMPLE_RATE;
+        const freq = baseF + 640 * Math.pow(Math.min(1, t / 0.085), 0.55);
+        phase += (2 * Math.PI * freq) / SAMPLE_RATE;
+        const env = Math.exp(-t * 28) * Math.min(1, t / 0.002);
+        addStereo(left, right, s0 + i, Math.sin(phase) * env * 0.85, idx === 1 ? 0.15 : -0.1);
+      }
+    });
+  } else if (id === 'sfx-typewriter-tick' || id === 'sfx-mouse-doubleclick') {
+    const clicks = id === 'sfx-mouse-doubleclick' ? [0.01, 0.13] : [0.005];
+    clicks.forEach((off, idx) => {
+      const s0 = Math.floor(off * SAMPLE_RATE);
+      const cLen = Math.min(totalSamples - s0, Math.floor(0.22 * SAMPLE_RATE));
+      const pitch = idx === 1 ? 2350 : 1950;
+      for (let i = 0; i < cLen; i += 1) {
+        const t = i / SAMPLE_RATE;
+        const body = Math.sin(2 * Math.PI * pitch * t) * Math.exp(-t * 95);
+        const n = rng() * Math.exp(-t * 115);
+        addStereo(left, right, s0 + i, (body * 0.55 + n * 0.45) * 0.8, 0);
+      }
+    });
+  } else if (id === 'sfx-keyboard-burst') {
+    const keyTimes = [0.02, 0.11, 0.19, 0.29, 0.37, 0.48, 0.56, 0.66, 0.77, 0.86, 0.96];
+    keyTimes.forEach((off, idx) => {
+      const s0 = Math.floor(off * SAMPLE_RATE);
+      const cLen = Math.min(totalSamples - s0, Math.floor(0.08 * SAMPLE_RATE));
+      const pitch = 1750 + ((idx * 173) % 550);
+      const pan = ((idx % 5) - 2) * 0.14;
+      for (let i = 0; i < cLen; i += 1) {
+        const t = i / SAMPLE_RATE;
+        const body = Math.sin(2 * Math.PI * pitch * t) * Math.exp(-t * 105);
+        const n = rng() * Math.exp(-t * 120);
+        addStereo(left, right, s0 + i, (body * 0.5 + n * 0.5) * 0.72, pan);
+      }
+    });
+  } else if (id === 'sfx-notify-chime' || id === 'sfx-coin-reward' || id === 'sfx-correct-ding') {
+    const notes =
+      id === 'sfx-coin-reward'
+        ? [83, 88, 95]
+        : id === 'sfx-correct-ding'
+        ? [84, 91, 96]
+        : [79, 86];
     notes.forEach((midi, idx) => {
-      const offset = idx * (id === 'sfx-coin-reward' ? 0.075 : 0.12);
+      const offset = idx * (id === 'sfx-coin-reward' ? 0.075 : 0.1);
       renderNote(left, right, offset, durationSec - offset, midi, 'bell', 0.48, idx % 2 ? 0.15 : -0.15);
     });
-  } else if (id === 'sfx-bass-boom' || id === 'sfx-slam-hit') {
+  } else if (id === 'sfx-anime-sparkle') {
+    const harpNotes = [72, 76, 79, 83, 84, 88, 91, 95, 96, 100];
+    harpNotes.forEach((midi, idx) => {
+      const offset = idx * 0.065;
+      renderNote(
+        left,
+        right,
+        offset,
+        Math.max(0.2, durationSec - offset),
+        midi,
+        'bell',
+        0.34,
+        -0.4 + (idx / harpNotes.length) * 0.8
+      );
+    });
+  } else if (id === 'sfx-bass-boom' || id === 'sfx-slam-hit' || id === 'sfx-vine-boom' || id === 'sfx-taiko-drum') {
     const isSlam = id === 'sfx-slam-hit';
-    renderKick(left, right, 0.005, 0.9, durationSec * 0.85);
+    const isVine = id === 'sfx-vine-boom';
+    const isTaiko = id === 'sfx-taiko-drum';
+    renderKick(left, right, 0.005, 0.92, durationSec * 0.88);
+    if (isVine) {
+      // Viral Vine Boom signature saturated low-mid 808 thud
+      render808(left, right, 0.005, 48, durationSec * 0.9, 0.78);
+    }
     let lp = 0;
     for (let i = 0; i < totalSamples; i += 1) {
       const t = i / SAMPLE_RATE;
       lp = lp * 0.82 + rng() * 0.18;
-      const noiseBurst = lp * Math.exp(-t * (isSlam ? 9 : 4.5)) * (isSlam ? 0.65 : 0.35);
-      const metallic = isSlam ? Math.sin(2 * Math.PI * 310 * t) * Math.exp(-t * 14) * 0.25 : 0;
-      addStereo(left, right, i, noiseBurst + metallic, 0);
+      const decay = isSlam ? 9 : isTaiko ? 6.5 : 4.5;
+      const noiseBurst = lp * Math.exp(-t * decay) * (isSlam ? 0.65 : isTaiko ? 0.48 : 0.32);
+      const bodyTone = isTaiko
+        ? Math.sin(2 * Math.PI * (115 - 35 * Math.min(1, t)) * t) * Math.exp(-t * 5.2) * 0.55
+        : isSlam
+        ? Math.sin(2 * Math.PI * 310 * t) * Math.exp(-t * 14) * 0.25
+        : 0;
+      addStereo(left, right, i, noiseBurst + bodyTone, 0);
     }
-  } else if (id === 'sfx-riser-tension' || id === 'sfx-riser-reverse') {
+  } else if (id === 'sfx-braaam-horn') {
+    // Inception-style massive low cinematic brass horn
+    const hornNotes = [36, 43, 48, 55];
+    hornNotes.forEach((midi, idx) => {
+      renderNote(left, right, 0.01, durationSec * 0.95, midi, 'brass', 0.36, (idx - 1.5) * 0.22);
+    });
+    for (let i = 0; i < totalSamples; i += 1) {
+      const t = i / SAMPLE_RATE;
+      const env = Math.min(1, t / 0.09) * Math.exp(-t * 1.15);
+      const sub = Math.tanh(Math.sin(2 * Math.PI * 65.4 * t) * 2.2) * 0.38 * env;
+      addStereo(left, right, i, sub, 0);
+    }
+  } else if (id === 'sfx-glass-shatter') {
+    renderSnare(left, right, 0.005, rng, 0.65, true);
+    const shards = [92, 95, 98, 101, 103, 106, 108];
+    shards.forEach((midi, idx) => {
+      const off = 0.01 + idx * 0.045;
+      renderNote(
+        left,
+        right,
+        off,
+        0.35 + (idx % 3) * 0.15,
+        midi,
+        'bell',
+        0.28,
+        ((idx % 4) - 1.5) * 0.3
+      );
+    });
+  } else if (id === 'sfx-riser-tension' || id === 'sfx-riser-reverse' || id === 'sfx-riser-cyber') {
     const isRev = id === 'sfx-riser-reverse';
+    const isCyber = id === 'sfx-riser-cyber';
     let phase = 0;
     let lp = 0;
     for (let i = 0; i < totalSamples; i += 1) {
       const t = i / SAMPLE_RATE;
       const u = t / durationSec;
-      const env = Math.pow(u, 2.2) * (u > 0.96 ? (1 - u) / 0.04 : 1);
-      const freq = isRev ? 220 : 120 + u * 640;
+      const env = Math.pow(u, 2.1) * (u > 0.96 ? (1 - u) / 0.04 : 1);
+      const freq = isRev ? 220 : isCyber ? 95 + Math.pow(u, 1.8) * 920 : 120 + u * 640;
       phase += (2 * Math.PI * freq) / SAMPLE_RATE;
       lp = lp * (0.94 - u * 0.55) + rng() * (0.06 + u * 0.55);
+      const gate = isCyber ? 0.55 + 0.45 * Math.sin(2 * Math.PI * (4 + u * 18) * t) : 1;
       const tone = isRev
         ? Math.sin(phase) * 0.5 + Math.sin(phase * 1.25) * 0.3 + Math.sin(phase * 1.5) * 0.3
         : Math.tanh(Math.sin(phase) * 1.8) * 0.5;
-      addStereo(left, right, i, (tone * 0.6 + lp * 0.6) * env * 0.78, (u - 0.5) * 0.5);
+      addStereo(left, right, i, (tone * 0.6 + lp * 0.6) * env * gate * 0.78, (u - 0.5) * 0.5);
+    }
+  } else if (id === 'sfx-heartbeat-sub') {
+    // Double lub-dub chest heartbeat x2
+    for (const [beatTime, strength] of [
+      [0.08, 0.85],
+      [0.34, 0.62],
+      [1.02, 0.9],
+      [1.28, 0.68],
+    ]) {
+      renderKick(left, right, beatTime, strength, 0.22);
     }
   } else if (id === 'sfx-shutter-snap') {
     renderSnare(left, right, 0.005, rng, 0.55, false);
@@ -603,6 +964,39 @@ function synthesizeSfx(id: string, durationSec: number): Uint8Array {
     renderSnare(left, right, 0.01, rng, 0.32, false);
     renderNote(left, right, 0.08, 0.7, 91, 'bell', 0.46, -0.2);
     renderNote(left, right, 0.19, 0.8, 96, 'bell', 0.5, 0.2);
+  } else if (id === 'sfx-censor-beep') {
+    // Broadcast 1000 Hz sine censor tone with crisp 4ms edge ramps
+    for (let i = 0; i < totalSamples; i += 1) {
+      const t = i / SAMPLE_RATE;
+      const edge = Math.min(1, t / 0.004) * Math.min(1, (durationSec - t) / 0.004);
+      const sig = Math.sin(2 * Math.PI * 1000 * t) * 0.68 * Math.max(0, edge);
+      addStereo(left, right, i, sig, 0);
+    }
+  } else if (id === 'sfx-dun-dun-dun') {
+    // Classic 3-hit dramatic suspense stinger
+    const hits: Array<{ time: number; dur: number; chord: number[] }> = [
+      { time: 0.02, dur: 0.32, chord: [50, 57, 62] },
+      { time: 0.36, dur: 0.32, chord: [49, 56, 61] },
+      { time: 0.72, dur: 1.08, chord: [48, 54, 60, 63] },
+    ];
+    hits.forEach((h) => {
+      renderKick(left, right, h.time, 0.55, 0.22);
+      h.chord.forEach((midi, idx) => {
+        renderNote(left, right, h.time, h.dur, midi, 'brass', 0.34, (idx - 1) * 0.2);
+      });
+    });
+  } else if (id === 'sfx-sad-violin') {
+    // Expressive sad violin phrase
+    const phrase: Array<{ time: number; dur: number; midi: number }> = [
+      { time: 0.02, dur: 0.55, midi: 76 },
+      { time: 0.58, dur: 0.55, midi: 74 },
+      { time: 1.14, dur: 0.5, midi: 72 },
+      { time: 1.65, dur: 0.72, midi: 71 },
+    ];
+    phrase.forEach((p) => {
+      renderNote(left, right, p.time, p.dur, p.midi, 'violin', 0.52, 0.05);
+      renderNote(left, right, p.time, p.dur, p.midi - 12, 'pad', 0.2, -0.1);
+    });
   } else if (id === 'sfx-glitch-zap') {
     let hold = 0;
     for (let i = 0; i < totalSamples; i += 1) {

@@ -555,7 +555,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     probeAbortRef.current?.abort();
     const controller = new AbortController();
     probeAbortRef.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 75_000);
     try {
       const r = await fetch('/api/export/probe-audio', {
         method: 'POST',
@@ -595,14 +595,12 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     }, 500);
     return () => {
       window.clearTimeout(timer);
-      probeAbortRef.current?.abort();
     };
   }, [probeServerAudio]);
 
-  // Clear pending UI/probe timers on unmount
+  // Clear pending UI timers on unmount
   useEffect(() => {
     return () => {
-      probeAbortRef.current?.abort();
       if (touchRippleTimerRef.current !== null) {
         window.clearTimeout(touchRippleTimerRef.current);
         touchRippleTimerRef.current = null;

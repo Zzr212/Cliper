@@ -989,6 +989,34 @@ async function probeDuration(filePath: string, fallbackSec = 15): Promise<number
       return Math.round(sec * 10) / 10;
     }
   }
+  // Browser MediaRecorder WebM files (especially 30s-180s recordings) frequently have Duration: N/A in header;
+  // probe the last packet PTS timestamp so 1-minute+ recordings never fall back to 15s.
+  try {
+    const { stdout: pktOut } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'packet=pts_time',
+        '-of',
+        'csv=p=0',
+        filePath,
+      ],
+      { timeout: 10000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    const lines = pktOut.trim().split(/\r?\n/);
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 15); i -= 1) {
+      const val = Number.parseFloat(lines[i]?.trim() || '');
+      if (Number.isFinite(val) && val > 0.5) {
+        return Math.round(val * 10) / 10;
+      }
+    }
+  } catch {
+    // Ignore packet probe error and use fallbackSec
+  }
   return fallbackSec;
 }
 
@@ -2248,13 +2276,16 @@ async function startServer() {
       }
     };
 
-    // Fast path 1: Local IPv4 Range proxy + FFmpeg HTTP range-seek slice
-    // Ensures FFmpeg seeks directly over forced IPv4 (no IPv6 DNS hangs or IP-mismatch 403s)
+    // Minimum valid audio file size scales with requested duration so a truncated 3s stream
+    // is never mistakenly accepted as a complete 60s-180s audio slice.
+    const minValidAudioBytes = Math.min(180000, Math.max(2000, Math.floor(safeDur * 2600)));
+
+    // Fast path 1: Local IPv4 Range proxy (with 1.5 MB bounded chunk anti-throttling) + FFmpeg HTTP range-seek slice
     let proxy: Awaited<ReturnType<typeof createIpv4StreamProxy>> | null = null;
     try {
       proxy = await createIpv4StreamProxy(url, {
         headers: activeHeaders,
-        timeoutMs: Math.min(10000, Math.max(3000, remainingMs())),
+        timeoutMs: Math.min(16000, Math.max(4500, remainingMs())),
       });
       await execFileAsync(
         'ffmpeg',
@@ -2263,7 +2294,7 @@ async function startServer() {
           '-threads',
           String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
           '-rw_timeout',
-          '8000000',
+          '12000000',
           '-reconnect',
           '1',
           '-reconnect_streamed',
@@ -2288,14 +2319,15 @@ async function startServer() {
           outAudioPath,
         ],
         {
-          timeout: Math.min(18000, Math.max(4000, remainingMs())),
+          timeout: Math.min(34000, Math.max(6000, remainingMs())),
           signal,
         }
       );
 
-      if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
+      if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size >= minValidAudioBytes) {
         return true;
       }
+      cleanupOut();
     } catch {
       cleanupOut();
     } finally {
@@ -2308,21 +2340,31 @@ async function startServer() {
       }
     }
 
-    if (signal?.aborted || remainingMs() < 3500) {
+    if (signal?.aborted || remainingMs() < 3000) {
       return false;
     }
 
-    // Reliable fallback 2: stream audio directly to disk over forced IPv4 and slice locally with FFmpeg.
+    // Reliable fallback 2: stream audio prefix directly to disk over forced IPv4 using 1.5 MB bounded Range chunks
+    // (stopping once we have enough bytes to cover safeStart + safeDur) and slice locally with FFmpeg.
     const rawIpv4Path = path.join(WORK_DIR, `yt-ipv4-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.bin`);
+    const neededPrefixSec = safeStart + safeDur + 25;
+    const usePrefixCap = neededPrefixSec <= 600;
+    const targetPrefixBytes = usePrefixCap
+      ? Math.min(
+          45 * 1024 * 1024,
+          Math.max(3 * 1024 * 1024, Math.ceil(neededPrefixSec * 34 * 1024 + 1024 * 1024))
+        )
+      : 45 * 1024 * 1024;
     try {
       const dl = await downloadUrlToFileIpv4(url, {
         headers: activeHeaders,
         outPath: rawIpv4Path,
-        maxBytes: 40 * 1024 * 1024,
-        timeoutMs: Math.min(14000, Math.max(3500, remainingMs())),
+        maxBytes: targetPrefixBytes,
+        stopAtMaxBytes: usePrefixCap,
+        timeoutMs: Math.min(26000, Math.max(5000, remainingMs())),
         signal,
       });
-      if (dl.ok && dl.bytes > 2000 && fs.existsSync(rawIpv4Path)) {
+      if (dl.ok && dl.bytes >= minValidAudioBytes && fs.existsSync(rawIpv4Path)) {
         await execFileAsync(
           'ffmpeg',
           [
@@ -2346,11 +2388,12 @@ async function startServer() {
             '128k',
             outAudioPath,
           ],
-          { timeout: 25000, signal }
+          { timeout: 28000, signal }
         );
-        if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size > 2000) {
+        if (fs.existsSync(outAudioPath) && fs.statSync(outAudioPath).size >= minValidAudioBytes) {
           return true;
         }
+        cleanupOut();
       }
     } catch {
       cleanupOut();
@@ -2798,6 +2841,13 @@ async function startServer() {
     }
   }
 
+  // Deduplicate concurrent YouTube audio extractions for the same videoId so background probe-audio
+  // and upload/complete or sync-youtube-audio share the same extraction instead of competing.
+  const inFlightYtAudioExtractions = new Map<
+    string,
+    { startSec: number; endSec: number; promise: Promise<string | null> }
+  >();
+
   async function extractYouTubeAudioSlice(
     videoId: string,
     startSec: number,
@@ -2810,13 +2860,33 @@ async function startServer() {
     const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
     const safeDur = Math.max(1, Math.min(240, Number.isFinite(durationSec) ? durationSec : 15));
     const reqEnd = safeStart + safeDur;
+    const minValidBytes = Math.min(180000, Math.max(2000, Math.floor(safeDur * 2600)));
+
+    // If an extraction for this videoId is already in flight and covers our window, await it first
+    const existingInFlight = inFlightYtAudioExtractions.get(videoId);
+    if (
+      existingInFlight &&
+      existingInFlight.startSec <= safeStart + 1.5 &&
+      existingInFlight.endSec + 2.0 >= reqEnd
+    ) {
+      try {
+        await existingInFlight.promise;
+      } catch {
+        // Fall through to cache check / fresh extraction
+      }
+      if (signal?.aborted) return null;
+    }
+
     const cacheKey = `${videoId}:${safeStart.toFixed(2)}:${safeDur.toFixed(2)}`;
 
     // Reuse any fresh cached slice covering [safeStart, reqEnd] (exact or padded from probe-audio)
     const now = Date.now();
-    const validEntries = Array.from(ytAudioCache.values()).filter(
-      (entry) => fs.existsSync(entry.filePath) && fs.statSync(entry.filePath).size > 2000
-    );
+    const validEntries = Array.from(ytAudioCache.values()).filter((entry) => {
+      if (!fs.existsSync(entry.filePath)) return false;
+      const entryDur = Math.max(1, entry.endSec - entry.startSec);
+      const entryMinBytes = Math.min(180000, Math.max(2000, Math.floor(entryDur * 2600)));
+      return fs.statSync(entry.filePath).size >= entryMinBytes;
+    });
     const cacheMatch = findReusableYtAudioCacheEntry(validEntries, videoId, safeStart, reqEnd, now);
     if (cacheMatch) {
       if (cacheMatch.kind === 'exact') {
@@ -2840,7 +2910,7 @@ async function startServer() {
               'copy',
               trimmedPath,
             ],
-            { timeout: 10000, signal }
+            { timeout: 12000, signal }
           );
         } catch (copyErr) {
           if (isServerAbortError(copyErr) || signal?.aborted) throw copyErr;
@@ -2867,10 +2937,10 @@ async function startServer() {
               '128k',
               trimmedPath,
             ],
-            { timeout: 15000, signal }
+            { timeout: 18000, signal }
           );
         }
-        if (fs.existsSync(trimmedPath) && fs.statSync(trimmedPath).size > 2000) {
+        if (fs.existsSync(trimmedPath) && fs.statSync(trimmedPath).size >= minValidBytes) {
           ytAudioCache.set(cacheKey, {
             videoId,
             startSec: safeStart,
@@ -2892,12 +2962,16 @@ async function startServer() {
       }
     }
 
-    const outAudioPath = path.join(WORK_DIR, `yt-audio-${videoId}-${Date.now()}.m4a`);
-    // 48s total budget with 18s reserved exclusively for the native yt-dlp fallback (handles JS solve + 5s ad hold + slice)
-    const deadlineMs = Date.now() + 48000;
-    const innertubeDeadlineMs = deadlineMs - 18000;
+    const runFreshExtraction = async (): Promise<string | null> => {
+      const outAudioPath = path.join(WORK_DIR, `yt-audio-${videoId}-${Date.now()}.m4a`);
+      // Scale total budget with clip duration (48s for short clips up to 82s for 1-3 min clips),
+      // reserving 18s-30s exclusively for the native yt-dlp fallback.
+      const totalBudgetMs = Math.min(82000, 48000 + Math.round(safeDur * 260));
+      const reservedYtDlpMs = Math.min(30000, 18000 + Math.round(safeDur * 90));
+      const deadlineMs = Date.now() + totalBudgetMs;
+      const innertubeDeadlineMs = deadlineMs - reservedYtDlpMs;
 
-    try {
+      try {
       // 1. Optional external YT audio proxy service (if configured via YT_AUDIO_PROXY_URL)
       const proxyBase = process.env.YT_AUDIO_PROXY_URL?.trim();
       if (proxyBase && !signal?.aborted) {
@@ -3422,6 +3496,18 @@ async function startServer() {
       );
     }
     return null;
+    };
+
+    const extractionPromise = runFreshExtraction();
+    const inFlightRecord = { startSec: safeStart, endSec: reqEnd, promise: extractionPromise };
+    inFlightYtAudioExtractions.set(videoId, inFlightRecord);
+    try {
+      return await extractionPromise;
+    } finally {
+      if (inFlightYtAudioExtractions.get(videoId) === inFlightRecord) {
+        inFlightYtAudioExtractions.delete(videoId);
+      }
+    }
   }
 
   function resolveUploadRawPath(uploadId: string): string | null {
@@ -3447,7 +3533,12 @@ async function startServer() {
     rawPath: string,
     origName: string,
     id: string,
-    youtubeAudio?: { videoId?: string; startSec?: number; endSec?: number },
+    youtubeAudio?: {
+      videoId?: string;
+      startSec?: number;
+      endSec?: number;
+      hasCapturedAudio?: boolean;
+    },
     signal?: AbortSignal
   ): Promise<VideoSource> {
     if (signal?.aborted) throw createServerAbortError();
@@ -3531,21 +3622,26 @@ async function startServer() {
         ? youtubeAudio.videoId
         : undefined;
     const ytStartSec = Math.max(0, Number(youtubeAudio?.startSec ?? 0) || 0);
+    const ytSpanDur = Math.max(
+      0,
+      (Number(youtubeAudio?.endSec ?? 0) || 0) - ytStartSec
+    );
 
     // Only run FFmpeg volumedetect when browser capture (YouTube capture or WebM) may contain a silent Opus track;
-    // regular local MP4/MOV uploads trust the ffprobe audio stream metadata directly to avoid extra CPU work.
-    const needsSilenceCheck = Boolean(aCodec) && (Boolean(ytVideoId) || ext === '.webm');
-    const rawHasAudibleAudio = needsSilenceCheck
+    // if the client explicitly flagged hasCapturedAudio === false on a YouTube capture, always extract clean YouTube audio.
+    const clientFlaggedNoAudio = Boolean(ytVideoId) && youtubeAudio?.hasCapturedAudio === false;
+    const needsSilenceCheck =
+      !clientFlaggedNoAudio && Boolean(aCodec) && (Boolean(ytVideoId) || ext === '.webm');
+    const rawHasAudibleAudio = clientFlaggedNoAudio
+      ? false
+      : needsSilenceCheck
       ? await probeHasAudibleAudio(rawPath)
       : Boolean(aCodec);
 
     let muxedYtAudioPath: string | null = null;
     if (!rawHasAudibleAudio && ytVideoId) {
-      const ytSpanDur = Math.max(
-        0,
-        (Number(youtubeAudio?.endSec ?? 0) || 0) - ytStartSec
-      );
-      const probedRawDur = probedFormatDuration || (await probeDuration(rawPath, 0));
+      const probedRawDur =
+        probedFormatDuration || (await probeDuration(rawPath, ytSpanDur > 0 ? ytSpanDur : 0));
       const targetAudioDur = Math.min(240, Math.max(probedRawDur, ytSpanDur, 15) + 2);
       muxedYtAudioPath = await extractYouTubeAudioSlice(ytVideoId, ytStartSec, targetAudioDur, signal);
     }
@@ -3854,19 +3950,23 @@ async function startServer() {
     const canReuseDuration =
       probedFormatDuration > 0 && !muxedYtAudioPath && (canStreamCopyVideo || canDirectAcceptWebm);
 
+    const fallbackDuration = ytSpanDur > 0 ? Math.round(ytSpanDur * 10) / 10 : 15;
     let duration: number;
     let thumbnailUrl: string | undefined;
     if (canReuseDuration) {
       duration = probedFormatDuration;
       thumbnailUrl = await generatePosterFrame(finalPath, id);
     } else if (SERVER_RESOURCE_PROFILE.sequentialProbing) {
-      duration = await probeDuration(finalPath);
+      duration = await probeDuration(finalPath, fallbackDuration);
       thumbnailUrl = await generatePosterFrame(finalPath, id);
     } else {
       [duration, thumbnailUrl] = await Promise.all([
-        probeDuration(finalPath),
+        probeDuration(finalPath, fallbackDuration),
         generatePosterFrame(finalPath, id),
       ]);
+    }
+    if (ytSpanDur > 0 && duration < ytSpanDur * 0.85) {
+      duration = Math.round(ytSpanDur * 10) / 10;
     }
 
     return {
@@ -3883,7 +3983,7 @@ async function startServer() {
         ? {
             youtubeId: ytVideoId,
             clipStartOffset: ytStartSec,
-            clipEndOffset: Math.round((ytStartSec + duration) * 100) / 100,
+            clipEndOffset: Math.round((ytStartSec + Math.max(duration, ytSpanDur)) * 100) / 100,
           }
         : {}),
     };
@@ -4004,6 +4104,10 @@ async function startServer() {
                 : undefined,
             startSec: Number(req.body.youtubeAudio.startSec ?? 0),
             endSec: Number(req.body.youtubeAudio.endSec ?? 0),
+            hasCapturedAudio:
+              typeof req.body.youtubeAudio.hasCapturedAudio === 'boolean'
+                ? req.body.youtubeAudio.hasCapturedAudio
+                : undefined,
           }
         : undefined;
     const session = uploadId ? uploadSessions.get(uploadId) : undefined;
@@ -5502,19 +5606,16 @@ async function startServer() {
       }
 
       if (youtubeId) {
-        const probeAbort = new AbortController();
-        res.on('close', () => {
-          if (!res.writableEnded) probeAbort.abort();
-        });
         const padded = computeProbeAudioSliceWindow(
           clipStartOffset + startTime,
           Math.max(1, endTime - startTime)
         );
+        // Do not abort background pre-warm extraction when the client HTTP probe closes or unmounts:
+        // let it finish populating ytAudioCache so 1-minute+ clips are ready when recording completes.
         const extracted = await extractYouTubeAudioSlice(
           youtubeId,
           padded.startSec,
-          padded.durationSec,
-          probeAbort.signal
+          padded.durationSec
         );
         if (extracted) {
           res.json({

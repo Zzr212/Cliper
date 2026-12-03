@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AUDIO_LIBRARY_CATALOG, synthesizeAudioLibraryTrack } from './audioSynth';
 
-test('audio catalog has 16 royalty-free music tracks and 16 sound effects', () => {
+test('audio catalog has 32 royalty-free music tracks and 32 popular sound effects', () => {
   const music = AUDIO_LIBRARY_CATALOG.filter((i) => i.kind === 'music');
   const sfx = AUDIO_LIBRARY_CATALOG.filter((i) => i.kind === 'sfx');
-  assert.equal(music.length, 16);
-  assert.equal(sfx.length, 16);
+  assert.equal(music.length, 32);
+  assert.equal(sfx.length, 32);
 });
 
 test('synthesizeAudioLibraryTrack generates valid non-silent 44.1kHz stereo WAV for every catalog item', () => {
