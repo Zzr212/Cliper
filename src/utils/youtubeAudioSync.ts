@@ -14,13 +14,7 @@ export interface ReusableAudioCacheMatch {
   offsetInCachedSec: number;
 }
 
-export type TvPlayerVariant = 'tv_samsung' | 'tv_cobalt' | 'tv_simply';
-
-export interface TvPlayerRequestOptions {
-  visitorData?: string;
-  poToken?: string;
-  includeAuth?: boolean;
-}
+export type TvPlayerVariant = 'tv_samsung' | 'tv_downgraded' | 'tv_simply';
 
 export interface TvPlayerRequestSpec {
   url: string;
@@ -95,18 +89,15 @@ export function buildYouTubeStreamRequestHeaders(
 
 /**
  * Builds clean InnerTube `/youtubei/v1/player` payloads for TV profiles without
- * polluting `context.client` with mismatched device properties from other clients.
+ * polluting `context.client` with desktop/Cobalt properties from `youtubei.js`.
  */
 export function buildTvPlayerRequest(
   videoId: string,
   signatureTimestamp: number,
   variant: TvPlayerVariant,
-  accessToken?: string,
-  options?: TvPlayerRequestOptions
+  accessToken?: string
 ): TvPlayerRequestSpec {
   const sts = Number.isFinite(signatureTimestamp) && signatureTimestamp > 0 ? Math.floor(signatureTimestamp) : 20788;
-  const visitorData = options?.visitorData?.trim();
-  const poToken = options?.poToken?.trim();
 
   const profile =
     variant === 'tv_samsung'
@@ -116,7 +107,6 @@ export function buildTvPlayerRequest(
           clientVersion: '5.20260707',
           userAgent:
             'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1',
-          defaultIncludeAuth: true,
           extraClient: {
             deviceMake: 'Samsung',
             deviceModel: 'UKS9800',
@@ -124,22 +114,20 @@ export function buildTvPlayerRequest(
             osVersion: '2.4.0',
           },
         }
-      : variant === 'tv_cobalt'
+      : variant === 'tv_downgraded'
       ? {
           clientId: '7',
           clientName: 'TVHTML5',
-          clientVersion: '7.20260311.12.00',
+          clientVersion: '5.20260707',
           userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
-          defaultIncludeAuth: true,
           extraClient: {},
         }
       : {
-          clientId: '74',
+          clientId: '75',
           clientName: 'TVHTML5_SIMPLY',
           clientVersion: '1.0',
-          userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
-          // YouTube rejects TV OAuth bearer tokens on TVHTML5_SIMPLY (client ID 74)
-          defaultIncludeAuth: false,
+          userAgent:
+            'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
           extraClient: {},
         };
 
@@ -149,50 +137,34 @@ export function buildTvPlayerRequest(
     'X-Youtube-Client-Name': profile.clientId,
     'X-Youtube-Client-Version': profile.clientVersion,
     Origin: 'https://www.youtube.com',
-    'X-Origin': 'https://www.youtube.com',
-    Referer: 'https://www.youtube.com/tv',
   };
-  if (visitorData) {
-    headers['X-Goog-Visitor-Id'] = visitorData;
-  }
-  const sendAuth = options?.includeAuth ?? profile.defaultIncludeAuth;
-  if (sendAuth && accessToken?.trim()) {
+  if (accessToken?.trim()) {
     headers.Authorization = `Bearer ${accessToken.trim()}`;
   }
 
-  const clientObj: Record<string, unknown> = {
-    clientName: profile.clientName,
-    clientVersion: profile.clientVersion,
-    userAgent: profile.userAgent,
-    hl: 'en',
-    gl: 'US',
-    ...profile.extraClient,
-  };
-  if (visitorData) {
-    clientObj.visitorData = visitorData;
-  }
-
-  const payload: Record<string, unknown> = {
+  const body = JSON.stringify({
     videoId,
-    racyCheckOk: true,
-    contentCheckOk: true,
     context: {
-      client: clientObj,
+      client: {
+        clientName: profile.clientName,
+        clientVersion: profile.clientVersion,
+        userAgent: profile.userAgent,
+        hl: 'en',
+        gl: 'US',
+        ...profile.extraClient,
+      },
     },
     playbackContext: {
       contentPlaybackContext: {
         signatureTimestamp: sts,
       },
     },
-  };
-  if (poToken) {
-    payload.serviceIntegrityDimensions = { poToken };
-  }
+  });
 
   return {
     url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
     headers,
-    body: JSON.stringify(payload),
+    body,
     clientName: profile.clientName,
     clientVersion: profile.clientVersion,
     userAgent: profile.userAgent,
@@ -200,44 +172,19 @@ export function buildTvPlayerRequest(
 }
 
 /**
- * Checks whether an InnerTube format actually carries a direct URL or decipherable cipher
- * (filters out URL-less SABR-only entries returned by WEB/MWEB/ANDROID in youtubei.js v18).
- */
-export function hasDirectPlayableFormatUrl(fmt: {
-  url?: unknown;
-  signature_cipher?: unknown;
-  signatureCipher?: unknown;
-  cipher?: unknown;
-} | null | undefined): boolean {
-  if (!fmt) return false;
-  return (
-    (typeof fmt.url === 'string' && fmt.url.trim().length > 0) ||
-    (typeof fmt.signature_cipher === 'string' && fmt.signature_cipher.trim().length > 0) ||
-    (typeof fmt.signatureCipher === 'string' && fmt.signatureCipher.trim().length > 0) ||
-    (typeof fmt.cipher === 'string' && fmt.cipher.trim().length > 0)
-  );
-}
-
-/**
  * Restores the exact client version (`cver`) on deciphered URLs so `youtubei.js`'s
- * `Player.decipher()` does not overwrite `TVHTML5` `5.20260707` with legacy `7.x`,
- * and optionally attaches the BotGuard PO Token (`pot`) when not already present.
+ * `Player.decipher()` does not overwrite `TVHTML5` `5.20260707` with legacy `7.x`.
  */
 export function applyDecipheredUrlClientVersion(
   decipheredUrl: string,
   expectedClientName: string,
-  expectedClientVersion: string,
-  poToken?: string
+  expectedClientVersion: string
 ): string {
   try {
     const parsed = new URL(decipheredUrl);
     const urlClient = parsed.searchParams.get('c');
     if (!urlClient || urlClient === expectedClientName) {
       parsed.searchParams.set('cver', expectedClientVersion);
-    }
-    const cleanPot = poToken?.trim();
-    if (cleanPot && parsed.searchParams.get('sabr') !== '1' && !parsed.searchParams.get('pot')) {
-      parsed.searchParams.set('pot', cleanPot);
     }
     return parsed.toString();
   } catch {
