@@ -8,6 +8,7 @@ import {
 import { AuthScreen } from './components/AuthScreen';
 import { CaptionsHubPanel, type CaptionsSubTab } from './components/CaptionsHubPanel';
 import { ClipStudioLogo } from './components/ClipStudioLogo';
+import { CookieConsentBanner } from './components/CookieConsentBanner';
 import { FullscreenExportModal } from './components/FullscreenExportModal';
 import { GroqApiKeyModal } from './components/GroqApiKeyModal';
 import { HomeLandingPage } from './components/HomeLandingPage';
@@ -419,10 +420,33 @@ export default function App() {
     }
   }, [studioPhase, audioLibraryItems.length, audioLibraryLoading, loadAudioLibrary]);
 
-  // Lightweight privacy-respecting page visit tracking + optional role sync when terminal /setadmin promotes an active user
+  const handleMarkMessagesRead = useCallback(() => {
+    if (!authToken) return;
+    void fetch('/api/auth/messages/read', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { user?: AuthUser } | null) => {
+        if (data?.user) setAuthUser(data.user);
+      })
+      .catch(() => {});
+  }, [authToken]);
+
+  // Page visit telemetry, 15-second active time-spent heartbeat, cookie session restore & live role/ban sync
   useEffect(() => {
     const tz =
       typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined;
+    const screenRes =
+      typeof window !== 'undefined' && window.screen
+        ? `${window.screen.width}x${window.screen.height}`
+        : undefined;
+    const language = typeof navigator !== 'undefined' ? navigator.language : undefined;
+    const referrer = typeof document !== 'undefined' ? document.referrer : undefined;
+
     void fetch('/api/analytics/visit', {
       method: 'POST',
       headers: {
@@ -432,38 +456,74 @@ export default function App() {
       body: JSON.stringify({
         path: `/${studioPhase}`,
         timezone: tz,
+        screenRes,
+        language,
+        referrer,
         incrementPageView: true,
       }),
       keepalive: true,
     }).catch(() => {});
 
-    if (!authToken || (studioPhase !== 'home' && studioPhase !== 'landing' && studioPhase !== 'admin')) {
-      return;
-    }
-
     let active = true;
     const refreshMe = () => {
       void fetch('/api/auth/me', {
-        headers: { Authorization: `Bearer ${authToken}` },
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
       })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: { user?: AuthUser } | null) => {
-          if (active && data?.user) {
-            setAuthUser((prev) =>
-              prev && prev.id === data.user!.id && prev.role === data.user!.role ? prev : data.user!
-            );
+        .then(async (r) => {
+          if (r.status === 401 && authToken) {
+            if (active) {
+              setAuthUser(null);
+              setAuthToken(null);
+            }
+            return null;
+          }
+          return r.ok ? ((await r.json()) as { user?: AuthUser | null; token?: string }) : null;
+        })
+        .then((data) => {
+          if (!active || !data) return;
+          if (!data.user) {
+            if (authToken) {
+              setAuthUser(null);
+              setAuthToken(null);
+            }
+            return;
+          }
+          setAuthUser(data.user);
+          if (!authToken && data.token) {
+            setAuthToken(data.token);
           }
         })
         .catch(() => {});
     };
 
+    const sendHeartbeat = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void fetch('/api/analytics/heartbeat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({
+          path: `/${studioPhase}`,
+          deltaSec: 15,
+          timezone: tz,
+          screenRes,
+          language,
+        }),
+        keepalive: true,
+      }).catch(() => {});
+    };
+
     refreshMe();
-    const timer = window.setInterval(refreshMe, 4000);
+    const meTimer = window.setInterval(refreshMe, 4500);
+    const hbTimer = window.setInterval(sendHeartbeat, 15000);
     window.addEventListener('focus', refreshMe);
     document.addEventListener('visibilitychange', refreshMe);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.clearInterval(meTimer);
+      window.clearInterval(hbTimer);
       window.removeEventListener('focus', refreshMe);
       document.removeEventListener('visibilitychange', refreshMe);
     };
@@ -2026,12 +2086,18 @@ export default function App() {
           onSignOut={handleSignOut}
           onOpenSupport={() => setSupportOpen(true)}
           onOpenAdmin={authUser?.role === 'admin' ? () => setStudioPhase('admin') : undefined}
+          onMarkMessagesRead={handleMarkMessagesRead}
         />
         <SupportModal
           open={supportOpen}
           onClose={() => setSupportOpen(false)}
           authUser={authUser}
           authToken={authToken}
+        />
+        <CookieConsentBanner
+          onApplyPreferredPlatform={(platform) =>
+            setExportSettings((prev) => ({ ...prev, platform }))
+          }
         />
       </>
     );

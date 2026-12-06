@@ -9,6 +9,7 @@ import type {
   SupportTicketCategory,
   SupportTicketMessage,
   SupportTicketStatus,
+  VisitorTimelineEvent,
 } from '../types/studio';
 
 interface EncryptedFileEnvelope {
@@ -20,6 +21,18 @@ interface EncryptedFileEnvelope {
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function normalizeIpAddress(rawIp?: string | null): string {
+  if (!rawIp || typeof rawIp !== 'string') return 'unknown';
+  const first = rawIp.split(',')[0]?.trim() || 'unknown';
+  if (first.startsWith('::ffff:')) {
+    return first.slice(7);
+  }
+  if (first === '::1') {
+    return '127.0.0.1';
+  }
+  return first.slice(0, 64);
+}
 
 function resolveSharedMasterKey(workDir: string, envSecret?: string): Buffer {
   const cleanedEnv = envSecret?.trim();
@@ -350,6 +363,8 @@ export function classifyDeviceLabel(userAgent: string): string {
   return 'Browser';
 }
 
+const MAX_TIMELINE_EVENTS = 40;
+
 export class EncryptedAnalyticsStore {
   private readonly dbPath: string;
   private readonly key: Buffer;
@@ -419,42 +434,116 @@ export class EncryptedAnalyticsStore {
     return this.state.daily[day];
   }
 
-  recordVisit(params: {
-    ip: string;
-    userAgent: string;
-    path?: string;
-    timezone?: string;
-    incrementPageView?: boolean;
-  }): void {
-    const now = Date.now();
-    const rawFingerprint = `${params.ip || 'unknown'}|${params.userAgent || ''}`;
-    const visitorHash = crypto
+  computeVisitorHash(ip: string, userAgent: string, cookieVisitorId?: string): string {
+    if (cookieVisitorId && /^[A-Z0-9_-]{8,24}$/i.test(cookieVisitorId.trim())) {
+      return cookieVisitorId.trim().toUpperCase().slice(0, 12);
+    }
+    const cleanIp = normalizeIpAddress(ip);
+    const rawFingerprint = `${cleanIp}|${userAgent || ''}`;
+    return crypto
       .createHmac('sha256', this.key)
       .update(rawFingerprint)
       .digest('hex')
       .slice(0, 12)
       .toUpperCase();
+  }
+
+  private pushTimelineEvent(entry: AdminVisitorEntry, evt: VisitorTimelineEvent): void {
+    if (!Array.isArray(entry.timeline)) {
+      entry.timeline = [];
+    }
+    entry.timeline.unshift(evt);
+    if (entry.timeline.length > MAX_TIMELINE_EVENTS) {
+      entry.timeline.length = MAX_TIMELINE_EVENTS;
+    }
+  }
+
+  recordVisit(params: {
+    ip: string;
+    userAgent: string;
+    visitorIdCookie?: string;
+    path?: string;
+    timezone?: string;
+    screenRes?: string;
+    language?: string;
+    referrer?: string;
+    cookieConsent?: 'all' | 'essential' | 'custom';
+    userId?: string;
+    userName?: string;
+    userEmail?: string;
+    incrementPageView?: boolean;
+  }): string {
+    const now = Date.now();
+    const cleanIp = normalizeIpAddress(params.ip);
+    const visitorHash = this.computeVisitorHash(cleanIp, params.userAgent, params.visitorIdCookie);
     const cleanPath = (params.path || '/').slice(0, 80);
     const deviceLabel = classifyDeviceLabel(params.userAgent || '');
     const tz = typeof params.timezone === 'string' ? params.timezone.slice(0, 48) : undefined;
+    const screenRes =
+      typeof params.screenRes === 'string' ? params.screenRes.slice(0, 24) : undefined;
+    const language =
+      typeof params.language === 'string' ? params.language.slice(0, 24) : undefined;
+    const referrer =
+      typeof params.referrer === 'string' && params.referrer.trim()
+        ? params.referrer.trim().slice(0, 140)
+        : undefined;
 
     const existing = this.state.visitors[visitorHash];
     if (existing) {
+      // Estimate elapsed active time if returning within 3 minutes
+      const elapsedSec = Math.round((now - existing.lastSeenAt) / 1000);
+      if (elapsedSec > 0 && elapsedSec <= 180) {
+        existing.totalDurationSec = (existing.totalDurationSec || 0) + elapsedSec;
+      }
       existing.lastSeenAt = now;
+      existing.ipAddress = cleanIp;
       if (params.incrementPageView !== false) existing.visitsCount += 1;
       existing.lastPath = cleanPath;
       existing.deviceLabel = deviceLabel;
+      if (params.userAgent) existing.userAgent = params.userAgent.slice(0, 180);
       if (tz) existing.countryOrTz = tz;
+      if (screenRes) existing.screenRes = screenRes;
+      if (language) existing.language = language;
+      if (referrer) existing.referrer = referrer;
+      if (params.cookieConsent) existing.cookieConsent = params.cookieConsent;
+      if (params.userId) existing.userId = params.userId;
+      if (params.userName) existing.userName = params.userName;
+      if (params.userEmail) existing.userEmail = params.userEmail;
+      this.pushTimelineEvent(existing, {
+        timestamp: now,
+        type: 'page_view',
+        path: cleanPath,
+        detail: `Visited ${cleanPath} (${deviceLabel})`,
+      });
     } else {
-      this.state.visitors[visitorHash] = {
+      const created: AdminVisitorEntry = {
         visitorHash,
+        ipAddress: cleanIp,
         firstSeenAt: now,
         lastSeenAt: now,
         visitsCount: 1,
+        totalDurationSec: 5,
         lastPath: cleanPath,
         deviceLabel,
+        ...(params.userAgent ? { userAgent: params.userAgent.slice(0, 180) } : {}),
         ...(tz ? { countryOrTz: tz } : {}),
+        ...(screenRes ? { screenRes } : {}),
+        ...(language ? { language } : {}),
+        ...(referrer ? { referrer } : {}),
+        ...(params.cookieConsent ? { cookieConsent: params.cookieConsent } : {}),
+        ...(params.userId ? { userId: params.userId } : {}),
+        ...(params.userName ? { userName: params.userName } : {}),
+        ...(params.userEmail ? { userEmail: params.userEmail } : {}),
+        timeline: [
+          {
+            timestamp: now,
+            type: 'page_view',
+            path: cleanPath,
+            detail: `Session started on ${cleanPath} from IP ${cleanIp}`,
+          },
+        ],
       };
+      this.state.visitors[visitorHash] = created;
     }
 
     const bucket = this.ensureDailyBucket(todayKey(now));
@@ -468,6 +557,102 @@ export class EncryptedAnalyticsStore {
 
     this.dirty = true;
     this.flush();
+    return visitorHash;
+  }
+
+  recordHeartbeat(params: {
+    ip: string;
+    userAgent: string;
+    visitorIdCookie?: string;
+    path?: string;
+    deltaSec?: number;
+    timezone?: string;
+    screenRes?: string;
+    language?: string;
+    cookieConsent?: 'all' | 'essential' | 'custom';
+    userId?: string;
+    userName?: string;
+    userEmail?: string;
+  }): AdminVisitorEntry {
+    const now = Date.now();
+    const cleanIp = normalizeIpAddress(params.ip);
+    const visitorHash = this.computeVisitorHash(cleanIp, params.userAgent, params.visitorIdCookie);
+    const cleanPath = (params.path || '/').slice(0, 80);
+    const delta = Math.max(1, Math.min(120, Math.round(Number(params.deltaSec) || 15)));
+
+    let record = this.state.visitors[visitorHash];
+    if (!record) {
+      this.recordVisit({
+        ...params,
+        incrementPageView: true,
+      });
+      record = this.state.visitors[visitorHash];
+    }
+
+    record.lastSeenAt = now;
+    record.ipAddress = cleanIp;
+    record.lastPath = cleanPath;
+    record.totalDurationSec = (record.totalDurationSec || 0) + delta;
+    if (params.timezone) record.countryOrTz = params.timezone.slice(0, 48);
+    if (params.screenRes) record.screenRes = params.screenRes.slice(0, 24);
+    if (params.language) record.language = params.language.slice(0, 24);
+    if (params.cookieConsent) record.cookieConsent = params.cookieConsent;
+    if (params.userId) record.userId = params.userId;
+    if (params.userName) record.userName = params.userName;
+    if (params.userEmail) record.userEmail = params.userEmail;
+
+    // Only log heartbeat timeline event if last event was > 45s ago or path changed
+    const lastEvt = record.timeline?.[0];
+    if (!lastEvt || lastEvt.path !== cleanPath || now - lastEvt.timestamp > 45_000) {
+      this.pushTimelineEvent(record, {
+        timestamp: now,
+        type: 'heartbeat',
+        path: cleanPath,
+        detail: `Active on ${cleanPath} (+${delta}s · total ${record.totalDurationSec}s)`,
+      });
+    }
+
+    this.dirty = true;
+    this.flush();
+    return record;
+  }
+
+  recordCookieConsent(params: {
+    ip: string;
+    userAgent: string;
+    visitorIdCookie?: string;
+    consent: 'all' | 'essential' | 'custom';
+  }): string {
+    const now = Date.now();
+    const cleanIp = normalizeIpAddress(params.ip);
+    const visitorHash = this.computeVisitorHash(cleanIp, params.userAgent, params.visitorIdCookie);
+    let record = this.state.visitors[visitorHash];
+    if (!record) {
+      this.recordVisit({
+        ip: cleanIp,
+        userAgent: params.userAgent,
+        visitorIdCookie: params.visitorIdCookie,
+        cookieConsent: params.consent,
+        incrementPageView: false,
+      });
+      record = this.state.visitors[visitorHash];
+    }
+    record.cookieConsent = params.consent;
+    record.lastSeenAt = now;
+    this.pushTimelineEvent(record, {
+      timestamp: now,
+      type: 'cookie_consent',
+      path: record.lastPath || '/',
+      detail: `Cookie preference saved: ${params.consent}`,
+    });
+    this.dirty = true;
+    this.flush();
+    return visitorHash;
+  }
+
+  getVisitorReport(visitorHash: string): AdminVisitorEntry | null {
+    const key = visitorHash.trim().toUpperCase();
+    return this.state.visitors[key] ?? null;
   }
 
   recordEvent(kind: 'upload' | 'export' | 'yt-sync'): void {
@@ -488,6 +673,7 @@ export class EncryptedAnalyticsStore {
   getSummary(extra: {
     totalUsers: number;
     adminUsers: number;
+    bannedUsers?: number;
     openTickets: number;
     totalTickets: number;
     system: AdminOverviewData['system'];
@@ -512,12 +698,13 @@ export class EncryptedAnalyticsStore {
 
     const recentVisitors = [...allVisitors]
       .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-      .slice(0, 60);
+      .slice(0, 80);
 
     return {
       stats: {
         totalUsers: extra.totalUsers,
         adminUsers: extra.adminUsers,
+        bannedUsers: extra.bannedUsers ?? 0,
         totalUniqueVisitors: allVisitors.length,
         totalPageViews: this.state.totalPageViews,
         activeVisitors24h,

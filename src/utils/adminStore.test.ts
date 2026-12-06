@@ -110,7 +110,41 @@ test('EncryptedAnalyticsStore tracks unique visitors, daily stats, and upload/ex
     assert.equal(summary.daily.length, 14);
     const deviceLabels = summary.recentVisitors.map((v) => v.deviceLabel).sort();
     assert.deepEqual(deviceLabels, ['iPhone Mobile', 'macOS Desktop']);
+
+    // Record heartbeat & cookie consent and fetch full visitor dossier
+    const vHash = store.recordVisit({
+      ip: '::ffff:89.105.90.53',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      path: '/home',
+      screenRes: '1920x1080',
+      language: 'bs-BA',
+      userId: 'CS-1001',
+      userName: 'Adnan',
+      userEmail: 'adnan@clipperbalkan.com',
+    });
+    store.recordHeartbeat({
+      ip: '89.105.90.53',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      visitorIdCookie: vHash,
+      path: '/studio',
+      deltaSec: 45,
+    });
+    store.recordCookieConsent({
+      ip: '89.105.90.53',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      visitorIdCookie: vHash,
+      consent: 'all',
+    });
+
+    const report = store.getVisitorReport(vHash);
+    assert.ok(report);
+    assert.equal(report?.ipAddress, '89.105.90.53');
+    assert.ok((report?.totalDurationSec ?? 0) >= 50);
+    assert.equal(report?.cookieConsent, 'all');
+    assert.equal(report?.userId, 'CS-1001');
+    assert.ok((report?.timeline?.length ?? 0) >= 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+

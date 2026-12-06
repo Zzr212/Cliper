@@ -167,3 +167,70 @@ test('EncryptedUserStore assigns sequential CS-1001+ Account IDs, supports admin
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('EncryptedUserStore enforces account bans, direct admin messaging, brute-force lockouts, and security logs', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'klipstudio-userdb-sec-'));
+  try {
+    const store = new EncryptedUserStore({
+      workDir: tmpDir,
+      secretKey: 'security-unit-test-secret-key-ok!',
+    });
+
+    const reg = store.register({
+      name: 'Tarik Creator',
+      email: 'tarik@clipperbalkan.com',
+      password: 'Password123',
+      ip: '89.105.90.12',
+    });
+    assert.equal(reg.ok, true);
+    if (!reg.ok) return;
+
+    // Direct admin message delivery & mark read
+    const msgRes = store.sendAdminMessage('CS-1001', {
+      title: 'Welcome Notice',
+      body: 'Your account has been verified.',
+      senderName: 'Admin',
+      ip: '127.0.0.1',
+    });
+    assert.equal(msgRes.ok, true);
+    if (msgRes.ok) {
+      assert.equal(msgRes.user.messages?.length, 1);
+      assert.equal(msgRes.user.messages?.[0]?.read, false);
+    }
+
+    const afterRead = store.markUserMessagesRead('CS-1001');
+    assert.equal(afterRead?.messages?.[0]?.read, true);
+
+    // Ban user -> immediately revokes active session and blocks login
+    const banRes = store.setBanStatus('CS-1001', true, 'Spamming exports');
+    assert.equal(banRes.ok, true);
+    assert.equal(store.verifySession(reg.token), null);
+
+    const blockedLogin = store.login({
+      email: 'tarik@clipperbalkan.com',
+      password: 'Password123',
+    });
+    assert.equal(blockedLogin.ok, false);
+    if (!blockedLogin.ok) {
+      assert.equal(blockedLogin.status, 403);
+      assert.match(blockedLogin.error, /Spamming exports/);
+    }
+
+    // Unban user -> login succeeds again
+    store.setBanStatus('CS-1001', false);
+    const unbannedLogin = store.login({
+      email: 'tarik@clipperbalkan.com',
+      password: 'Password123',
+    });
+    assert.equal(unbannedLogin.ok, true);
+
+    // Security logs captured all events
+    const logs = store.listSecurityLogs({ userId: 'CS-1001' });
+    assert.ok(logs.some((l) => l.event === 'ban'));
+    assert.ok(logs.some((l) => l.event === 'unban'));
+    assert.ok(logs.some((l) => l.event === 'admin_message'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

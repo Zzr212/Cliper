@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import type { AdminDirectMessage, UserSecurityLogEntry } from '../types/studio';
 
 export type UserRole = 'user' | 'admin';
 
@@ -13,6 +14,11 @@ export interface PublicUser {
   lastActiveAt: number;
   uploadsCount: number;
   exportsCount: number;
+  banned?: boolean;
+  banReason?: string;
+  bannedAt?: number;
+  lastIp?: string;
+  messages?: AdminDirectMessage[];
 }
 
 interface StoredUserRecord extends PublicUser {
@@ -37,6 +43,10 @@ interface SessionRecord {
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const MAX_SECURITY_LOGS = 400;
+const BRUTE_FORCE_WINDOW_MS = 10 * 60 * 1000;
+const BRUTE_FORCE_LOCKOUT_MS = 3 * 60 * 1000;
+const BRUTE_FORCE_MAX_FAILS = 5;
 
 export function normalizeEmail(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -157,8 +167,13 @@ export class EncryptedUserStore {
   private readonly dbPath: string;
   private readonly key: Buffer;
   private users: StoredUserRecord[] = [];
+  private securityLogs: UserSecurityLogEntry[] = [];
   private loadedMtimeMs = 0;
   private readonly sessions = new Map<string, SessionRecord>();
+  private readonly loginFailures = new Map<
+    string,
+    { timestamps: number[]; lockedUntil: number }
+  >();
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(options: { workDir: string; secretKey?: string }) {
@@ -171,6 +186,18 @@ export class EncryptedUserStore {
 
   private normalizeStoredRecord(raw: Partial<StoredUserRecord>): StoredUserRecord {
     const createdAt = Number(raw.createdAt) || Date.now();
+    const messages: AdminDirectMessage[] = Array.isArray(raw.messages)
+      ? raw.messages
+          .filter((m) => m && typeof m.body === 'string')
+          .map((m) => ({
+            id: String(m.id || `msg_${crypto.randomBytes(4).toString('hex')}`),
+            title: String(m.title || 'System Notice'),
+            body: String(m.body || ''),
+            senderName: String(m.senderName || 'Administrator'),
+            createdAt: Number(m.createdAt) || createdAt,
+            read: Boolean(m.read),
+          }))
+      : [];
     return {
       id: String(raw.id || ''),
       name: String(raw.name || 'User'),
@@ -180,15 +207,23 @@ export class EncryptedUserStore {
       lastActiveAt: Number(raw.lastActiveAt) || createdAt,
       uploadsCount: Math.max(0, Number(raw.uploadsCount) || 0),
       exportsCount: Math.max(0, Number(raw.exportsCount) || 0),
+      banned: Boolean(raw.banned),
+      ...(raw.banReason ? { banReason: String(raw.banReason) } : {}),
+      ...(raw.bannedAt ? { bannedAt: Number(raw.bannedAt) } : {}),
+      ...(raw.lastIp ? { lastIp: String(raw.lastIp) } : {}),
+      messages,
       passwordSalt: String(raw.passwordSalt || ''),
       passwordHash: String(raw.passwordHash || ''),
     };
   }
 
-  private encryptPayload(users: StoredUserRecord[]): string {
+  private encryptPayload(users: StoredUserRecord[], securityLogs: UserSecurityLogEntry[]): string {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', this.key, iv);
-    const plaintext = JSON.stringify({ users });
+    const plaintext = JSON.stringify({
+      users,
+      securityLogs: securityLogs.slice(0, MAX_SECURITY_LOGS),
+    });
     const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
     const envelope: EncryptedDbFile = {
@@ -201,7 +236,10 @@ export class EncryptedUserStore {
     return JSON.stringify(envelope);
   }
 
-  private decryptPayload(raw: string): StoredUserRecord[] {
+  private decryptPayload(raw: string): {
+    users: StoredUserRecord[];
+    securityLogs: UserSecurityLogEntry[];
+  } {
     const parsed = JSON.parse(raw) as Partial<EncryptedDbFile>;
     if (
       parsed.version !== 1 ||
@@ -222,13 +260,22 @@ export class EncryptedUserStore {
       decipher.update(Buffer.from(parsed.ciphertext, 'base64')),
       decipher.final(),
     ]).toString('utf8');
-    const data = JSON.parse(decrypted) as { users?: Partial<StoredUserRecord>[] };
-    return Array.isArray(data.users) ? data.users.map((u) => this.normalizeStoredRecord(u)) : [];
+    const data = JSON.parse(decrypted) as {
+      users?: Partial<StoredUserRecord>[];
+      securityLogs?: UserSecurityLogEntry[];
+    };
+    return {
+      users: Array.isArray(data.users) ? data.users.map((u) => this.normalizeStoredRecord(u)) : [],
+      securityLogs: Array.isArray(data.securityLogs)
+        ? data.securityLogs.slice(0, MAX_SECURITY_LOGS)
+        : [],
+    };
   }
 
   private loadFromDisk(): void {
     if (!fs.existsSync(this.dbPath)) {
       this.users = [];
+      this.securityLogs = [];
       this.loadedMtimeMs = 0;
       return;
     }
@@ -236,9 +283,12 @@ export class EncryptedUserStore {
       const stat = fs.statSync(this.dbPath);
       this.loadedMtimeMs = stat.mtimeMs;
       const raw = fs.readFileSync(this.dbPath, 'utf8');
-      this.users = this.decryptPayload(raw);
+      const loaded = this.decryptPayload(raw);
+      this.users = loaded.users;
+      this.securityLogs = loaded.securityLogs;
     } catch {
       this.users = [];
+      this.securityLogs = [];
     }
   }
 
@@ -259,7 +309,7 @@ export class EncryptedUserStore {
   }
 
   private saveToDisk(): void {
-    const serialized = this.encryptPayload(this.users);
+    const serialized = this.encryptPayload(this.users, this.securityLogs);
     const tmpPath = `${this.dbPath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     fs.writeFileSync(tmpPath, serialized, { mode: 0o600 });
     fs.renameSync(tmpPath, this.dbPath);
@@ -272,7 +322,7 @@ export class EncryptedUserStore {
   }
 
   private saveToDiskAsync(): Promise<void> {
-    const serialized = this.encryptPayload(this.users);
+    const serialized = this.encryptPayload(this.users, this.securityLogs);
     const task = async () => {
       const tmpPath = `${this.dbPath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       await fs.promises.writeFile(tmpPath, serialized, { mode: 0o600 });
@@ -315,7 +365,96 @@ export class EncryptedUserStore {
       lastActiveAt: user.lastActiveAt || user.createdAt,
       uploadsCount: user.uploadsCount || 0,
       exportsCount: user.exportsCount || 0,
+      banned: Boolean(user.banned),
+      ...(user.banReason ? { banReason: user.banReason } : {}),
+      ...(user.bannedAt ? { bannedAt: user.bannedAt } : {}),
+      ...(user.lastIp ? { lastIp: user.lastIp } : {}),
+      messages: Array.isArray(user.messages) ? [...user.messages] : [],
     };
+  }
+
+  private findInternalUser(idOrEmail: string): StoredUserRecord | undefined {
+    const raw = idOrEmail.trim();
+    if (!raw) return undefined;
+    const upper = raw.toUpperCase();
+    const lower = raw.toLowerCase();
+    const numericId = /^\d+$/.test(raw) ? `CS-${raw}` : '';
+    return this.users.find(
+      (u) =>
+        u.id.toUpperCase() === upper ||
+        (numericId && u.id.toUpperCase() === numericId) ||
+        u.email === lower
+    );
+  }
+
+  private pushSecurityLogInternal(
+    entry: Omit<UserSecurityLogEntry, 'id' | 'timestamp'> & { timestamp?: number }
+  ): UserSecurityLogEntry {
+    const logItem: UserSecurityLogEntry = {
+      id: `log_${crypto.randomBytes(5).toString('hex')}`,
+      timestamp: entry.timestamp ?? Date.now(),
+      event: entry.event,
+      ...(entry.userId ? { userId: entry.userId } : {}),
+      ...(entry.email ? { email: entry.email } : {}),
+      ...(entry.ip ? { ip: entry.ip } : {}),
+      ...(entry.userAgent ? { userAgent: entry.userAgent.slice(0, 140) } : {}),
+      ...(entry.detail ? { detail: entry.detail.slice(0, 280) } : {}),
+    };
+    this.securityLogs.unshift(logItem);
+    if (this.securityLogs.length > MAX_SECURITY_LOGS) {
+      this.securityLogs.length = MAX_SECURITY_LOGS;
+    }
+    return logItem;
+  }
+
+  recordSecurityLog(
+    entry: Omit<UserSecurityLogEntry, 'id' | 'timestamp'> & { timestamp?: number }
+  ): UserSecurityLogEntry {
+    this.syncFromDiskIfUpdated();
+    const item = this.pushSecurityLogInternal(entry);
+    this.saveToDisk();
+    return item;
+  }
+
+  listSecurityLogs(filter?: { userId?: string; limit?: number }): UserSecurityLogEntry[] {
+    this.syncFromDiskIfUpdated();
+    const targetId = filter?.userId?.trim().toUpperCase();
+    const limit = Math.max(1, Math.min(300, filter?.limit ?? 100));
+    const list = targetId
+      ? this.securityLogs.filter((l) => l.userId?.toUpperCase() === targetId)
+      : this.securityLogs;
+    return list.slice(0, limit);
+  }
+
+  private checkBruteForceLock(email: string): { locked: boolean; retryAfterSec: number } {
+    const now = Date.now();
+    const rec = this.loginFailures.get(email);
+    if (!rec) return { locked: false, retryAfterSec: 0 };
+    if (rec.lockedUntil > now) {
+      return {
+        locked: true,
+        retryAfterSec: Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000)),
+      };
+    }
+    return { locked: false, retryAfterSec: 0 };
+  }
+
+  private recordLoginFailure(email: string): boolean {
+    const now = Date.now();
+    const cutoff = now - BRUTE_FORCE_WINDOW_MS;
+    const rec = this.loginFailures.get(email) ?? { timestamps: [], lockedUntil: 0 };
+    const fresh = rec.timestamps.filter((t) => t > cutoff);
+    fresh.push(now);
+    const locked = fresh.length >= BRUTE_FORCE_MAX_FAILS;
+    this.loginFailures.set(email, {
+      timestamps: fresh,
+      lockedUntil: locked ? now + BRUTE_FORCE_LOCKOUT_MS : rec.lockedUntil,
+    });
+    return locked;
+  }
+
+  private clearLoginFailures(email: string): void {
+    this.loginFailures.delete(email);
   }
 
   private createSession(userId: string): string {
@@ -353,58 +492,235 @@ export class EncryptedUserStore {
 
   findUserByQuery(idOrEmail: string): PublicUser | null {
     this.syncFromDiskIfUpdated();
-    const raw = idOrEmail.trim();
-    if (!raw) return null;
-    const upper = raw.toUpperCase();
-    const lower = raw.toLowerCase();
-    const numericId = /^\d+$/.test(raw) ? `CS-${raw}` : '';
-    const found = this.users.find(
-      (u) =>
-        u.id.toUpperCase() === upper ||
-        (numericId && u.id.toUpperCase() === numericId) ||
-        u.email === lower
-    );
+    const found = this.findInternalUser(idOrEmail);
     return found ? this.toPublicUser(found) : null;
   }
 
   promoteAdminById(
     idOrEmail: string,
-    targetRole: UserRole = 'admin'
+    targetRole: UserRole = 'admin',
+    meta?: { ip?: string; actorId?: string }
   ): { ok: true; user: PublicUser; changed: boolean } | { ok: false; error: string } {
     this.syncFromDiskIfUpdated();
     const raw = idOrEmail.trim();
     if (!raw) {
       return { ok: false, error: 'Please specify a user Account ID (e.g. CS-1001) or email.' };
     }
-    const upper = raw.toUpperCase();
-    const lower = raw.toLowerCase();
-    const numericId = /^\d+$/.test(raw) ? `CS-${raw}` : '';
-    const found = this.users.find(
-      (u) =>
-        u.id.toUpperCase() === upper ||
-        (numericId && u.id.toUpperCase() === numericId) ||
-        u.email === lower
-    );
+    const found = this.findInternalUser(raw);
     if (!found) {
       return { ok: false, error: `No registered account matches "${raw}".` };
     }
     const changed = found.role !== targetRole;
     found.role = targetRole;
     if (changed) {
+      this.pushSecurityLogInternal({
+        userId: found.id,
+        email: found.email,
+        event: 'role_change',
+        ip: meta?.ip,
+        detail: `Role updated to ${targetRole}${meta?.actorId ? ` by ${meta.actorId}` : ''}`,
+      });
       this.saveToDisk();
     }
     return { ok: true, user: this.toPublicUser(found), changed };
   }
 
-  touchUserActivity(userId: string): void {
+  setBanStatus(
+    idOrEmail: string,
+    banned: boolean,
+    reason?: string,
+    meta?: { ip?: string; actorId?: string }
+  ): { ok: true; user: PublicUser } | { ok: false; error: string } {
+    this.syncFromDiskIfUpdated();
+    const found = this.findInternalUser(idOrEmail);
+    if (!found) {
+      return { ok: false, error: `No registered account matches "${idOrEmail}".` };
+    }
+    const cleanReason =
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim().slice(0, 220)
+        : 'Violation of terms or security policy';
+    found.banned = Boolean(banned);
+    if (banned) {
+      found.banReason = cleanReason;
+      found.bannedAt = Date.now();
+      // Immediately terminate all active sessions for banned user
+      for (const [tok, sess] of this.sessions.entries()) {
+        if (sess.userId === found.id) {
+          this.sessions.delete(tok);
+        }
+      }
+    } else {
+      delete found.banReason;
+      delete found.bannedAt;
+    }
+
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: banned ? 'ban' : 'unban',
+      ip: meta?.ip,
+      detail: banned
+        ? `Account suspended (${cleanReason})${meta?.actorId ? ` by ${meta.actorId}` : ''}`
+        : `Account suspension lifted${meta?.actorId ? ` by ${meta.actorId}` : ''}`,
+    });
+    this.saveToDisk();
+    return { ok: true, user: this.toPublicUser(found) };
+  }
+
+  sendAdminMessage(
+    idOrEmail: string,
+    input: { title: unknown; body: unknown; senderName?: string; ip?: string; actorId?: string }
+  ):
+    | { ok: true; user: PublicUser; message: AdminDirectMessage }
+    | { ok: false; status: number; error: string } {
+    this.syncFromDiskIfUpdated();
+    const found = this.findInternalUser(idOrEmail);
+    if (!found) {
+      return { ok: false, status: 404, error: 'Target user account not found.' };
+    }
+    const title =
+      typeof input.title === 'string' && input.title.trim()
+        ? input.title.trim().slice(0, 120)
+        : 'Message from ClipStudio Administrator';
+    const body = typeof input.body === 'string' ? input.body.trim() : '';
+    if (body.length < 2 || body.length > 2000) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Message body must be between 2 and 2000 characters.',
+      };
+    }
+    const msg: AdminDirectMessage = {
+      id: `adm_${crypto.randomBytes(5).toString('hex')}`,
+      title,
+      body,
+      senderName: (input.senderName || 'Administrator').trim(),
+      createdAt: Date.now(),
+      read: false,
+    };
+    const existing = Array.isArray(found.messages) ? found.messages : [];
+    found.messages = [msg, ...existing].slice(0, 30);
+
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: 'admin_message',
+      ip: input.ip,
+      detail: `Direct message sent: "${title}"`,
+    });
+    this.saveToDisk();
+    return { ok: true, user: this.toPublicUser(found), message: msg };
+  }
+
+  markUserMessagesRead(userId: string, messageId?: string): PublicUser | null {
+    this.syncFromDiskIfUpdated();
+    const found = this.users.find((u) => u.id === userId);
+    if (!found) return null;
+    if (Array.isArray(found.messages)) {
+      let changed = false;
+      for (const m of found.messages) {
+        if (!messageId || m.id === messageId) {
+          if (!m.read) {
+            m.read = true;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        this.saveToDisk();
+      }
+    }
+    return this.toPublicUser(found);
+  }
+
+  revokeUserSessions(
+    idOrEmail: string,
+    meta?: { ip?: string; actorId?: string }
+  ): { ok: true; revokedCount: number; user: PublicUser } | { ok: false; error: string } {
+    this.syncFromDiskIfUpdated();
+    const found = this.findInternalUser(idOrEmail);
+    if (!found) {
+      return { ok: false, error: 'User account not found.' };
+    }
+    let revokedCount = 0;
+    for (const [tok, sess] of this.sessions.entries()) {
+      if (sess.userId === found.id) {
+        this.sessions.delete(tok);
+        revokedCount += 1;
+      }
+    }
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: 'session_revoke',
+      ip: meta?.ip,
+      detail: `Revoked ${revokedCount} active session(s)${meta?.actorId ? ` by ${meta.actorId}` : ''}`,
+    });
+    this.saveToDisk();
+    return { ok: true, revokedCount, user: this.toPublicUser(found) };
+  }
+
+  resetUserStats(
+    idOrEmail: string,
+    meta?: { ip?: string; actorId?: string }
+  ): { ok: true; user: PublicUser } | { ok: false; error: string } {
+    this.syncFromDiskIfUpdated();
+    const found = this.findInternalUser(idOrEmail);
+    if (!found) {
+      return { ok: false, error: 'User account not found.' };
+    }
+    found.uploadsCount = 0;
+    found.exportsCount = 0;
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: 'stats_reset',
+      ip: meta?.ip,
+      detail: `Upload & export counters reset to 0${meta?.actorId ? ` by ${meta.actorId}` : ''}`,
+    });
+    this.saveToDisk();
+    return { ok: true, user: this.toPublicUser(found) };
+  }
+
+  deleteUser(
+    idOrEmail: string,
+    meta?: { ip?: string; actorId?: string }
+  ): { ok: true; deletedId: string } | { ok: false; error: string } {
+    this.syncFromDiskIfUpdated();
+    const found = this.findInternalUser(idOrEmail);
+    if (!found) {
+      return { ok: false, error: 'User account not found.' };
+    }
+    for (const [tok, sess] of this.sessions.entries()) {
+      if (sess.userId === found.id) {
+        this.sessions.delete(tok);
+      }
+    }
+    this.users = this.users.filter((u) => u.id !== found.id);
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: 'account_delete',
+      ip: meta?.ip,
+      detail: `Account ${found.id} (${found.email}) deleted${meta?.actorId ? ` by ${meta.actorId}` : ''}`,
+    });
+    this.saveToDisk();
+    return { ok: true, deletedId: found.id };
+  }
+
+  touchUserActivity(userId: string, ip?: string): void {
     this.syncFromDiskIfUpdated();
     const found = this.users.find((u) => u.id === userId);
     if (!found) return;
     found.lastActiveAt = Date.now();
+    if (ip && ip !== 'unknown') {
+      found.lastIp = ip;
+    }
     this.saveToDisk();
   }
 
-  incrementUserStat(userId: string, field: 'uploads' | 'exports'): void {
+  incrementUserStat(userId: string, field: 'uploads' | 'exports', ip?: string): void {
     this.syncFromDiskIfUpdated();
     const found = this.users.find((u) => u.id === userId);
     if (!found) return;
@@ -414,6 +730,16 @@ export class EncryptedUserStore {
       found.exportsCount = (found.exportsCount || 0) + 1;
     }
     found.lastActiveAt = Date.now();
+    if (ip && ip !== 'unknown') {
+      found.lastIp = ip;
+    }
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: field === 'uploads' ? 'upload' : 'export',
+      ip,
+      detail: field === 'uploads' ? 'Clip uploaded to studio' : 'Clip rendered and exported',
+    });
     this.saveToDisk();
   }
 
@@ -421,6 +747,8 @@ export class EncryptedUserStore {
     name: unknown;
     email: unknown;
     password: unknown;
+    ip?: string;
+    userAgent?: string;
   }):
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string } {
@@ -448,10 +776,21 @@ export class EncryptedUserStore {
       lastActiveAt: now,
       uploadsCount: 0,
       exportsCount: 0,
+      banned: false,
+      ...(input.ip ? { lastIp: input.ip } : {}),
+      messages: [],
       passwordSalt: salt,
       passwordHash: hash,
     };
     this.users.push(record);
+    this.pushSecurityLogInternal({
+      userId: record.id,
+      email: record.email,
+      event: 'register',
+      ip: input.ip,
+      userAgent: input.userAgent,
+      detail: `Registered account ${record.id}`,
+    });
     this.saveToDisk();
 
     const token = this.createSession(record.id);
@@ -462,6 +801,8 @@ export class EncryptedUserStore {
     name: unknown;
     email: unknown;
     password: unknown;
+    ip?: string;
+    userAgent?: string;
   }): Promise<
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string }
@@ -499,10 +840,21 @@ export class EncryptedUserStore {
       lastActiveAt: now,
       uploadsCount: 0,
       exportsCount: 0,
+      banned: false,
+      ...(input.ip ? { lastIp: input.ip } : {}),
+      messages: [],
       passwordSalt: salt,
       passwordHash: hash,
     };
     this.users.push(record);
+    this.pushSecurityLogInternal({
+      userId: record.id,
+      email: record.email,
+      event: 'register',
+      ip: input.ip,
+      userAgent: input.userAgent,
+      detail: `Registered account ${record.id}`,
+    });
     await this.saveToDiskAsync();
 
     const token = this.createSession(record.id);
@@ -512,6 +864,8 @@ export class EncryptedUserStore {
   login(input: {
     email: unknown;
     password: unknown;
+    ip?: string;
+    userAgent?: string;
   }):
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string } {
@@ -521,12 +875,72 @@ export class EncryptedUserStore {
       return { ok: false, status: 400, error: validated.error };
     }
 
+    const lock = this.checkBruteForceLock(validated.email);
+    if (lock.locked) {
+      this.pushSecurityLogInternal({
+        email: validated.email,
+        event: 'login_blocked',
+        ip: input.ip,
+        userAgent: input.userAgent,
+        detail: `Temporary brute-force lockout (${lock.retryAfterSec}s remaining)`,
+      });
+      this.saveToDisk();
+      return {
+        ok: false,
+        status: 429,
+        error: `Too many failed sign-in attempts. Please wait ${lock.retryAfterSec} seconds and try again.`,
+      };
+    }
+
     const found = this.users.find((u) => u.email === validated.email);
     if (!found || !verifyPassword(validated.password, found.passwordSalt, found.passwordHash)) {
+      const triggeredLock = this.recordLoginFailure(validated.email);
+      this.pushSecurityLogInternal({
+        userId: found?.id,
+        email: validated.email,
+        event: triggeredLock ? 'login_blocked' : 'login_failed',
+        ip: input.ip,
+        userAgent: input.userAgent,
+        detail: triggeredLock
+          ? 'Incorrect password triggered temporary account protection lock'
+          : 'Incorrect email or password attempt',
+      });
+      this.saveToDisk();
       return { ok: false, status: 401, error: 'Incorrect email or password.' };
     }
 
+    if (found.banned) {
+      this.pushSecurityLogInternal({
+        userId: found.id,
+        email: found.email,
+        event: 'login_blocked',
+        ip: input.ip,
+        userAgent: input.userAgent,
+        detail: `Banned account attempted login (${found.banReason || 'suspended'})`,
+      });
+      this.saveToDisk();
+      return {
+        ok: false,
+        status: 403,
+        error: found.banReason
+          ? `Account suspended by administrator: ${found.banReason}`
+          : 'Your account has been suspended by an administrator.',
+      };
+    }
+
+    this.clearLoginFailures(validated.email);
     found.lastActiveAt = Date.now();
+    if (input.ip && input.ip !== 'unknown') {
+      found.lastIp = input.ip;
+    }
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: 'login_success',
+      ip: input.ip,
+      userAgent: input.userAgent,
+      detail: 'Signed in successfully',
+    });
     this.saveToDisk();
 
     const token = this.createSession(found.id);
@@ -536,6 +950,8 @@ export class EncryptedUserStore {
   async loginAsync(input: {
     email: unknown;
     password: unknown;
+    ip?: string;
+    userAgent?: string;
   }): Promise<
     | { ok: true; user: PublicUser; token: string }
     | { ok: false; status: number; error: string }
@@ -546,15 +962,75 @@ export class EncryptedUserStore {
       return { ok: false, status: 400, error: validated.error };
     }
 
+    const lock = this.checkBruteForceLock(validated.email);
+    if (lock.locked) {
+      this.pushSecurityLogInternal({
+        email: validated.email,
+        event: 'login_blocked',
+        ip: input.ip,
+        userAgent: input.userAgent,
+        detail: `Temporary brute-force lockout (${lock.retryAfterSec}s remaining)`,
+      });
+      await this.saveToDiskAsync();
+      return {
+        ok: false,
+        status: 429,
+        error: `Too many failed sign-in attempts. Please wait ${lock.retryAfterSec} seconds and try again.`,
+      };
+    }
+
     const found = this.users.find((u) => u.email === validated.email);
     if (
       !found ||
       !(await verifyPasswordAsync(validated.password, found.passwordSalt, found.passwordHash))
     ) {
+      const triggeredLock = this.recordLoginFailure(validated.email);
+      this.pushSecurityLogInternal({
+        userId: found?.id,
+        email: validated.email,
+        event: triggeredLock ? 'login_blocked' : 'login_failed',
+        ip: input.ip,
+        userAgent: input.userAgent,
+        detail: triggeredLock
+          ? 'Incorrect password triggered temporary account protection lock'
+          : 'Incorrect email or password attempt',
+      });
+      await this.saveToDiskAsync();
       return { ok: false, status: 401, error: 'Incorrect email or password.' };
     }
 
+    if (found.banned) {
+      this.pushSecurityLogInternal({
+        userId: found.id,
+        email: found.email,
+        event: 'login_blocked',
+        ip: input.ip,
+        userAgent: input.userAgent,
+        detail: `Banned account attempted login (${found.banReason || 'suspended'})`,
+      });
+      await this.saveToDiskAsync();
+      return {
+        ok: false,
+        status: 403,
+        error: found.banReason
+          ? `Account suspended by administrator: ${found.banReason}`
+          : 'Your account has been suspended by an administrator.',
+      };
+    }
+
+    this.clearLoginFailures(validated.email);
     found.lastActiveAt = Date.now();
+    if (input.ip && input.ip !== 'unknown') {
+      found.lastIp = input.ip;
+    }
+    this.pushSecurityLogInternal({
+      userId: found.id,
+      email: found.email,
+      event: 'login_success',
+      ip: input.ip,
+      userAgent: input.userAgent,
+      detail: 'Signed in successfully',
+    });
     await this.saveToDiskAsync();
 
     const token = this.createSession(found.id);
@@ -572,7 +1048,10 @@ export class EncryptedUserStore {
       return null;
     }
     const user = this.users.find((u) => u.id === rec.userId);
-    if (!user) return null;
+    if (!user || user.banned) {
+      this.sessions.delete(cleaned);
+      return null;
+    }
     return this.toPublicUser(user);
   }
 

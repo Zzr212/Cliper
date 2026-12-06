@@ -108,6 +108,39 @@ export interface WatermarkSettings {
   scale: number; // 0.5 to 2.4
 }
 
+export interface AdminDirectMessage {
+  id: string;
+  title: string;
+  body: string;
+  senderName: string;
+  createdAt: number;
+  read: boolean;
+}
+
+export interface UserSecurityLogEntry {
+  id: string;
+  timestamp: number;
+  userId?: string;
+  email?: string;
+  event:
+    | 'register'
+    | 'login_success'
+    | 'login_failed'
+    | 'login_blocked'
+    | 'role_change'
+    | 'ban'
+    | 'unban'
+    | 'admin_message'
+    | 'session_revoke'
+    | 'stats_reset'
+    | 'account_delete'
+    | 'upload'
+    | 'export';
+  ip?: string;
+  userAgent?: string;
+  detail?: string;
+}
+
 export interface AuthUser {
   id: string;
   name: string;
@@ -117,6 +150,11 @@ export interface AuthUser {
   lastActiveAt?: number;
   uploadsCount?: number;
   exportsCount?: number;
+  banned?: boolean;
+  banReason?: string;
+  bannedAt?: number;
+  lastIp?: string;
+  messages?: AdminDirectMessage[];
 }
 
 export interface QueueStatusInfo {
@@ -513,16 +551,39 @@ export interface AdminUserRow {
   lastActiveAt: number;
   uploadsCount: number;
   exportsCount: number;
+  banned?: boolean;
+  banReason?: string;
+  bannedAt?: number;
+  lastIp?: string;
+  messages?: AdminDirectMessage[];
+}
+
+export interface VisitorTimelineEvent {
+  timestamp: number;
+  type: 'page_view' | 'heartbeat' | 'upload' | 'export' | 'login' | 'cookie_consent';
+  path: string;
+  detail?: string;
 }
 
 export interface AdminVisitorEntry {
   visitorHash: string;
+  ipAddress?: string;
   firstSeenAt: number;
   lastSeenAt: number;
   visitsCount: number;
+  totalDurationSec?: number;
   lastPath: string;
   deviceLabel: string;
+  userAgent?: string;
   countryOrTz?: string;
+  screenRes?: string;
+  language?: string;
+  referrer?: string;
+  cookieConsent?: 'all' | 'essential' | 'custom';
+  userId?: string;
+  userName?: string;
+  userEmail?: string;
+  timeline?: VisitorTimelineEvent[];
 }
 
 export interface AdminDailyStat {
@@ -537,6 +598,7 @@ export interface AdminOverviewData {
   stats: {
     totalUsers: number;
     adminUsers: number;
+    bannedUsers?: number;
     totalUniqueVisitors: number;
     totalPageViews: number;
     activeVisitors24h: number;
@@ -559,4 +621,5 @@ export interface AdminOverviewData {
   daily: AdminDailyStat[];
   recentVisitors: AdminVisitorEntry[];
 }
+
 

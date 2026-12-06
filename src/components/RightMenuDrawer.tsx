@@ -1,21 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import {
-  ArrowRight,
-  Check,
-  ChevronRight,
-  Copy,
-  FileText,
-  HelpCircle,
-  Layers,
-  LifeBuoy,
-  LogIn,
-  LogOut,
-  Scissors,
-  Shield,
-  Sparkles,
-  UserPlus,
-  X,
-} from 'lucide-react';
+import { ArrowUpRight, Bell, Check, Copy, Shield, X } from 'lucide-react';
 import { ClipStudioLogo } from './ClipStudioLogo';
 import type { AuthUser } from '../types/studio';
 
@@ -29,6 +13,7 @@ interface RightMenuDrawerProps {
   onOpenAdmin?: () => void;
   onCreateClip?: () => void;
   onOpenTerms?: () => void;
+  onMarkMessagesRead?: () => void;
   variant?: 'home' | 'landing';
 }
 
@@ -38,33 +23,44 @@ export const TopMenuTriggerButton: React.FC<{
   testId?: string;
 }> = ({ onClick, authUser, testId = 'top-menu-drawer-btn' }) => {
   const isAdmin = authUser?.role === 'admin';
+  const unreadMessagesCount =
+    authUser?.messages?.filter((m) => !m.read).length ?? 0;
+
   return (
     <button
       type="button"
       data-testid={testId}
       onClick={onClick}
       aria-label="Open menu"
-      title={authUser ? `${authUser.name} (${authUser.id}) — Menu` : 'Open account & support menu'}
-      className="group relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-black/[0.09] bg-white/90 shadow-[0_2px_10px_rgba(0,0,0,0.04)] backdrop-blur-md transition-all hover:border-[#0071E3]/45 hover:bg-white hover:shadow-[0_4px_16px_rgba(0,113,227,0.12)] active:scale-[0.96] cursor-pointer"
+      title={authUser ? `${authUser.name} (${authUser.id}) — Menu` : 'Open menu'}
+      className="group relative inline-flex h-10 w-10 items-center justify-center rounded-full border border-black/[0.08] bg-white/90 backdrop-blur-md transition-all duration-200 hover:border-[#1D1D1F] hover:bg-white active:scale-[0.96] cursor-pointer"
     >
-      {/* Pure CSS Architectural 3-Line Menu Icon */}
+      {/* Pure CSS Architectural Minimal 2-Line Menu Icon */}
       <span
         aria-hidden="true"
-        className="flex w-[18px] flex-col items-end justify-center gap-[4px]"
+        className="flex w-[16px] flex-col items-end justify-center gap-[5px]"
       >
-        <span className="block h-[2px] w-[18px] rounded-full bg-[#1D1D1F] transition-all duration-200 group-hover:bg-[#0071E3]" />
-        <span className="block h-[2px] w-[13px] rounded-full bg-[#1D1D1F] transition-all duration-200 group-hover:w-[18px] group-hover:bg-[#0071E3]" />
-        <span className="block h-[2px] w-[15px] rounded-full bg-[#1D1D1F] transition-all duration-200 group-hover:w-[11px] group-hover:bg-[#0071E3]" />
+        <span className="block h-[1.5px] w-[16px] bg-[#1D1D1F] transition-all duration-200 group-hover:w-[12px]" />
+        <span className="block h-[1.5px] w-[11px] bg-[#1D1D1F] transition-all duration-200 group-hover:w-[16px]" />
       </span>
 
-      {/* Subtle status dot when signed in or Admin */}
-      {authUser && (
+      {/* Unread message badge or signed-in indicator */}
+      {unreadMessagesCount > 0 ? (
         <span
           aria-hidden="true"
-          className={`absolute -right-0.5 -top-0.5 flex h-3 w-3 items-center justify-center rounded-full ring-2 ring-[#F5F5F7] ${
-            isAdmin ? 'bg-[#0071E3]' : 'bg-[#248A3D]'
-          }`}
-        />
+          className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#0071E3] px-1 font-mono-tabular text-[9px] font-bold text-white ring-2 ring-[#F5F5F7]"
+        >
+          {unreadMessagesCount}
+        </span>
+      ) : (
+        authUser && (
+          <span
+            aria-hidden="true"
+            className={`absolute right-0 top-0 h-2.5 w-2.5 rounded-full ring-2 ring-[#F5F5F7] ${
+              isAdmin ? 'bg-[#0071E3]' : 'bg-[#1D1D1F]'
+            }`}
+          />
+        )
       )}
     </button>
   );
@@ -80,6 +76,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
   onOpenAdmin,
   onCreateClip,
   onOpenTerms,
+  onMarkMessagesRead,
   variant = 'home',
 }) => {
   const [copiedId, setCopiedId] = useState(false);
@@ -106,49 +103,37 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
     }
   };
 
-  const initials = authUser?.name
-    ? authUser.name
-        .trim()
-        .split(/\s+/)
-        .slice(0, 2)
-        .map((part) => part[0]?.toUpperCase() ?? '')
-        .join('') || 'CS'
-    : 'CS';
-
   const accountBadgeTestId =
     variant === 'landing' ? 'landing-account-id-badge' : 'home-account-id-badge';
   const adminBtnTestId = variant === 'landing' ? 'landing-admin-btn' : 'home-admin-btn';
+  const messages = authUser?.messages ?? [];
+  const unreadCount = messages.filter((m) => !m.read).length;
 
   return (
     <div
       className="fixed inset-0 z-[115] flex justify-end"
       role="dialog"
       aria-modal="true"
-      aria-label="ClipStudio Menu"
+      aria-label="ClipStudio Navigation Menu"
       data-testid="right-menu-drawer"
     >
-      {/* Backdrop overlay */}
+      {/* Clean Subtle Backdrop */}
       <div
         onClick={onClose}
         aria-hidden="true"
-        className="fixed inset-0 bg-black/35 backdrop-blur-[3px] transition-opacity"
+        className="fixed inset-0 bg-black/25 backdrop-blur-[2px] transition-opacity"
       />
 
-      {/* Full-height Right-Side Slide-Over Panel */}
-      <aside className="relative z-[120] flex h-dvh w-full max-w-[390px] flex-col justify-between overflow-y-auto border-l border-black/[0.08] bg-[#F5F5F7] p-5 sm:p-6 text-[#1D1D1F] shadow-[-24px_0_64px_rgba(0,0,0,0.18)]">
-        <div className="space-y-5">
-          {/* Top Header */}
-          <div className="flex items-center justify-between border-b border-black/[0.07] pb-4">
+      {/* Ultra-Clean Minimal Modern Slide-Over Panel (Frameless Editorial Layout) */}
+      <aside className="relative z-[120] flex h-dvh w-full max-w-[380px] flex-col justify-between overflow-y-auto border-l border-black/[0.08] bg-white px-7 py-7 text-[#1D1D1F] shadow-[-20px_0_60px_rgba(0,0,0,0.08)]">
+        <div>
+          {/* Minimal Top Header */}
+          <div className="flex items-center justify-between pb-6 border-b border-black/[0.06]">
             <div className="flex items-center gap-2.5">
-              <ClipStudioLogo size={26} />
-              <div>
-                <p className="font-ui text-[15px] font-bold tracking-tight text-[#1D1D1F]">
-                  ClipStudio
-                </p>
-                <p className="text-[11px] font-medium text-[#6E6E73]">
-                  Account, Support &amp; Workspace
-                </p>
-              </div>
+              <ClipStudioLogo size={22} />
+              <span className="font-ui text-[14px] font-bold tracking-tight text-[#1D1D1F]">
+                ClipStudio
+              </span>
             </div>
 
             <button
@@ -156,153 +141,14 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
               data-testid="close-menu-drawer-btn"
               onClick={onClose}
               aria-label="Close menu"
-              className="flex h-9 w-9 items-center justify-center rounded-xl border border-black/[0.08] bg-white text-[#6E6E73] transition-colors hover:text-[#1D1D1F] cursor-pointer"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[#6E6E73] transition-colors hover:bg-black/[0.05] hover:text-[#1D1D1F] cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
-          {/* Account & Identity Card */}
-          <div className="rounded-2xl border border-black/[0.08] bg-white p-4 shadow-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-[10.5px] font-bold uppercase tracking-[0.14em] text-[#6E6E73]">
-                Account
-              </span>
-              {authUser && (
-                <span
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
-                    authUser.role === 'admin'
-                      ? 'bg-[#0071E3]/12 text-[#0071E3]'
-                      : 'bg-[#248A3D]/12 text-[#248A3D]'
-                  }`}
-                >
-                  {authUser.role === 'admin' ? 'Administrator' : 'Active Member'}
-                </span>
-              )}
-            </div>
-
-            {authUser ? (
-              <div className="mt-3 space-y-3.5">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#1D1D1F] font-ui text-sm font-bold text-white">
-                    {initials}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-ui text-[14.5px] font-bold text-[#1D1D1F]">
-                      {authUser.name}
-                    </p>
-                    <p className="truncate text-[12px] text-[#6E6E73]">{authUser.email}</p>
-                  </div>
-                </div>
-
-                {/* Account ID Row with One-Click Copy */}
-                <div className="flex items-center justify-between rounded-xl border border-black/[0.07] bg-[#F5F5F7] px-3 py-2.5">
-                  <div>
-                    <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#6E6E73]">
-                      Account ID
-                    </p>
-                    <p className="font-mono-tabular text-[13.5px] font-bold text-[#1D1D1F]">
-                      {authUser.id}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid={accountBadgeTestId}
-                    onClick={handleCopyAccountId}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-black/[0.08] bg-white px-2.5 text-[11.5px] font-semibold text-[#1D1D1F] transition-colors hover:border-[#0071E3] cursor-pointer"
-                  >
-                    {copiedId ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-[#248A3D]" />
-                        <span className="text-[#248A3D]">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5 text-[#6E6E73]" />
-                        <span>Copy ID</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                {/* Admin Console Button (strictly visible when role === 'admin') */}
-                {authUser.role === 'admin' && onOpenAdmin && (
-                  <button
-                    type="button"
-                    data-testid={adminBtnTestId}
-                    onClick={() => {
-                      onClose();
-                      onOpenAdmin();
-                    }}
-                    className="flex h-10 w-full items-center justify-between rounded-xl border border-[#0071E3]/30 bg-[#0071E3]/10 px-3.5 text-[12.5px] font-semibold text-[#0071E3] transition-colors hover:bg-[#0071E3]/15 cursor-pointer"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Shield className="h-4 w-4" />
-                      <span>Open Administrator Panel</span>
-                    </span>
-                    <ChevronRight className="h-4 w-4" />
-                  </button>
-                )}
-
-                {onSignOut && (
-                  <button
-                    type="button"
-                    data-testid="drawer-signout-btn"
-                    onClick={() => {
-                      onClose();
-                      onSignOut();
-                    }}
-                    className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-black/[0.08] bg-white text-[12px] font-semibold text-[#6E6E73] transition-colors hover:bg-black/[0.03] hover:text-[#1D1D1F] cursor-pointer"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    <span>Sign out</span>
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="mt-3 space-y-3">
-                <p className="text-[12.5px] leading-relaxed text-[#6E6E73]">
-                  Sign in or create a free ClipStudio account to get your personal Account ID, track
-                  support tickets, and export vertical clips.
-                </p>
-                {onOpenAuth && (
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      data-testid="drawer-signin-btn"
-                      onClick={() => {
-                        onClose();
-                        onOpenAuth('login');
-                      }}
-                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-[12.5px] font-semibold text-[#1D1D1F] transition-colors hover:bg-black/[0.06] cursor-pointer"
-                    >
-                      <LogIn className="h-3.5 w-3.5" />
-                      <span>Sign in</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="drawer-signup-btn"
-                      onClick={() => {
-                        onClose();
-                        onOpenAuth('register');
-                      }}
-                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-[#0071E3] px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#0077ED] cursor-pointer"
-                    >
-                      <UserPlus className="h-3.5 w-3.5" />
-                      <span>Sign up</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Primary Actions & Support */}
-          <div className="space-y-2">
-            <p className="px-1 text-[10.5px] font-bold uppercase tracking-[0.14em] text-[#6E6E73]">
-              Studio &amp; Support
-            </p>
-
+          {/* Primary Architectural Navigation List */}
+          <nav aria-label="Menu navigation" className="mt-2 divide-y divide-black/[0.06]">
             {onCreateClip && (
               <button
                 type="button"
@@ -311,13 +157,17 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
                   onClose();
                   onCreateClip();
                 }}
-                className="flex h-11 w-full items-center justify-between rounded-2xl bg-[#1D1D1F] px-4 text-[13px] font-semibold text-white transition-colors hover:bg-[#323236] cursor-pointer"
+                className="group flex w-full items-center justify-between py-4 text-left transition-colors cursor-pointer"
               >
-                <span className="inline-flex items-center gap-2.5">
-                  <Scissors className="h-4 w-4 text-[#60A5FA]" />
-                  <span>Create Clip / Open Studio</span>
-                </span>
-                <ArrowRight className="h-4 w-4" />
+                <div className="flex items-baseline gap-3.5">
+                  <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
+                    01
+                  </span>
+                  <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
+                    Open Studio
+                  </span>
+                </div>
+                <ArrowUpRight className="h-4 w-4 text-[#86868B] transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#0071E3]" />
               </button>
             )}
 
@@ -329,103 +179,242 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
                   onClose();
                   onOpenSupport();
                 }}
-                className="flex w-full items-center justify-between rounded-2xl border border-black/[0.08] bg-white p-3.5 text-left transition-colors hover:border-[#0071E3]/40 cursor-pointer"
+                className="group flex w-full items-center justify-between py-4 text-left transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#0071E3]/10 text-[#0071E3]">
-                    <LifeBuoy className="h-4 w-4" />
-                  </div>
+                <div className="flex items-baseline gap-3.5">
+                  <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
+                    02
+                  </span>
                   <div>
-                    <p className="text-[13px] font-semibold text-[#1D1D1F]">Support &amp; Tickets</p>
-                    <p className="text-[11px] text-[#6E6E73]">
-                      Open a support ticket or view admin replies
+                    <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
+                      Support &amp; Tickets
+                    </span>
+                    <p className="mt-0.5 text-[11.5px] text-[#86868B]">
+                      Direct assistance &amp; ticket status
                     </p>
                   </div>
                 </div>
-                <ChevronRight className="h-4 w-4 text-[#6E6E73]" />
+                <ArrowUpRight className="h-4 w-4 text-[#86868B] transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#0071E3]" />
               </button>
             )}
-          </div>
 
-          {/* Section Navigation (when on Home page) */}
-          {variant === 'home' && (
-            <div className="space-y-1.5">
-              <p className="px-1 text-[10.5px] font-bold uppercase tracking-[0.14em] text-[#6E6E73]">
-                Explore Features
-              </p>
-              <div className="overflow-hidden rounded-2xl border border-black/[0.08] bg-white divide-y divide-black/[0.06]">
+            {variant === 'home' && (
+              <>
                 <a
-                  href="#framing"
+                  href="#showcase"
                   onClick={onClose}
-                  className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#F5F5F7]"
+                  className="group flex w-full items-center justify-between py-4 text-left transition-colors"
                 >
-                  <span className="inline-flex items-center gap-2.5">
-                    <Scissors className="h-3.5 w-3.5 text-[#0071E3]" />
-                    <span>Capture &amp; Vertical Framing</span>
-                  </span>
-                  <ChevronRight className="h-3.5 w-3.5 text-[#6E6E73]" />
+                  <div className="flex items-baseline gap-3.5">
+                    <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
+                      03
+                    </span>
+                    <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
+                      Resolutions &amp; Tools
+                    </span>
+                  </div>
+                  <ArrowUpRight className="h-4 w-4 text-[#86868B] transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#0071E3]" />
                 </a>
+
                 <a
-                  href="#captions"
+                  href="#workflow"
                   onClick={onClose}
-                  className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#F5F5F7]"
+                  className="group flex w-full items-center justify-between py-4 text-left transition-colors"
                 >
-                  <span className="inline-flex items-center gap-2.5">
-                    <Sparkles className="h-3.5 w-3.5 text-[#0071E3]" />
-                    <span>Kinetic Captions &amp; Audio</span>
-                  </span>
-                  <ChevronRight className="h-3.5 w-3.5 text-[#6E6E73]" />
+                  <div className="flex items-baseline gap-3.5">
+                    <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
+                      04
+                    </span>
+                    <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
+                      Workflow &amp; FAQ
+                    </span>
+                  </div>
+                  <ArrowUpRight className="h-4 w-4 text-[#86868B] transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#0071E3]" />
                 </a>
-                <a
-                  href="#export"
-                  onClick={onClose}
-                  className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#F5F5F7]"
+              </>
+            )}
+
+            {authUser?.role === 'admin' && onOpenAdmin && (
+              <button
+                type="button"
+                data-testid={adminBtnTestId}
+                onClick={() => {
+                  onClose();
+                  onOpenAdmin();
+                }}
+                className="group flex w-full items-center justify-between py-4 text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-baseline gap-3.5">
+                  <span className="font-mono-tabular text-[11px] font-semibold text-[#0071E3]">
+                    05
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-ui text-[19px] font-bold tracking-tight text-[#0071E3]">
+                      Admin Console
+                    </span>
+                    <Shield className="h-3.5 w-3.5 text-[#0071E3]" />
+                  </div>
+                </div>
+                <ArrowUpRight className="h-4 w-4 text-[#0071E3] transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
+              </button>
+            )}
+          </nav>
+
+          {/* Direct Administrator Messages Inbox (if Admin sent messages to this user) */}
+          {authUser && messages.length > 0 && (
+            <div
+              data-testid="drawer-admin-messages"
+              className="mt-6 border-t border-black/[0.06] pt-5"
+            >
+              <div className="flex items-center justify-between mb-3">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#1D1D1F]">
+                  <Bell className="h-3 w-3 text-[#0071E3]" />
+                  <span>Messages ({messages.length})</span>
+                </span>
+                {unreadCount > 0 && onMarkMessagesRead && (
+                  <button
+                    type="button"
+                    onClick={onMarkMessagesRead}
+                    className="text-[11px] font-semibold text-[#0071E3] hover:underline cursor-pointer"
+                  >
+                    Mark all read
+                  </button>
+                )}
+              </div>
+              <div className="max-h-40 space-y-2.5 overflow-y-auto pr-1 apple-scroll">
+                {messages.slice(0, 5).map((m) => (
+                  <div
+                    key={m.id}
+                    className={`border-l-2 pl-3 py-1 ${
+                      m.read ? 'border-black/15' : 'border-[#0071E3]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[12px] font-bold text-[#1D1D1F]">{m.title}</p>
+                      <span className="font-mono-tabular text-[10px] text-[#86868B]">
+                        {new Date(m.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] leading-relaxed text-[#6E6E73]">
+                      {m.body}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Minimal Bottom Account & Legal Strip */}
+        <div className="mt-8 border-t border-black/[0.08] pt-6">
+          {authUser ? (
+            <div className="space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate font-ui text-[15px] font-bold text-[#1D1D1F]">
+                    {authUser.name}
+                  </p>
+                  <p className="truncate text-[12px] text-[#86868B]">{authUser.email}</p>
+                </div>
+
+                {/* Minimal Monospace Account ID Button */}
+                <button
+                  type="button"
+                  data-testid={accountBadgeTestId}
+                  onClick={handleCopyAccountId}
+                  title="Copy Account ID"
+                  className="inline-flex shrink-0 items-center gap-1.5 border-b border-black/20 pb-0.5 font-mono-tabular text-[12px] font-bold text-[#1D1D1F] transition-colors hover:border-[#0071E3] hover:text-[#0071E3] cursor-pointer"
                 >
-                  <span className="inline-flex items-center gap-2.5">
-                    <Layers className="h-3.5 w-3.5 text-[#0071E3]" />
-                    <span>Multi-Track Timeline &amp; Export</span>
-                  </span>
-                  <ChevronRight className="h-3.5 w-3.5 text-[#6E6E73]" />
-                </a>
-                <a
-                  href="#faq"
-                  onClick={onClose}
-                  className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#F5F5F7]"
-                >
-                  <span className="inline-flex items-center gap-2.5">
-                    <HelpCircle className="h-3.5 w-3.5 text-[#0071E3]" />
-                    <span>Frequently Asked Questions</span>
-                  </span>
-                  <ChevronRight className="h-3.5 w-3.5 text-[#6E6E73]" />
-                </a>
-                {onOpenTerms && (
+                  <span>{authUser.id}</span>
+                  {copiedId ? (
+                    <Check className="h-3 w-3 text-[#16A34A]" />
+                  ) : (
+                    <Copy className="h-3 w-3 text-[#86868B]" />
+                  )}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between pt-2 text-[12px]">
+                {onOpenTerms ? (
                   <button
                     type="button"
                     onClick={() => {
                       onClose();
                       onOpenTerms();
                     }}
-                    className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[12.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#F5F5F7] cursor-pointer"
+                    className="text-[#86868B] transition-colors hover:text-[#1D1D1F] cursor-pointer"
                   >
-                    <span className="inline-flex items-center gap-2.5">
-                      <FileText className="h-3.5 w-3.5 text-[#0071E3]" />
-                      <span>Terms of Use</span>
-                    </span>
-                    <ChevronRight className="h-3.5 w-3.5 text-[#6E6E73]" />
+                    Terms of Use
+                  </button>
+                ) : (
+                  <span className="text-[#86868B]">ClipStudio</span>
+                )}
+
+                {onSignOut && (
+                  <button
+                    type="button"
+                    data-testid="drawer-signout-btn"
+                    onClick={() => {
+                      onClose();
+                      onSignOut();
+                    }}
+                    className="font-semibold text-[#1D1D1F] transition-colors hover:text-[#DC2626] cursor-pointer"
+                  >
+                    Sign out
                   </button>
                 )}
               </div>
             </div>
-          )}
-        </div>
-
-        {/* Drawer Footer */}
-        <div className="mt-6 border-t border-black/[0.07] pt-3.5 flex items-center justify-between text-[11px] text-[#86868B]">
-          <span>ClipStudio Web Suite</span>
-          {authUser ? (
-            <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{authUser.id}</span>
           ) : (
-            <span>v2.5 Studio</span>
+            <div className="space-y-4">
+              <p className="text-[12.5px] leading-relaxed text-[#6E6E73]">
+                Sign in to access your personal Account ID, sync YouTube audio, and manage support
+                tickets.
+              </p>
+
+              {onOpenAuth && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="drawer-signin-btn"
+                    onClick={() => {
+                      onClose();
+                      onOpenAuth('login');
+                    }}
+                    className="h-10 border border-black/[0.14] bg-white text-[12.5px] font-semibold text-[#1D1D1F] transition-colors hover:border-[#1D1D1F] cursor-pointer"
+                  >
+                    Sign in
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="drawer-signup-btn"
+                    onClick={() => {
+                      onClose();
+                      onOpenAuth('register');
+                    }}
+                    className="h-10 bg-[#1D1D1F] text-[12.5px] font-semibold text-white transition-colors hover:bg-[#0071E3] cursor-pointer"
+                  >
+                    Create account
+                  </button>
+                </div>
+              )}
+
+              {onOpenTerms && (
+                <div className="pt-1 flex justify-between text-[11.5px] text-[#86868B]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenTerms();
+                    }}
+                    className="hover:text-[#1D1D1F] transition-colors cursor-pointer"
+                  >
+                    Terms of Use
+                  </button>
+                  <span>clipperbalkan.com</span>
+                </div>
+              )}
+            </div>
           )}
         </div>
       </aside>
