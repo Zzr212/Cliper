@@ -51,6 +51,7 @@ import {
 } from './src/utils/exportAudio';
 import { AUDIO_LIBRARY_CATALOG, getAudioCatalogEntry } from './src/utils/audioCatalog';
 import { synthesizeAudioLibraryTrack } from './src/utils/audioSynth';
+import { synthesizeFormantVoiceOverWav } from './src/utils/voiceOverEngine';
 import {
   EncryptedAnalyticsStore,
   EncryptedSupportStore,
@@ -2243,6 +2244,45 @@ async function startServer() {
       return;
     }
     streamFileWithRange(req, res, filePath, 'audio/wav');
+  });
+
+  app.post('/api/voiceover/synthesize', (req, res) => {
+    try {
+      const scriptText = String(req.body?.scriptText ?? '').trim();
+      const voiceId = String(req.body?.voiceId ?? 'vo-marko-deep').trim();
+      const speed = Number(req.body?.speed ?? 1.0);
+      const pitchShiftPct = Number(req.body?.pitchShiftPct ?? 0);
+
+      if (!scriptText) {
+        res.status(400).json({ error: 'Script text is required.' });
+        return;
+      }
+
+      const synth = synthesizeFormantVoiceOverWav({
+        scriptText: scriptText.slice(0, 4000),
+        voiceId,
+        speed: Number.isFinite(speed) ? speed : 1.0,
+        pitchShiftPct: Number.isFinite(pitchShiftPct) ? pitchShiftPct : 0,
+      });
+
+      const id = `vo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const fileName = `${id}.wav`;
+      const filePath = path.join(MEDIA_DIR, fileName);
+      fs.writeFileSync(filePath, Buffer.from(synth.wavBytes));
+      mediaFileRegistry.set(fileName, filePath);
+
+      res.json({
+        ok: true,
+        id,
+        sourceId: `media:${fileName}`,
+        audioUrl: `/api/media/${fileName}`,
+        durationSec: synth.durationSec,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to synthesize voice over.',
+      });
+    }
   });
 
   app.post(

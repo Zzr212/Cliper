@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultTextOverlay } from '../data/textOverlays';
 import {
+  TIMELINE_CLIP_EFFECTS,
+  TIMELINE_CLIP_TRANSITIONS,
   computeClipEffectStyle,
+  computeTransitionState,
   createInitialTimelineClips,
   deleteTimelineClip,
   duplicateTimelineClip,
@@ -33,7 +36,6 @@ test('createInitialTimelineClips and splitClipAtTimelineTime divide clips cleanl
 test('reorderTimelineClips, speed scaling, and mapTimelineTimeToClip map playback accurately', () => {
   const initial = createInitialTimelineClips(0, 10);
   const { clips: split } = splitClipAtTimelineTime(initial, 4);
-  // Make second clip [4..10] play at 2x -> timeline duration becomes 3s, and swap it first!
   const withSpeed = split.map((c, idx) =>
     idx === 1 ? { ...c, speed: 2, filterId: 'cinema-teal-orange', effect: 'zoom-in' as const } : c
   );
@@ -43,14 +45,12 @@ test('reorderTimelineClips, speed scaling, and mapTimelineTimeToClip map playbac
   assert.equal(getClipTimelineDuration(reordered[1]), 4);
   assert.equal(getTotalTimelineDuration(reordered), 7);
 
-  // At t=1.5s into timeline, we're halfway through clip 0 ([4..10] @ 2x) -> sourceTime = 7.0s
   const m1 = mapTimelineTimeToClip(reordered, 1.5);
   assert.ok(m1);
   assert.equal(m1.clipIndex, 0);
   assert.equal(m1.sourceTime, 7);
   assert.equal(m1.clip.filterId, 'cinema-teal-orange');
 
-  // At t=5.0s into timeline, we're 2.0s into clip 1 ([0..4] @ 1x) -> sourceTime = 2.0s
   const m2 = mapTimelineTimeToClip(reordered, 5.0);
   assert.ok(m2);
   assert.equal(m2.clipIndex, 1);
@@ -59,7 +59,6 @@ test('reorderTimelineClips, speed scaling, and mapTimelineTimeToClip map playbac
 
 test('duplicateTimelineClip, deleteTimelineClip, and trimTimelineClipEdge preserve invariants', () => {
   const initial = createInitialTimelineClips(0, 10);
-  // Cannot delete last clip
   assert.equal(deleteTimelineClip(initial, initial[0].id).length, 1);
 
   const dup = duplicateTimelineClip(initial, initial[0].id);
@@ -75,7 +74,8 @@ test('duplicateTimelineClip, deleteTimelineClip, and trimTimelineClipEdge preser
   assert.equal(afterDel[0].sourceEnd, 10);
 });
 
-test('computeClipEffectStyle produces distinct transforms for timeline effects', () => {
+test('computeClipEffectStyle supports all 24 categorized VFX effects', () => {
+  assert.ok(TIMELINE_CLIP_EFFECTS.length >= 24);
   const zoomInStart = computeClipEffectStyle('zoom-in', 0, 4);
   const zoomInEnd = computeClipEffectStyle('zoom-in', 4, 4);
   assert.ok(zoomInEnd.scale > zoomInStart.scale);
@@ -85,6 +85,32 @@ test('computeClipEffectStyle produces distinct transforms for timeline effects',
 
   const shake = computeClipEffectStyle('shake', 0.25, 4);
   assert.ok(shake.scale > 1);
+
+  const rgbSplit = computeClipEffectStyle('rgb-split', 0.3, 4);
+  assert.ok(rgbSplit.rgbSplitPx > 0);
+
+  const vhs = computeClipEffectStyle('vhs-retro', 0.3, 4);
+  assert.ok(vhs.scanlineAlpha > 0);
+
+  const mirror = computeClipEffectStyle('mirror-split', 0.5, 4);
+  assert.equal(mirror.mirrorMode, true);
+});
+
+test('computeTransitionState supports all 16 transitions with smooth ease-out', () => {
+  assert.equal(TIMELINE_CLIP_TRANSITIONS.length, 16);
+  const whip = computeTransitionState('whip-left', 0.05, 3);
+  assert.ok(whip.transitionTranslateX > 50);
+  assert.ok(whip.transitionBlurPx > 2);
+
+  const spin = computeTransitionState('spin-in', 0.05, 3);
+  assert.ok(spin.transitionRotateDeg < -5);
+
+  const iris = computeTransitionState('iris-reveal', 0.05, 3);
+  assert.ok(iris.transitionClipRadiusPct < 50);
+
+  const done = computeTransitionState('whip-left', 1.2, 3);
+  assert.equal(done.transitionTranslateX, 0);
+  assert.equal(done.transitionOpacity, 1);
 });
 
 test('createDefaultTextOverlay spans entire clip duration by default', () => {
@@ -98,14 +124,12 @@ test('stepPlaybackFromVideoClock never seeks mid-clip and transitions seamlessly
   const initial = createInitialTimelineClips(0, 10);
   const { clips: split } = splitClipAtTimelineTime(initial, 4);
 
-  // Mid-clip playback: NEVER seeks video (prevents audio buffer flush & stutter)
   const mid = stepPlaybackFromVideoClock(split, 0, 2.35, false);
   assert.equal(mid.activeClipIndex, 0);
   assert.equal(mid.timelineTime, 2.35);
   assert.equal(mid.seekVideoTo, null);
   assert.equal(mid.crossedClipBoundary, false);
 
-  // Contiguous split boundary (clip 0 [0..4] -> clip 1 [4..10]): advances clip index with ZERO seek!
   const seam = stepPlaybackFromVideoClock(split, 0, 3.98, false);
   assert.equal(seam.activeClipIndex, 1);
   assert.equal(seam.timelineTime, 4);
@@ -113,7 +137,6 @@ test('stepPlaybackFromVideoClock never seeks mid-clip and transitions seamlessly
   assert.equal(seam.crossedClipBoundary, true);
   assert.equal(seam.looped, false);
 
-  // Reordered clip boundary (clip 0 [4..10]@2x -> clip 1 [0..4]@1x): seeks ONCE to 0
   const reordered = reorderTimelineClips(
     split.map((c, idx) => (idx === 1 ? { ...c, speed: 2 } : c)),
     1,
@@ -130,7 +153,6 @@ test('stepPlaybackFromVideoClock never seeks mid-clip and transitions seamlessly
   assert.equal(jump.crossedClipBoundary, true);
   assert.equal(jump.looped, false);
 
-  // Loop wrap at end of final clip seeks cleanly back to first clip start (4)
   const loop = stepPlaybackFromVideoClock(reordered, 1, 3.99, false);
   assert.equal(loop.activeClipIndex, 0);
   assert.equal(loop.timelineTime, 0);
@@ -147,11 +169,9 @@ test('createInitialTimelineClipsWithOutro appends deletable 3s End Scene clip wh
   assert.equal(mod.isOutroClip(clips[1]), true);
   assert.equal(mod.getTotalTimelineDuration(clips), 15);
 
-  // Cannot delete the only real video clip when outro is still present
   const tryDeleteMain = mod.deleteTimelineClip(clips, clips[0].id);
   assert.equal(tryDeleteMain.length, 2);
 
-  // Cannot split or duplicate the outro clip
   const splitOutro = mod.splitClipAtTimelineTime(clips, 13.5);
   assert.equal(splitOutro.newClipId, null);
   assert.equal(splitOutro.clips.length, 2);
@@ -159,18 +179,14 @@ test('createInitialTimelineClipsWithOutro appends deletable 3s End Scene clip wh
   const dupOutro = mod.duplicateTimelineClip(clips, clips[1].id);
   assert.equal(dupOutro.duplicatedId, null);
 
-  // Stepping across end of main clip transitions smoothly into outro with seekVideoTo: null
   const toOutro = mod.stepPlaybackFromVideoClock(clips, 0, 11.98, false);
   assert.equal(toOutro.activeClipIndex, 1);
   assert.equal(toOutro.timelineTime, 12);
   assert.equal(toOutro.seekVideoTo, null);
   assert.equal(toOutro.crossedClipBoundary, true);
 
-  // Deleting the outro clip succeeds and leaves only the main clip
   const afterDeleteOutro = mod.deleteTimelineClip(clips, clips[1].id);
   assert.equal(afterDeleteOutro.length, 1);
   assert.equal(afterDeleteOutro[0].id, clips[0].id);
   assert.equal(mod.getTotalTimelineDuration(afterDeleteOutro), 12);
 });
-
-

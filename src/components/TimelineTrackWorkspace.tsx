@@ -34,7 +34,9 @@ import type {
 } from '../types/studio';
 import {
   TIMELINE_CLIP_EFFECTS,
+  TIMELINE_CLIP_TRANSITIONS,
   TIMELINE_SPEED_PRESETS,
+  type VfxCategory,
   getClipTimelineSpans,
   getTotalTimelineDuration,
   isOutroClip,
@@ -126,6 +128,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
   const textTrackRef = useRef<HTMLDivElement>(null);
   const audioTrackRef = useRef<HTMLDivElement>(null);
   const [drawer, setDrawer] = useState<ClipSubDrawer>('none');
+  const [vfxCategory, setVfxCategory] = useState<VfxCategory>('All');
   const [draggingPlayhead, setDraggingPlayhead] = useState(false);
   const [dragReorderIdx, setDragReorderIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
@@ -337,25 +340,27 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   <Sparkles className="h-3.5 w-3.5" />
                   <span>
                     {activeClip.effect !== 'none'
-                      ? TIMELINE_CLIP_EFFECTS.find((e) => e.id === activeClip.effect)?.badge || 'FX'
-                      : 'FX'}
+                      ? TIMELINE_CLIP_EFFECTS.find((e) => e.id === activeClip.effect)?.badge || 'VFX'
+                      : 'VFX (24)'}
                   </span>
                 </button>
 
-                {clips.length > 1 && (
-                  <button
-                    type="button"
-                    data-testid="timeline-transition-btn"
-                    onClick={() => setDrawer((d) => (d === 'transition' ? 'none' : 'transition'))}
-                    className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                      drawer === 'transition' || activeClip.transition !== 'none'
-                        ? 'border-[#FF9F0A]/50 bg-[#FF9F0A]/12 text-[#B25000]'
-                        : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
-                    }`}
-                  >
-                    <span>Transition</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  data-testid="timeline-transition-btn"
+                  onClick={() => setDrawer((d) => (d === 'transition' ? 'none' : 'transition'))}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    drawer === 'transition' || activeClip.transition !== 'none'
+                      ? 'border-[#FF9F0A]/50 bg-[#FF9F0A]/12 text-[#B25000]'
+                      : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
+                  }`}
+                >
+                  <span>
+                    {activeClip.transition !== 'none'
+                      ? TIMELINE_CLIP_TRANSITIONS.find((t) => t.id === activeClip.transition)?.badge || 'Transition'
+                      : 'Transitions (16)'}
+                  </span>
+                </button>
 
                 <button
                   type="button"
@@ -446,57 +451,90 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
           )}
 
           {drawer === 'fx' && (
-            <>
-              <span className="mr-1 text-[11px] font-semibold text-[#6E6E73]">
-                Clip #{activeClipIndex + 1} Effect:
-              </span>
-              {TIMELINE_CLIP_EFFECTS.map((fx) => (
-                <button
-                  key={fx.id}
-                  type="button"
-                  data-testid={`clip-fx-${fx.id}`}
-                  onClick={() =>
-                    onUpdateClip(activeClip.id, { effect: fx.id as TimelineClipEffect })
-                  }
-                  className={`h-7 rounded-lg px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                    activeClip.effect === fx.id
-                      ? 'bg-[#AF52DE] text-white'
-                      : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
-                  }`}
-                >
-                  {fx.label}
-                </button>
-              ))}
-            </>
+            <div className="w-full space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-[#1D1D1F]">
+                  Pro VFX Special Effects (Clip #{activeClipIndex + 1}):
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      'All',
+                      'Motion & Camera',
+                      'Glitch & Cyber',
+                      'Light & Flash',
+                      'Cinema & Optics',
+                    ] as VfxCategory[]
+                  ).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setVfxCategory(cat)}
+                      className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+                        vfxCategory === cat
+                          ? 'bg-[#AF52DE] text-white'
+                          : 'bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {TIMELINE_CLIP_EFFECTS.filter(
+                  (fx) => vfxCategory === 'All' || fx.id === 'none' || fx.category === vfxCategory
+                ).map((fx) => (
+                  <button
+                    key={fx.id}
+                    type="button"
+                    data-testid={`clip-fx-${fx.id}`}
+                    onClick={() =>
+                      onUpdateClip(activeClip.id, { effect: fx.id as TimelineClipEffect })
+                    }
+                    className={`h-7 rounded-lg px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                      activeClip.effect === fx.id
+                        ? 'bg-[#AF52DE] text-white shadow-xs'
+                        : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+                    }`}
+                  >
+                    {fx.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
 
           {drawer === 'transition' && (
-            <>
-              <span className="mr-1 text-[11px] font-semibold text-[#6E6E73]">
-                Intro Transition:
-              </span>
-              {(
-                [
-                  { id: 'none', label: 'Cut (None)' },
-                  { id: 'fade', label: 'Cross Fade' },
-                  { id: 'zoom', label: 'Zoom Pop' },
-                  { id: 'flash', label: 'Flash Cut' },
-                ] as { id: TimelineClipTransition; label: string }[]
-              ).map((tr) => (
-                <button
-                  key={tr.id}
-                  type="button"
-                  onClick={() => onUpdateClip(activeClip.id, { transition: tr.id })}
-                  className={`h-7 rounded-lg px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                    activeClip.transition === tr.id
-                      ? 'bg-[#FF9F0A] text-white'
-                      : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
-                  }`}
-                >
-                  {tr.label}
-                </button>
-              ))}
-            </>
+            <div className="w-full space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold text-[#1D1D1F]">
+                  Pro Video Transitions (Clip #{activeClipIndex + 1} · 16 Prelaza):
+                </span>
+                <span className="text-[10px] text-[#6E6E73]">
+                  Smooth · Kinetic Whip · Stylized Flash & Iris
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {TIMELINE_CLIP_TRANSITIONS.map((tr) => (
+                  <button
+                    key={tr.id}
+                    type="button"
+                    data-testid={`clip-transition-${tr.id}`}
+                    onClick={() =>
+                      onUpdateClip(activeClip.id, { transition: tr.id as TimelineClipTransition })
+                    }
+                    className={`h-7 rounded-lg px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                      activeClip.transition === tr.id
+                        ? 'bg-[#FF9F0A] text-white shadow-xs'
+                        : 'bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+                    }`}
+                  >
+                    {tr.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
         </div>
       )}

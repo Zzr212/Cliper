@@ -14,11 +14,13 @@ import type {
   QueueStatusInfo,
   TextOverlayItem,
   TimelineAudioClip,
+  VideoBlurRegion,
   VideoEditSettings,
   VideoFilterPreset,
   VideoTimelineClip,
   WatermarkSettings,
 } from '../types/studio';
+import { interpolateBlurRegionAtTime } from './smartVideoBlur';
 import {
   FULL_CROP,
   computeForegroundContainRect,
@@ -45,6 +47,7 @@ import { createOutroAudioBuffer } from './outroSound';
 import { computeOverlayPixelRect } from './overlayMediaLayout';
 import {
   computeClipEffectStyle,
+  computeTransitionState,
   createInitialTimelineClips,
   getClipTimelineSpans,
   getTotalTimelineDuration,
@@ -1024,6 +1027,7 @@ export async function exportClipWithSubtitles(params: {
   timelineClips?: VideoTimelineClip[];
   overlayMediaClips?: OverlayMediaClip[];
   audioClips?: TimelineAudioClip[];
+  blurRegions?: VideoBlurRegion[];
   textOverlays?: TextOverlayItem[];
   watermark?: WatermarkSettings;
   segments: CaptionSegment[];
@@ -1050,6 +1054,7 @@ export async function exportClipWithSubtitles(params: {
     timelineClips,
     overlayMediaClips = [],
     audioClips = [],
+    blurRegions = [],
     textOverlays = [],
     watermark,
     segments,
@@ -1550,17 +1555,24 @@ export async function exportClipWithSubtitles(params: {
           const timelineT = Math.min(totalTimelineDuration, span.timelineStart + clipLocalTime);
 
           const fx = computeClipEffectStyle(clip.effect, clipLocalTime, span.duration);
+          const trans = computeTransitionState(clip.transition, clipLocalTime, span.duration);
+          const totalBlurPx = fx.blurPx + trans.transitionBlurPx;
+          const totalHueDeg = fx.hueShiftDeg + trans.transitionHueDeg;
+
           const filterParts: string[] = [];
           if (baseCssFilter !== 'none') filterParts.push(baseCssFilter);
-          if (fx.blurPx > 0.1) filterParts.push(`blur(${fx.blurPx}px)`);
+          if (totalBlurPx > 0.1) filterParts.push(`blur(${totalBlurPx.toFixed(1)}px)`);
           if (Math.abs(fx.brightnessMult - 1) > 0.01) {
             filterParts.push(`brightness(${fx.brightnessMult.toFixed(2)})`);
+          }
+          if (Math.abs(fx.contrastMult - 1) > 0.01) {
+            filterParts.push(`contrast(${fx.contrastMult.toFixed(2)})`);
           }
           if (Math.abs(fx.saturateMult - 1) > 0.01) {
             filterParts.push(`saturate(${fx.saturateMult.toFixed(2)})`);
           }
-          if (Math.abs(fx.hueShiftDeg) > 0.5) {
-            filterParts.push(`hue-rotate(${Math.round(fx.hueShiftDeg)}deg)`);
+          if (Math.abs(totalHueDeg) > 0.5) {
+            filterParts.push(`hue-rotate(${Math.round(totalHueDeg)}deg)`);
           }
           const combinedFilter = filterParts.length > 0 ? filterParts.join(' ') : 'none';
           const totalVignette = Math.min(
@@ -1577,6 +1589,7 @@ export async function exportClipWithSubtitles(params: {
           const vh = video.videoHeight || 720;
 
           ctx.save();
+          ctx.globalAlpha = Math.max(0.05, Math.min(1, trans.transitionOpacity));
           const cropX = (videoEdit.cropLeft / 100) * renderW;
           const cropY = (videoEdit.cropTop / 100) * renderH;
           const cropW = Math.max(
@@ -1588,7 +1601,18 @@ export async function exportClipWithSubtitles(params: {
             renderH - ((videoEdit.cropTop + videoEdit.cropBottom) / 100) * renderH
           );
           ctx.beginPath();
-          ctx.rect(cropX, cropY, cropW, cropH);
+          if (trans.transitionClipRadiusPct < 99.5) {
+            const maxRad = Math.hypot(renderW, renderH) * 0.55;
+            ctx.arc(
+              renderW / 2,
+              renderH / 2,
+              Math.max(8, (trans.transitionClipRadiusPct / 100) * maxRad),
+              0,
+              Math.PI * 2
+            );
+          } else {
+            ctx.rect(cropX, cropY, cropW, cropH);
+          }
           ctx.clip();
 
           if (settings.fitMode === 'contain-blur') {
@@ -1610,40 +1634,93 @@ export async function exportClipWithSubtitles(params: {
             });
           }
 
-          ctx.save();
-          ctx.filter = combinedFilter;
-          const rad = ((videoEdit.rotation + videoEdit.straighten) * Math.PI) / 180;
-          const panPxX = (videoEdit.panX / 100) * renderW + (fx.translateX / 1080) * renderW;
-          const panPxY = (videoEdit.panY / 100) * renderH + (fx.translateY / 1080) * renderH;
-          ctx.translate(renderW / 2 + panPxX, renderH / 2 + panPxY);
-          if (rad !== 0) ctx.rotate(rad);
-          ctx.scale(
-            videoEdit.zoom * fx.scale * (videoEdit.flipH ? -1 : 1),
-            videoEdit.zoom * fx.scale * (videoEdit.flipV ? -1 : 1)
-          );
-
-          if (settings.fitMode === 'contain-blur') {
-            const fg = computeForegroundContainRect(vw, vh, renderW, renderH, detectedBlurCrop);
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
-            ctx.shadowBlur = 28 * (Math.min(renderW, renderH) / 1080);
-            ctx.drawImage(
-              video,
-              fg.sx,
-              fg.sy,
-              fg.sw,
-              fg.sh,
-              -fg.dw / 2,
-              -fg.dh / 2,
-              fg.dw,
-              fg.dh
+          const drawTransformedVideo = (extraBlurPx = 0) => {
+            ctx.save();
+            ctx.filter =
+              extraBlurPx > 0
+                ? `${combinedFilter === 'none' ? '' : combinedFilter} blur(${extraBlurPx}px)`.trim()
+                : combinedFilter;
+            const totalRot =
+              videoEdit.rotation + videoEdit.straighten + fx.rotationDeg + trans.transitionRotateDeg;
+            const rad = (totalRot * Math.PI) / 180;
+            const totalTx = fx.translateX + trans.transitionTranslateX;
+            const totalTy = fx.translateY + trans.transitionTranslateY;
+            const panPxX = (videoEdit.panX / 100) * renderW + (totalTx / 1080) * renderW;
+            const panPxY = (videoEdit.panY / 100) * renderH + (totalTy / 1080) * renderH;
+            ctx.translate(renderW / 2 + panPxX, renderH / 2 + panPxY);
+            if (rad !== 0) ctx.rotate(rad);
+            const totalScale = videoEdit.zoom * fx.scale * trans.transitionScale;
+            ctx.scale(
+              totalScale * (videoEdit.flipH ? -1 : 1),
+              totalScale * (videoEdit.flipV ? -1 : 1)
             );
-          } else {
-            const drawScale = Math.max(renderW / vw, renderH / vh);
-            const dw = vw * drawScale;
-            const dh = vh * drawScale;
-            ctx.drawImage(video, -dw / 2, -dh / 2, dw, dh);
+
+            if (settings.fitMode === 'contain-blur') {
+              const fg = computeForegroundContainRect(vw, vh, renderW, renderH, detectedBlurCrop);
+              ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+              ctx.shadowBlur = 28 * (Math.min(renderW, renderH) / 1080);
+              ctx.drawImage(
+                video,
+                fg.sx,
+                fg.sy,
+                fg.sw,
+                fg.sh,
+                -fg.dw / 2,
+                -fg.dh / 2,
+                fg.dw,
+                fg.dh
+              );
+            } else {
+              const drawScale = Math.max(renderW / vw, renderH / vh);
+              const dw = vw * drawScale;
+              const dh = vh * drawScale;
+              ctx.drawImage(video, -dw / 2, -dh / 2, dw, dh);
+            }
+            ctx.restore();
+          };
+
+          drawTransformedVideo(0);
+
+          // Render Active Smart Video Blur Regions (Mode 1 Hold-to-Detect, Mode 2 Lasso, Mode 3 Frame Zone)
+          if (blurRegions.length > 0) {
+            const blurScale = Math.min(renderW, renderH) / 400;
+            for (const reg of blurRegions) {
+              const interp = interpolateBlurRegionAtTime(reg, timelineT);
+              if (!interp) continue;
+              ctx.save();
+              ctx.beginPath();
+              const hasPoly =
+                reg.mode === 'lasso' &&
+                Array.isArray(reg.polygonPoints) &&
+                reg.polygonPoints.length >= 3;
+              if (hasPoly) {
+                reg.polygonPoints!.forEach((pt, idx) => {
+                  const px = ((pt.x + interp.deltaX) / 100) * renderW;
+                  const py = ((pt.y + interp.deltaY) / 100) * renderH;
+                  if (idx === 0) ctx.moveTo(px, py);
+                  else ctx.lineTo(px, py);
+                });
+                ctx.closePath();
+              } else {
+                const bx = (interp.x / 100) * renderW;
+                const by = (interp.y / 100) * renderH;
+                const bw = (interp.widthPct / 100) * renderW;
+                const bh = (interp.heightPct / 100) * renderH;
+                if (reg.shape === 'rect') {
+                  roundRectPath(ctx, bx - bw / 2, by - bh / 2, bw, bh, 12 * blurScale);
+                } else {
+                  ctx.ellipse(bx, by, Math.max(4, bw / 2), Math.max(4, bh / 2), 0, 0, Math.PI * 2);
+                }
+              }
+              ctx.clip();
+              drawTransformedVideo(Math.max(8, Math.round(reg.intensity * blurScale)));
+              if (reg.style === 'frosted') {
+                ctx.fillStyle = 'rgba(255,255,255,0.12)';
+                ctx.fillRect(0, 0, renderW, renderH);
+              }
+              ctx.restore();
+            }
           }
-          ctx.restore();
 
           if (
             effectiveFilter.overlayColor &&
@@ -1659,9 +1736,25 @@ export async function exportClipWithSubtitles(params: {
             ctx.restore();
           }
 
-          if (fx.flashAlpha > 0.01) {
+          if (fx.lightLeakAlpha > 0.01) {
             ctx.save();
-            ctx.fillStyle = `rgba(255,255,255,${fx.flashAlpha})`;
+            const leakGrad = ctx.createLinearGradient(0, 0, renderW * 0.75, renderH * 0.75);
+            leakGrad.addColorStop(0, `rgba(251, 146, 60, ${fx.lightLeakAlpha * 0.75})`);
+            leakGrad.addColorStop(0.45, `rgba(244, 63, 94, ${fx.lightLeakAlpha * 0.4})`);
+            leakGrad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = leakGrad;
+            ctx.fillRect(0, 0, renderW, renderH);
+            ctx.restore();
+          }
+
+          const flashAlpha = Math.max(fx.flashAlpha, trans.transitionFlashAlpha);
+          if (flashAlpha > 0.01) {
+            ctx.save();
+            const fColor =
+              trans.transitionFlashAlpha > fx.flashAlpha
+                ? trans.transitionFlashColor
+                : fx.flashColor || '#ffffff';
+            ctx.fillStyle = hexToRgba(fColor, flashAlpha);
             ctx.fillRect(0, 0, renderW, renderH);
             ctx.restore();
           }

@@ -26,6 +26,8 @@ import type {
   TextOverlayItem,
   TimeRange,
   TimelineAudioClip,
+  VideoBlurMode,
+  VideoBlurRegion,
   VideoEditSettings,
   VideoFilterPreset,
   VideoFitMode,
@@ -33,6 +35,7 @@ import type {
   VideoTimelineClip,
   WatermarkSettings,
 } from '../types/studio';
+import { interpolateBlurRegionAtTime } from '../utils/smartVideoBlur';
 import {
   FULL_CROP,
   computeForegroundContainRect,
@@ -279,6 +282,20 @@ interface PlayerStageProps {
   onChangeCaptionPosition?: (next: CaptionPosition) => void;
   onChangeCaptionFontScale?: (nextScale: number) => void;
   audioClips?: TimelineAudioClip[];
+  blurRegions?: VideoBlurRegion[];
+  selectedBlurId?: string | null;
+  blurInteractiveEnabled?: boolean;
+  activeBlurMode?: VideoBlurMode;
+  onSelectBlurId?: (id: string | null) => void;
+  onUpdateBlurRegion?: (id: string, patch: Partial<VideoBlurRegion>) => void;
+  onDeleteBlurRegion?: (id: string) => void;
+  onHoldDetectObjectAtPoint?: (
+    xPct: number,
+    yPct: number,
+    videoEl: HTMLVideoElement | null
+  ) => void;
+  onFinishLassoPoints?: (points: Array<{ x: number; y: number }>) => void;
+  onCreateFrameZoneBox?: (xPct: number, yPct: number, wPct: number, hPct: number) => void;
 }
 
 export const PlayerStage: React.FC<PlayerStageProps> = ({
@@ -324,6 +341,16 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   onChangeCaptionPosition,
   onChangeCaptionFontScale,
   audioClips = [],
+  blurRegions = [],
+  selectedBlurId = null,
+  blurInteractiveEnabled = false,
+  activeBlurMode = 'detect',
+  onSelectBlurId,
+  onUpdateBlurRegion,
+  onDeleteBlurRegion,
+  onHoldDetectObjectAtPoint,
+  onFinishLassoPoints,
+  onCreateFrameZoneBox,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const blurCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -355,6 +382,15 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const [activeContentCrop, setActiveContentCrop] = useState<NormalizedCropRect>(FULL_CROP);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [pullDragPx, setPullDragPx] = useState(0);
+  const [drawingLassoPts, setDrawingLassoPts] = useState<Array<{ x: number; y: number }>>([]);
+  const [drawingZoneBox, setDrawingZoneBox] = useState<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  } | null>(null);
+  const [holdDetectPulse, setHoldDetectPulse] = useState<{ x: number; y: number } | null>(null);
+  const holdTimerRef = useRef<number | null>(null);
 
   const pullGestureRef = useRef<{
     pointerId: number;
@@ -1210,35 +1246,52 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     effectiveFilterIntensity
   );
 
+  const totalBlurPx = clipFxStyle.blurPx + (activeMapping?.transitionBlurPx ?? 0);
+  const totalHueDeg = clipFxStyle.hueShiftDeg + (activeMapping?.transitionHueDeg ?? 0);
+
   const fxFilterParts: string[] = [];
   if (baseCssFilter !== 'none') fxFilterParts.push(baseCssFilter);
-  if (clipFxStyle.blurPx > 0.1) fxFilterParts.push(`blur(${clipFxStyle.blurPx}px)`);
+  if (totalBlurPx > 0.1) fxFilterParts.push(`blur(${totalBlurPx.toFixed(1)}px)`);
   if (Math.abs(clipFxStyle.brightnessMult - 1) > 0.01) {
     fxFilterParts.push(`brightness(${clipFxStyle.brightnessMult.toFixed(2)})`);
+  }
+  if (Math.abs(clipFxStyle.contrastMult - 1) > 0.01) {
+    fxFilterParts.push(`contrast(${clipFxStyle.contrastMult.toFixed(2)})`);
   }
   if (Math.abs(clipFxStyle.saturateMult - 1) > 0.01) {
     fxFilterParts.push(`saturate(${clipFxStyle.saturateMult.toFixed(2)})`);
   }
-  if (Math.abs(clipFxStyle.hueShiftDeg) > 0.5) {
-    fxFilterParts.push(`hue-rotate(${Math.round(clipFxStyle.hueShiftDeg)}deg)`);
+  if (Math.abs(totalHueDeg) > 0.5) {
+    fxFilterParts.push(`hue-rotate(${Math.round(totalHueDeg)}deg)`);
   }
   const combinedCssFilter = fxFilterParts.length > 0 ? fxFilterParts.join(' ') : 'none';
 
   const baseTransformCss = computeVideoTransformCss(videoEdit);
   const fxScale = clipFxStyle.scale * (activeMapping?.transitionScale ?? 1);
-  const fxTx = (clipFxStyle.translateX / 1080) * frameSize.width;
-  const fxTy = (clipFxStyle.translateY / 1080) * frameSize.height;
+  const totalTxRef = clipFxStyle.translateX + (activeMapping?.transitionTranslateX ?? 0);
+  const totalTyRef = clipFxStyle.translateY + (activeMapping?.transitionTranslateY ?? 0);
+  const totalRotDeg = clipFxStyle.rotationDeg + (activeMapping?.transitionRotateDeg ?? 0);
+  const fxTx = (totalTxRef / 1080) * frameSize.width;
+  const fxTy = (totalTyRef / 1080) * frameSize.height;
   const fxTransformParts: string[] = [];
   if (baseTransformCss !== 'none') fxTransformParts.push(baseTransformCss);
   if (Math.abs(fxTx) > 0.1 || Math.abs(fxTy) > 0.1) {
     fxTransformParts.push(`translate(${fxTx.toFixed(1)}px, ${fxTy.toFixed(1)}px)`);
+  }
+  if (Math.abs(totalRotDeg) > 0.1) {
+    fxTransformParts.push(`rotate(${totalRotDeg.toFixed(1)}deg)`);
   }
   if (Math.abs(fxScale - 1) > 0.004) {
     fxTransformParts.push(`scale(${fxScale.toFixed(3)})`);
   }
   const videoTransformCss = fxTransformParts.length > 0 ? fxTransformParts.join(' ') : 'none';
 
-  const videoClipPathCss = computeVideoClipPathCss(videoEdit);
+  const baseClipPathCss = computeVideoClipPathCss(videoEdit);
+  const irisRadius = activeMapping?.transitionClipRadiusPct ?? 100;
+  const videoClipPathCss =
+    irisRadius < 99.5
+      ? `circle(${irisRadius.toFixed(1)}% at 50% 50%)`
+      : baseClipPathCss;
   const filterStrength =
     effectiveFilter.id === 'none'
       ? 0
@@ -1485,12 +1538,77 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                   />
                 )}
 
-              {/* Per-Clip Flash Effect Overlay */}
-              {!activeIsOutro && clipFxStyle.flashAlpha > 0.01 && (
+              {/* Per-Clip Flash & Transition Flash Overlay */}
+              {!activeIsOutro &&
+                (clipFxStyle.flashAlpha > 0.01 ||
+                  (activeMapping?.transitionFlashAlpha ?? 0) > 0.01) && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 z-[13]"
+                    style={{
+                      backgroundColor:
+                        (activeMapping?.transitionFlashAlpha ?? 0) > clipFxStyle.flashAlpha
+                          ? activeMapping?.transitionFlashColor ?? '#ffffff'
+                          : clipFxStyle.flashColor || '#ffffff',
+                      opacity: Math.max(
+                        clipFxStyle.flashAlpha,
+                        activeMapping?.transitionFlashAlpha ?? 0
+                      ),
+                    }}
+                  />
+                )}
+
+              {/* Pro VFX Overlays: Light Leak, RGB Split Halo, Scanlines, Pixelate, Mirror */}
+              {!activeIsOutro && clipFxStyle.lightLeakAlpha > 0.01 && (
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-[13] bg-white"
-                  style={{ opacity: clipFxStyle.flashAlpha }}
+                  className="pointer-events-none absolute inset-0 z-[13]"
+                  style={{
+                    background:
+                      'linear-gradient(125deg, rgba(251,146,60,0.75) 0%, rgba(244,63,94,0.45) 38%, transparent 72%)',
+                    mixBlendMode: 'screen',
+                    opacity: clipFxStyle.lightLeakAlpha,
+                  }}
+                />
+              )}
+
+              {!activeIsOutro && clipFxStyle.rgbSplitPx > 0 && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-[13]"
+                  style={{
+                    boxShadow: `inset ${clipFxStyle.rgbSplitPx}px 0 0 rgba(255,0,85,0.38), inset -${clipFxStyle.rgbSplitPx}px 0 0 rgba(0,229,255,0.38)`,
+                  }}
+                />
+              )}
+
+              {!activeIsOutro && clipFxStyle.scanlineAlpha > 0.01 && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-[13]"
+                  style={{
+                    backgroundImage:
+                      'repeating-linear-gradient(0deg, rgba(0,0,0,0.45) 0px, rgba(0,0,0,0.45) 2px, transparent 2px, transparent 4px)',
+                    opacity: clipFxStyle.scanlineAlpha,
+                  }}
+                />
+              )}
+
+              {!activeIsOutro && clipFxStyle.pixelateSize > 1 && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-[13]"
+                  style={{
+                    backdropFilter: `blur(${Math.min(12, clipFxStyle.pixelateSize * 0.5)}px)`,
+                    WebkitBackdropFilter: `blur(${Math.min(12, clipFxStyle.pixelateSize * 0.5)}px)`,
+                  }}
+                />
+              )}
+
+              {!activeIsOutro && clipFxStyle.mirrorMode && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 left-1/2 z-[13] w-[2px] bg-white/35 shadow-[0_0_12px_rgba(255,255,255,0.6)]"
                 />
               )}
 
@@ -1503,6 +1621,307 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                     background: `radial-gradient(circle, transparent 42%, rgba(0,0,0,${Math.min(0.85, (totalVignette / 100) * 0.85)}) 100%)`,
                   }}
                 />
+              )}
+
+              {/* Smart Video Object & Region Blur Overlays (3 Modes: Hold-to-Detect, Lasso, Frame Zone) */}
+              {!activeIsOutro &&
+                blurRegions.map((reg) => {
+                  const interp = interpolateBlurRegionAtTime(reg, currentTime);
+                  if (!interp) return null;
+                  const isSelected = reg.id === selectedBlurId;
+                  const hasPoly =
+                    reg.mode === 'lasso' &&
+                    Array.isArray(reg.polygonPoints) &&
+                    reg.polygonPoints.length >= 3;
+
+                  const polyClipPath = hasPoly
+                    ? `polygon(${reg
+                        .polygonPoints!.map(
+                          (pt) =>
+                            `${Math.max(0, Math.min(100, pt.x + interp.deltaX)).toFixed(1)}% ${Math.max(0, Math.min(100, pt.y + interp.deltaY)).toFixed(1)}%`
+                        )
+                        .join(', ')})`
+                    : undefined;
+
+                  const blurPx = reg.confirmed
+                    ? Math.max(6, reg.intensity)
+                    : Math.max(4, Math.round(reg.intensity * 0.45));
+
+                  if (hasPoly && polyClipPath) {
+                    return (
+                      <div
+                        key={reg.id}
+                        data-testid={`video-blur-region-${reg.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectBlurId?.(reg.id);
+                        }}
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          clipPath: polyClipPath,
+                          backdropFilter: `blur(${blurPx}px) ${
+                            reg.style === 'frosted' ? 'saturate(1.4) brightness(1.08)' : ''
+                          }`,
+                          WebkitBackdropFilter: `blur(${blurPx}px)`,
+                          backgroundColor:
+                            reg.style === 'pixelate'
+                              ? 'rgba(15,23,42,0.28)'
+                              : reg.style === 'frosted'
+                                ? 'rgba(255,255,255,0.12)'
+                                : 'rgba(0,0,0,0.06)',
+                        }}
+                        className={`z-[19] cursor-pointer ${
+                          isSelected ? 'ring-2 ring-amber-400' : ''
+                        }`}
+                      />
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={reg.id}
+                      data-testid={`video-blur-region-${reg.id}`}
+                      data-blur-confirmed={reg.confirmed ? 'true' : 'false'}
+                      onPointerDown={(e) => {
+                        if ((e.target as HTMLElement).closest('button')) return;
+                        e.stopPropagation();
+                        onSelectBlurId?.(reg.id);
+                        if (!onUpdateBlurRegion || !frameElRef.current) return;
+                        const rect = frameElRef.current.getBoundingClientRect();
+                        const startX = e.clientX;
+                        const startY = e.clientY;
+                        const origX = reg.x;
+                        const origY = reg.y;
+
+                        const onMove = (ev: PointerEvent) => {
+                          const nx = Math.max(
+                            4,
+                            Math.min(96, origX + ((ev.clientX - startX) / Math.max(1, rect.width)) * 100)
+                          );
+                          const ny = Math.max(
+                            4,
+                            Math.min(96, origY + ((ev.clientY - startY) / Math.max(1, rect.height)) * 100)
+                          );
+                          onUpdateBlurRegion(reg.id, {
+                            x: Math.round(nx * 10) / 10,
+                            y: Math.round(ny * 10) / 10,
+                          });
+                        };
+                        const onUp = () => {
+                          window.removeEventListener('pointermove', onMove);
+                          window.removeEventListener('pointerup', onUp);
+                          window.removeEventListener('pointercancel', onUp);
+                        };
+                        window.addEventListener('pointermove', onMove);
+                        window.addEventListener('pointerup', onUp);
+                        window.addEventListener('pointercancel', onUp);
+                      }}
+                      style={{
+                        position: 'absolute',
+                        left: `${interp.x}%`,
+                        top: `${interp.y}%`,
+                        width: `${interp.widthPct}%`,
+                        height: `${interp.heightPct}%`,
+                        transform: 'translate(-50%, -50%)',
+                        borderRadius: reg.shape === 'rect' ? '10px' : '9999px',
+                        backdropFilter: `blur(${blurPx}px) ${
+                          reg.style === 'frosted' ? 'saturate(1.35) brightness(1.08)' : ''
+                        }`,
+                        WebkitBackdropFilter: `blur(${blurPx}px)`,
+                        backgroundColor: !reg.confirmed
+                          ? 'rgba(56, 189, 248, 0.18)'
+                          : reg.style === 'pixelate'
+                            ? 'rgba(15, 23, 42, 0.25)'
+                            : reg.style === 'frosted'
+                              ? 'rgba(255, 255, 255, 0.14)'
+                              : 'rgba(0, 0, 0, 0.05)',
+                        backgroundImage:
+                          reg.style === 'pixelate'
+                            ? 'repeating-linear-gradient(0deg, rgba(255,255,255,0.08) 0px, rgba(255,255,255,0.08) 6px, transparent 6px, transparent 12px), repeating-linear-gradient(90deg, rgba(0,0,0,0.14) 0px, rgba(0,0,0,0.14) 6px, transparent 6px, transparent 12px)'
+                            : undefined,
+                      }}
+                      className={`z-[19] select-none touch-none cursor-grab active:cursor-grabbing ${
+                        !reg.confirmed
+                          ? 'ring-2 ring-amber-400 shadow-[0_0_24px_rgba(251,191,36,0.5)]'
+                          : isSelected
+                            ? 'ring-2 ring-sky-400 shadow-lg'
+                            : ''
+                      }`}
+                    >
+                      {!reg.confirmed && (
+                        <div className="absolute -top-8 left-1/2 -translate-x-1/2 flex items-center gap-1 whitespace-nowrap rounded-lg bg-slate-950/95 px-2 py-1 text-[9px] font-bold text-amber-300 border border-amber-400/50 shadow-lg">
+                          <span>Detektovano!</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateBlurRegion?.(reg.id, { confirmed: true });
+                            }}
+                            className="rounded bg-emerald-400 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-950 hover:bg-emerald-300"
+                          >
+                            Potvrdi
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteBlurRegion?.(reg.id);
+                            }}
+                            className="rounded bg-rose-500/30 px-1 py-0.5 text-[9px] text-rose-200 hover:bg-rose-500/50"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+              {/* Interactive On-Frame Pointer Capture Layer when Blur Tool is active */}
+              {!activeIsOutro && blurInteractiveEnabled && (
+                <div
+                  data-testid="interactive-blur-stage-overlay"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    const el = e.currentTarget;
+                    const rect = el.getBoundingClientRect();
+                    const xPct = Math.max(
+                      2,
+                      Math.min(98, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100)
+                    );
+                    const yPct = Math.max(
+                      2,
+                      Math.min(98, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100)
+                    );
+
+                    if (activeBlurMode === 'detect') {
+                      setHoldDetectPulse({ x: xPct, y: yPct });
+                      if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+                      holdTimerRef.current = window.setTimeout(() => {
+                        setHoldDetectPulse(null);
+                        onHoldDetectObjectAtPoint?.(xPct, yPct, videoRef.current);
+                      }, 320);
+
+                      const clearHold = () => {
+                        if (holdTimerRef.current) {
+                          window.clearTimeout(holdTimerRef.current);
+                          holdTimerRef.current = null;
+                        }
+                        setHoldDetectPulse(null);
+                        window.removeEventListener('pointerup', clearHold);
+                        window.removeEventListener('pointercancel', clearHold);
+                      };
+                      window.addEventListener('pointerup', clearHold);
+                      window.addEventListener('pointercancel', clearHold);
+                    } else if (activeBlurMode === 'lasso') {
+                      const pts = [{ x: xPct, y: yPct }];
+                      setDrawingLassoPts(pts);
+                      const onMove = (ev: PointerEvent) => {
+                        const nx = Math.max(
+                          0,
+                          Math.min(100, ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100)
+                        );
+                        const ny = Math.max(
+                          0,
+                          Math.min(100, ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100)
+                        );
+                        pts.push({ x: nx, y: ny });
+                        setDrawingLassoPts([...pts]);
+                      };
+                      const onUp = () => {
+                        window.removeEventListener('pointermove', onMove);
+                        window.removeEventListener('pointerup', onUp);
+                        window.removeEventListener('pointercancel', onUp);
+                        setDrawingLassoPts([]);
+                        if (pts.length >= 3) {
+                          onFinishLassoPoints?.(pts);
+                        }
+                      };
+                      window.addEventListener('pointermove', onMove);
+                      window.addEventListener('pointerup', onUp);
+                      window.addEventListener('pointercancel', onUp);
+                    } else if (activeBlurMode === 'frame-zone') {
+                      setDrawingZoneBox({ x0: xPct, y0: yPct, x1: xPct, y1: yPct });
+                      let lastX = xPct;
+                      let lastY = yPct;
+                      const onMove = (ev: PointerEvent) => {
+                        lastX = Math.max(
+                          0,
+                          Math.min(100, ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100)
+                        );
+                        lastY = Math.max(
+                          0,
+                          Math.min(100, ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100)
+                        );
+                        setDrawingZoneBox({ x0: xPct, y0: yPct, x1: lastX, y1: lastY });
+                      };
+                      const onUp = () => {
+                        window.removeEventListener('pointermove', onMove);
+                        window.removeEventListener('pointerup', onUp);
+                        window.removeEventListener('pointercancel', onUp);
+                        setDrawingZoneBox(null);
+                        const wPct = Math.max(12, Math.abs(lastX - xPct));
+                        const hPct = Math.max(12, Math.abs(lastY - yPct));
+                        const cx = (xPct + lastX) * 0.5;
+                        const cy = (yPct + lastY) * 0.5;
+                        onCreateFrameZoneBox?.(cx, cy, wPct, hPct);
+                      };
+                      window.addEventListener('pointermove', onMove);
+                      window.addEventListener('pointerup', onUp);
+                      window.addEventListener('pointercancel', onUp);
+                    }
+                  }}
+                  className="absolute inset-0 z-[20] cursor-crosshair"
+                >
+                  {/* Visual HUD badge showing active blur interaction mode */}
+                  <div className="pointer-events-none absolute left-2 top-2 rounded-full bg-slate-950/85 px-2.5 py-1 text-[10px] font-bold text-sky-300 border border-sky-400/40 backdrop-blur-md">
+                    {activeBlurMode === 'detect'
+                      ? 'Mod 1: Klikni & zadrži na objektu (npr. vozilu)'
+                      : activeBlurMode === 'lasso'
+                        ? 'Mod 2: Obkruži objekat prstom/mišem'
+                        : 'Mod 3: Povuci pravougaonik preko dijela kadra'}
+                  </div>
+
+                  {holdDetectPulse && (
+                    <div
+                      style={{
+                        left: `${holdDetectPulse.x}%`,
+                        top: `${holdDetectPulse.y}%`,
+                        transform: 'translate(-50%, -50%)',
+                      }}
+                      className="pointer-events-none absolute h-14 w-14 rounded-full border-2 border-sky-400 bg-sky-400/25 animate-ping"
+                    />
+                  )}
+
+                  {drawingLassoPts.length >= 2 && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="pointer-events-none absolute inset-0 h-full w-full"
+                    >
+                      <polygon
+                        points={drawingLassoPts.map((p) => `${p.x},${p.y}`).join(' ')}
+                        fill="rgba(251, 191, 36, 0.22)"
+                        stroke="#fbbf24"
+                        strokeWidth="1.2"
+                        strokeDasharray="2,2"
+                      />
+                    </svg>
+                  )}
+
+                  {drawingZoneBox && (
+                    <div
+                      style={{
+                        left: `${Math.min(drawingZoneBox.x0, drawingZoneBox.x1)}%`,
+                        top: `${Math.min(drawingZoneBox.y0, drawingZoneBox.y1)}%`,
+                        width: `${Math.max(2, Math.abs(drawingZoneBox.x1 - drawingZoneBox.x0))}%`,
+                        height: `${Math.max(2, Math.abs(drawingZoneBox.y1 - drawingZoneBox.y0))}%`,
+                      }}
+                      className="pointer-events-none absolute border-2 border-dashed border-emerald-400 bg-emerald-400/20 rounded-lg"
+                    />
+                  )}
+                </div>
               )}
 
               {/* Live ClipStudio End Scene Outro Canvas (kept mounted for 0ms flicker-free handoff) */}

@@ -20,6 +20,7 @@ import { PlayerStage } from './components/PlayerStage';
 import { SupportModal } from './components/SupportModal';
 import { TextOverlayPanel } from './components/TextOverlayPanel';
 import { TimelineTrackWorkspace } from './components/TimelineTrackWorkspace';
+import { VideoBlurPanel } from './components/VideoBlurPanel';
 import { VideoEditPanel } from './components/VideoEditPanel';
 import { VideoFiltersPanel } from './components/VideoFiltersPanel';
 import {
@@ -47,11 +48,18 @@ import type {
   TextOverlayItem,
   TimeRange,
   TimelineAudioClip,
+  VideoBlurMode,
+  VideoBlurRegion,
   VideoEditSettings,
   VideoSource,
   VideoTimelineClip,
   WatermarkSettings,
 } from './types/studio';
+import {
+  projectSourceCaptionsToTimeline,
+  remapCaptionsAcrossTimelineEdit,
+  unprojectTimelineCaptionsToSource,
+} from './utils/captionTimelineMap';
 import { PLATFORM_SPECS, generateSrt } from './utils/captionTiming';
 import {
   createAbortError,
@@ -63,6 +71,11 @@ import {
   type ExportProgressInfo,
 } from './utils/canvasExporter';
 import { computeInitialOverlayBox } from './utils/overlayMediaLayout';
+import {
+  computeLassoRegionFromPoints,
+  createBlurRegion,
+  detectObjectRegionFromRgba,
+} from './utils/smartVideoBlur';
 import {
   createInitialTimelineClipsWithOutro,
   deleteTimelineClip,
@@ -267,7 +280,16 @@ export default function App() {
   const [playFromStartSeq, setPlayFromStartSeq] = useState(0);
 
   const [segments, setSegments] = useState<CaptionSegment[]>([]);
+  const canonicalSourceSegmentsRef = useRef<CaptionSegment[] | null>(null);
+  const [autoResyncedNotice, setAutoResyncedNotice] = useState<string | null>(null);
   const [generatingCaptions, setGeneratingCaptions] = useState(false);
+
+  // Smart Video Object & Region Blur Tool (3 Modes: Hold-to-Detect, Lasso, Frame Zone)
+  const [blurRegions, setBlurRegions] = useState<VideoBlurRegion[]>([]);
+  const [selectedBlurId, setSelectedBlurId] = useState<string | null>(null);
+  const [activeBlurMode, setActiveBlurMode] = useState<VideoBlurMode>('detect');
+  const [blurInteractiveEnabled, setBlurInteractiveEnabled] = useState<boolean>(false);
+  const [blurDefaultDurationSec, setBlurDefaultDurationSec] = useState<number>(3.0);
   const [captionError, setCaptionError] = useState<string | null>(null);
   const [hasServerGroqKey, setHasServerGroqKey] = useState(false);
   const [userGroqKey, setUserGroqKey] = useState<string>(() => readStoredGroqKey());
@@ -344,12 +366,39 @@ export default function App() {
 
   const selectedClip = timelineClips[selectedClipIndex] ?? timelineClips[0];
 
-  const pushTimelineUpdate = useCallback((nextClips: VideoTimelineClip[]) => {
-    setTimelineClips((prev) => {
-      setTimelineHistory((hist) => [...hist.slice(-19), prev]);
-      return nextClips;
-    });
-  }, []);
+  const applyAutoRetitlingForTimelineChange = useCallback(
+    (prevClips: VideoTimelineClip[], nextClips: VideoTimelineClip[]) => {
+      setSegments((currSegments) => {
+        if (currSegments.length === 0) return currSegments;
+        const remapped = remapCaptionsAcrossTimelineEdit(
+          currSegments,
+          prevClips,
+          nextClips,
+          canonicalSourceSegmentsRef.current,
+          source?.clipStartOffset ?? 0
+        );
+        if (remapped.updatedSourceSegments.length > 0 && !canonicalSourceSegmentsRef.current) {
+          canonicalSourceSegmentsRef.current = remapped.updatedSourceSegments;
+        }
+        return remapped.timelineSegments;
+      });
+      setAutoResyncedNotice(
+        'Titlovi (Titles) su automatski re-sinhronizovani sa isječenim dijelovima videa!'
+      );
+    },
+    [source?.clipStartOffset]
+  );
+
+  const pushTimelineUpdate = useCallback(
+    (nextClips: VideoTimelineClip[]) => {
+      setTimelineClips((prev) => {
+        setTimelineHistory((hist) => [...hist.slice(-19), prev]);
+        applyAutoRetitlingForTimelineChange(prev, nextClips);
+        return nextClips;
+      });
+    },
+    [applyAutoRetitlingForTimelineChange]
+  );
 
   const activateSource = useCallback((loaded: VideoSource) => {
     const initialRange = clampTimeRange(0, Math.min(loaded.duration, 180), loaded.duration, 1);
@@ -377,12 +426,17 @@ export default function App() {
     setAudioClips([]);
     setSelectedAudioClipId(null);
     setAudioUploadError(null);
+    setBlurRegions([]);
+    setSelectedBlurId(null);
+    setBlurInteractiveEnabled(false);
     setWatermark(DEFAULT_WATERMARK);
     setWatermarkSelected(false);
     setCaptionSelected(false);
     setCaptionsSubTab('transcript');
     setCurrentTime(0);
     setSegments([]);
+    canonicalSourceSegmentsRef.current = loaded.transcriptHint ?? null;
+    setAutoResyncedNotice(null);
     setLastDetectedLanguage(null);
     setTextOverlays([]);
     setSelectedTextId(null);
@@ -1477,9 +1531,13 @@ export default function App() {
   const handleTrimClipEdge = useCallback(
     (clipId: string, edge: 'start' | 'end', deltaSourceSec: number) => {
       const maxDur = source?.duration ?? 180;
-      setTimelineClips((prev) => trimTimelineClipEdge(prev, clipId, edge, deltaSourceSec, maxDur));
+      setTimelineClips((prev) => {
+        const next = trimTimelineClipEdge(prev, clipId, edge, deltaSourceSec, maxDur);
+        applyAutoRetitlingForTimelineChange(prev, next);
+        return next;
+      });
     },
-    [source?.duration]
+    [source?.duration, applyAutoRetitlingForTimelineChange]
   );
 
   const handleDuplicateClip = useCallback(
@@ -1510,11 +1568,156 @@ export default function App() {
     setTimelineHistory((hist) => {
       if (hist.length === 0) return hist;
       const previous = hist[hist.length - 1];
-      setTimelineClips(previous);
+      setTimelineClips((curr) => {
+        applyAutoRetitlingForTimelineChange(curr, previous);
+        return previous;
+      });
       setSelectedClipId(previous[0]?.id ?? 'clip-1');
       return hist.slice(0, -1);
     });
-  }, []);
+  }, [applyAutoRetitlingForTimelineChange]);
+
+  const handleResyncTitlesToCuts = useCallback(() => {
+    const baseSource =
+      canonicalSourceSegmentsRef.current && canonicalSourceSegmentsRef.current.length > 0
+        ? canonicalSourceSegmentsRef.current
+        : source?.transcriptHint && source.transcriptHint.length > 0
+          ? source.transcriptHint
+          : unprojectTimelineCaptionsToSource(segments, timelineClips);
+
+    if (!baseSource || baseSource.length === 0) return;
+    canonicalSourceSegmentsRef.current = baseSource;
+    const projected = projectSourceCaptionsToTimeline(
+      baseSource,
+      timelineClips,
+      source?.clipStartOffset ?? 0
+    );
+    setSegments(projected);
+    setAutoResyncedNotice(
+      `Titlovi (${projected.length}) su precizno re-sinhronizovani sa trenutnim rezovima videa!`
+    );
+  }, [segments, timelineClips, source?.transcriptHint, source?.clipStartOffset]);
+
+  // Smart Video Blur Tool Actions (Mode 1 Hold-to-Detect, Mode 2 Lasso, Mode 3 Frame Zone)
+  const handleHoldDetectObjectAtPoint = useCallback(
+    (xPct: number, yPct: number, videoEl: HTMLVideoElement | null) => {
+      let diagnosis = {
+        x: xPct,
+        y: yPct,
+        widthPct: 26,
+        heightPct: 20,
+        confidence: 0.91,
+        objectCategoryHint: 'Vozilo / Objekat u kadru',
+        dominantRgb: [120, 130, 140] as [number, number, number],
+      };
+
+      if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        try {
+          const probeCanvas = document.createElement('canvas');
+          probeCanvas.width = 64;
+          probeCanvas.height = 64;
+          const pCtx = probeCanvas.getContext('2d');
+          if (pCtx) {
+            pCtx.drawImage(videoEl, 0, 0, 64, 64);
+            const imgData = pCtx.getImageData(0, 0, 64, 64);
+            diagnosis = detectObjectRegionFromRgba(imgData.data, 64, 64, xPct, yPct);
+          }
+        } catch {
+          // Cross-origin fallback uses geometric diagnosis around seed point
+        }
+      }
+
+      const startSec = Math.round(currentTime * 100) / 100;
+      const endSec = Math.round(
+        Math.min(totalTimelineDuration, startSec + blurDefaultDurationSec) * 100
+      ) / 100;
+
+      const newRegion = createBlurRegion({
+        mode: 'detect',
+        style: 'gaussian',
+        start: startSec,
+        durationSec: blurDefaultDurationSec,
+        maxTimelineDuration: totalTimelineDuration,
+        x: diagnosis.x,
+        y: diagnosis.y,
+        widthPct: diagnosis.widthPct,
+        heightPct: diagnosis.heightPct,
+        intensity: 24,
+        feather: 12,
+        confirmed: false, // Ask user to confirm detection first!
+        label: `${diagnosis.objectCategoryHint} (${Math.round(diagnosis.confidence * 100)}%)`,
+        keyframes: [
+          {
+            time: startSec,
+            x: diagnosis.x,
+            y: diagnosis.y,
+            widthPct: diagnosis.widthPct,
+            heightPct: diagnosis.heightPct,
+          },
+          {
+            time: endSec,
+            x: diagnosis.x,
+            y: diagnosis.y,
+            widthPct: diagnosis.widthPct,
+            heightPct: diagnosis.heightPct,
+          },
+        ],
+      });
+
+      setBlurRegions((prev) => [...prev, newRegion]);
+      setSelectedBlurId(newRegion.id);
+      setActiveDockTab('blur');
+    },
+    [currentTime, totalTimelineDuration, blurDefaultDurationSec]
+  );
+
+  const handleFinishLassoPoints = useCallback(
+    (points: Array<{ x: number; y: number }>) => {
+      const fitted = computeLassoRegionFromPoints(points);
+      const newRegion = createBlurRegion({
+        mode: 'lasso',
+        style: 'gaussian',
+        start: currentTime,
+        durationSec: blurDefaultDurationSec,
+        maxTimelineDuration: totalTimelineDuration,
+        x: fitted.x,
+        y: fitted.y,
+        widthPct: fitted.widthPct,
+        heightPct: fitted.heightPct,
+        intensity: 24,
+        feather: 14,
+        confirmed: true,
+        label: 'Obkruženi Objekat (Lasso)',
+        polygonPoints: fitted.polygonPoints,
+      });
+      setBlurRegions((prev) => [...prev, newRegion]);
+      setSelectedBlurId(newRegion.id);
+    },
+    [currentTime, blurDefaultDurationSec, totalTimelineDuration]
+  );
+
+  const handleCreateFrameZoneBox = useCallback(
+    (xPct: number, yPct: number, wPct: number, hPct: number) => {
+      const newRegion = createBlurRegion({
+        mode: 'frame-zone',
+        style: 'gaussian',
+        start: currentTime,
+        durationSec: blurDefaultDurationSec,
+        maxTimelineDuration: totalTimelineDuration,
+        x: xPct,
+        y: yPct,
+        widthPct: wPct,
+        heightPct: hPct,
+        intensity: 26,
+        feather: 8,
+        confirmed: true,
+        label: 'Dio Kadra (Frame Blur)',
+      });
+      setBlurRegions((prev) => [...prev, newRegion]);
+      setSelectedBlurId(newRegion.id);
+    },
+    [currentTime, blurDefaultDurationSec, totalTimelineDuration]
+  );
 
   const seekIntoClipIfOutside = useCallback(
     (clipId: string) => {
@@ -1675,7 +1878,16 @@ export default function App() {
         );
       }
 
-      setSegments(data.segments);
+      // Store canonical source-time segments and project strictly onto active timeline cuts
+      // so any trimmed-out or deleted sections of a YouTube or uploaded video are excluded!
+      canonicalSourceSegmentsRef.current = data.segments;
+      const projectedToCuts = projectSourceCaptionsToTimeline(
+        data.segments,
+        timelineClips,
+        source.clipStartOffset ?? 0
+      );
+      const finalSegments = projectedToCuts.length > 0 ? projectedToCuts : data.segments;
+      setSegments(finalSegments);
       if (data.detectedLanguage) {
         setLastDetectedLanguage(data.detectedLanguage);
       }
@@ -1684,7 +1896,7 @@ export default function App() {
       }
       setPendingAiCaptionOpts(null);
       setGroqModalOpen(false);
-      setSeekRequest({ time: data.segments[0].start, seq: Date.now() });
+      setSeekRequest({ time: finalSegments[0].start, seq: Date.now() });
     } catch (err) {
       setCaptionError(err instanceof Error ? err.message : 'Error transcribing audio.');
       setActiveDockTab('captions');
@@ -1834,6 +2046,7 @@ export default function App() {
         timelineClips,
         overlayMediaClips,
         audioClips,
+        blurRegions,
         textOverlays,
         watermark,
         segments,
@@ -2336,6 +2549,20 @@ export default function App() {
             setOverrides((prev) => ({ ...prev, fontSizeScale: nextScale }))
           }
           audioClips={audioClips}
+          blurRegions={blurRegions}
+          selectedBlurId={selectedBlurId}
+          blurInteractiveEnabled={blurInteractiveEnabled || activeDockTab === 'blur'}
+          activeBlurMode={activeBlurMode}
+          onSelectBlurId={setSelectedBlurId}
+          onUpdateBlurRegion={(id, patch) =>
+            setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+          }
+          onDeleteBlurRegion={(id) =>
+            setBlurRegions((prev) => prev.filter((r) => r.id !== id))
+          }
+          onHoldDetectObjectAtPoint={handleHoldDetectObjectAtPoint}
+          onFinishLassoPoints={handleFinishLassoPoints}
+          onCreateFrameZoneBox={handleCreateFrameZoneBox}
         />
       </div>
 
@@ -2513,6 +2740,13 @@ export default function App() {
                 setPosition(DEFAULT_POSITION);
                 setOverrides(makeDefaultOverrides(activeStyle));
               }}
+              totalTimelineDuration={totalTimelineDuration}
+              onAddVoiceOverAudioClip={(clip) => {
+                setAudioClips((prev) => [...prev, clip]);
+                setSelectedAudioClipId(clip.id);
+              }}
+              onResyncTitlesToCuts={handleResyncTitlesToCuts}
+              autoResyncedNotice={autoResyncedNotice}
             />
           </div>
         )}
@@ -2529,6 +2763,41 @@ export default function App() {
               onDuplicate={handleDuplicateTextOverlay}
               onDelete={handleDeleteTextOverlay}
               onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
+              onOpenVoiceOverStudio={() => {
+                setCaptionsSubTab('voiceover');
+                setActiveDockTab('captions');
+              }}
+            />
+          </div>
+        )}
+
+        {activeDockTab === 'blur' && (
+          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
+            <VideoBlurPanel
+              blurRegions={blurRegions}
+              selectedBlurId={selectedBlurId}
+              activeBlurMode={activeBlurMode}
+              blurInteractiveEnabled={blurInteractiveEnabled || activeDockTab === 'blur'}
+              defaultDurationSec={blurDefaultDurationSec}
+              currentTime={currentTime}
+              totalTimelineDuration={totalTimelineDuration}
+              onSelectBlurId={setSelectedBlurId}
+              onChangeActiveBlurMode={setActiveBlurMode}
+              onToggleBlurInteractive={setBlurInteractiveEnabled}
+              onChangeDefaultDurationSec={setBlurDefaultDurationSec}
+              onAddBlurRegion={(region) => setBlurRegions((prev) => [...prev, region])}
+              onUpdateBlurRegion={(id, patch) =>
+                setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+              }
+              onDeleteBlurRegion={(id) =>
+                setBlurRegions((prev) => prev.filter((r) => r.id !== id))
+              }
+              onClearAllBlurRegions={() => {
+                setBlurRegions([]);
+                setSelectedBlurId(null);
+              }}
+              onTriggerAutoDetectAtCenter={() => handleHoldDetectObjectAtPoint(50, 52, null)}
+              onSeekTimeline={(t) => setSeekRequest({ time: t, seq: Date.now() })}
             />
           </div>
         )}

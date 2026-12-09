@@ -11,6 +11,7 @@ import {
   Sparkles,
   Trash2,
   Type,
+  Mic,
 } from 'lucide-react';
 import {
   TEXT_ANIMATION_OPTIONS,
@@ -32,6 +33,7 @@ interface TextOverlayPanelProps {
   onDuplicate: (id: string) => void;
   onDelete: (id: string) => void;
   onSeekTo: (time: number) => void;
+  onOpenVoiceOverStudio?: () => void;
 }
 
 type TextSubTab = 'style' | 'font' | 'animation' | 'timing';
@@ -46,13 +48,14 @@ export const TextOverlayPanel: React.FC<TextOverlayPanelProps> = ({
   onDuplicate,
   onDelete,
   onSeekTo,
+  onOpenVoiceOverStudio,
 }) => {
   const [subTab, setSubTab] = useState<TextSubTab>('style');
   const active = items.find((i) => i.id === selectedId) ?? items[0] ?? null;
 
   return (
     <div className="flex flex-col gap-3" data-testid="text-overlay-panel">
-      {/* Header: Add Text + Layer Selector Chips */}
+      {/* Header: Add Text + Voice Over Studio + Layer Selector Chips */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 overflow-x-auto apple-scroll">
           <button
@@ -64,6 +67,18 @@ export const TextOverlayPanel: React.FC<TextOverlayPanelProps> = ({
             <Plus className="h-3.5 w-3.5" />
             <span>Add text</span>
           </button>
+
+          {onOpenVoiceOverStudio && (
+            <button
+              type="button"
+              data-testid="open-voiceover-from-text-btn"
+              onClick={onOpenVoiceOverStudio}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-[#1D1D1F] px-3.5 text-xs font-semibold text-white shadow-xs transition-all hover:bg-[#2C2C2E] active:scale-[0.98] cursor-pointer"
+            >
+              <Mic className="h-3.5 w-3.5 text-sky-400" />
+              <span>Voice Over (24 Glasa)</span>
+            </button>
+          )}
 
           {items.map((item, idx) => {
             const selected = active?.id === item.id;

@@ -203,14 +203,92 @@ export type TimelineClipEffect =
   | 'none'
   | 'zoom-in'
   | 'zoom-out'
+  | 'impact-punch'
+  | 'whip-zoom'
   | 'shake'
-  | 'flash'
+  | 'earthquake'
+  | 'pendulum'
   | 'glitch'
-  | 'blur-in'
+  | 'rgb-split'
+  | 'vhs-retro'
+  | 'pixel-mosaic'
+  | 'night-vision'
+  | 'flash'
+  | 'strobe-beat'
+  | 'light-leak'
   | 'warm-glow'
-  | 'vignette-pulse';
+  | 'neon-aura'
+  | 'lightning-strike'
+  | 'blur-in'
+  | 'dream-haze'
+  | 'vignette-pulse'
+  | 'film-damage'
+  | 'mirror-split'
+  | 'freeze-flash';
 
-export type TimelineClipTransition = 'none' | 'fade' | 'zoom' | 'flash';
+export type TimelineClipTransition =
+  | 'none'
+  | 'fade'
+  | 'dip-black'
+  | 'dip-white'
+  | 'zoom'
+  | 'zoom-out'
+  | 'flash'
+  | 'whip-left'
+  | 'whip-right'
+  | 'slide-up'
+  | 'slide-down'
+  | 'blur-dissolve'
+  | 'spin-in'
+  | 'glitch-cut'
+  | 'film-burn'
+  | 'iris-reveal';
+
+export type VideoBlurMode = 'detect' | 'lasso' | 'frame-zone';
+export type VideoBlurStyle = 'gaussian' | 'pixelate' | 'frosted';
+
+export interface VideoBlurKeyframe {
+  time: number; // timeline seconds
+  x: number; // center % (0..100)
+  y: number; // center % (0..100)
+  widthPct: number; // 4..100
+  heightPct: number; // 4..100
+}
+
+export interface VideoBlurRegion {
+  id: string;
+  label: string;
+  mode: VideoBlurMode;
+  style: VideoBlurStyle;
+  start: number; // timeline seconds
+  end: number; // timeline seconds
+  x: number; // center % (0..100)
+  y: number; // center % (0..100)
+  widthPct: number; // % of frame width (4..100)
+  heightPct: number; // % of frame height (4..100)
+  intensity: number; // 6 to 45 px
+  feather: number; // 0 to 30 px
+  confirmed: boolean; // false while awaiting user confirmation in detect mode, true when active
+  shape?: 'ellipse' | 'rect' | 'polygon';
+  polygonPoints?: Array<{ x: number; y: number }>; // normalized 0..100 coordinates for lasso mode
+  keyframes?: VideoBlurKeyframe[]; // tracked trajectory across start..end
+}
+
+export interface VoiceOverPreset {
+  id: string;
+  name: string;
+  gender: 'male' | 'female';
+  language: string;
+  accentLabel: string;
+  styleTag: string;
+  description: string;
+  f0Hz: number;
+  formants: [number, number, number];
+  warmth: number; // 0..1
+  breathiness: number; // 0..1
+  defaultSpeed: number; // 0.8..1.3
+  speechLangCode: string;
+}
 
 export interface VideoTimelineClip {
   id: string;
