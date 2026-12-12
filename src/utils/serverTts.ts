@@ -3,8 +3,6 @@ import fs from 'fs';
 import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { GoogleGenAI } from '@google/genai';
-import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import type { VoiceOverEngineMode, VoiceOverPreset } from '../types/studio';
 import {
   VOICE_OVER_SAMPLE_RATE,
@@ -17,9 +15,17 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-// Dedicated v1beta client for Gemini 3.8 TTS (SDK 3.0+ defaults to v1, which rejects speechMetadata/speechConfig)
-const ttsAi = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
+let cachedTtsAi: any | null = null;
+
+async function getGeminiTtsClient(): Promise<any | null> {
+  if (!process.env.GEMINI_API_KEY) return null;
+  if (cachedTtsAi) return cachedTtsAi;
+  try {
+    const mod = await import('@google/genai');
+    const GoogleGenAI = mod.GoogleGenAI;
+    if (!GoogleGenAI) return null;
+    // Dedicated v1beta client for Gemini 3.8 TTS (SDK 3.0+ defaults to v1, which rejects speechMetadata/speechConfig)
+    cachedTtsAi = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       apiVersion: 'v1beta',
       httpOptions: {
@@ -27,8 +33,13 @@ const ttsAi = process.env.GEMINI_API_KEY
           'User-Agent': 'aistudio-build',
         },
       },
-    })
-  : null;
+    });
+    return cachedTtsAi;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`@google/genai package is not installed on the server (run npm install): ${msg}`);
+  }
+}
 
 export interface SynthesizeNeuralVoiceOverParams {
   scriptText: string;
@@ -70,6 +81,7 @@ async function synthesizeWithGeminiTts(
   text: string,
   preset: VoiceOverPreset
 ): Promise<Buffer> {
+  const ttsAi = await getGeminiTtsClient();
   if (!ttsAi) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
@@ -122,6 +134,17 @@ async function synthesizeWithEdgeNeuralTts(
   speed: number,
   pitchShiftPct: number
 ): Promise<Buffer> {
+  let MsEdgeTTS: any;
+  let OUTPUT_FORMAT: any;
+  try {
+    const edgeMod = await import('msedge-tts');
+    MsEdgeTTS = edgeMod.MsEdgeTTS;
+    OUTPUT_FORMAT = edgeMod.OUTPUT_FORMAT;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`msedge-tts package is not installed on the server (run npm install): ${msg}`);
+  }
+
   const tts = new MsEdgeTTS();
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
