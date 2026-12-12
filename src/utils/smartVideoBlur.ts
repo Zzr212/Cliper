@@ -124,10 +124,10 @@ export function detectObjectRegionFromRgba(
   const aspect = widthPct / Math.max(1, heightPct);
   const objectCategoryHint =
     aspect >= 1.25
-      ? 'Vozilo / Objekat u pokretu'
+      ? 'Vehicle / Moving Object'
       : aspect <= 0.85
-        ? 'Osoba / Vertikalni objekat'
-        : 'Detektovani objekat u kadru';
+        ? 'Person / Vertical Subject'
+        : 'Detected Object in Frame';
 
   const fillRatio = matchedPixels / Math.max(1, totalChecked);
   const confidence = round2(clamp(0.84 + (fillRatio > 0.08 && fillRatio < 0.75 ? 0.11 : 0.04), 0.78, 0.98));
@@ -298,12 +298,12 @@ export const FRAME_ZONE_PRESETS: Array<{
   widthPct: number;
   heightPct: number;
 }> = [
-  { id: 'custom-box', label: 'Slobodan pravougaonik (Custom)', x: 50, y: 55, widthPct: 44, heightPct: 28 },
-  { id: 'bottom-plate', label: 'Donja traka / Tablice (Bottom)', x: 50, y: 82, widthPct: 88, heightPct: 26 },
-  { id: 'top-banner', label: 'Gornji dio kadra (Top)', x: 50, y: 18, widthPct: 90, heightPct: 26 },
-  { id: 'left-half', label: 'Lijeva strana kadra (Left)', x: 26, y: 50, widthPct: 48, heightPct: 88 },
-  { id: 'right-half', label: 'Desna strana kadra (Right)', x: 74, y: 50, widthPct: 48, heightPct: 88 },
-  { id: 'center-focus', label: 'Sredina kadra (Center)', x: 50, y: 50, widthPct: 62, heightPct: 42 },
+  { id: 'custom-box', label: 'Custom Rectangle', x: 50, y: 55, widthPct: 44, heightPct: 28 },
+  { id: 'bottom-plate', label: 'Bottom Strip / License Plate', x: 50, y: 82, widthPct: 88, heightPct: 26 },
+  { id: 'top-banner', label: 'Top Frame Banner', x: 50, y: 18, widthPct: 90, heightPct: 26 },
+  { id: 'left-half', label: 'Left Half of Frame', x: 26, y: 50, widthPct: 48, heightPct: 88 },
+  { id: 'right-half', label: 'Right Half of Frame', x: 74, y: 50, widthPct: 48, heightPct: 88 },
+  { id: 'center-focus', label: 'Center Frame Area', x: 50, y: 50, widthPct: 62, heightPct: 42 },
 ];
 
 export function createBlurRegion(params: {
@@ -332,10 +332,10 @@ export function createBlurRegion(params: {
   const defaultLabel =
     params.label ??
     (params.mode === 'detect'
-      ? 'Auto-Detektovani Objekat'
+      ? 'Auto-Detected Object'
       : params.mode === 'lasso'
-        ? 'Ručno Obkruženi Blur'
-        : 'Dio Kadra (Frame Blur)');
+        ? 'Freehand Lasso Blur'
+        : 'Frame Region Blur');
 
   return {
     id: `blur-${Date.now()}-${Math.floor(Math.random() * 1000)}`,

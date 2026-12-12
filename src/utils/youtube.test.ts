@@ -1,19 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addYouTubeSegment,
   buildDisplayMediaOptions,
   buildStandaloneCaptureUrl,
   clampTimeRange,
   clampYouTubeWindow,
   classifyDisplayCaptureError,
   computeCaptureCropRect,
+  computeCleanSwitchPreRoll,
   computeTimelinePointerStartSec,
   detectCalibrationBoxFromImageData,
   evaluateYouTubeAudioSyncAction,
   extractYouTubeId,
   formatTimecode,
+  getTotalSegmentsDuration,
   isIosPlatform,
+  normalizeYouTubeSegments,
   parseTimecode,
+  removeYouTubeSegment,
   resolveYouTubeAudioSyncTime,
   validateYouTubeClipRange,
 } from './youtube';
@@ -346,5 +351,43 @@ test('isIosPlatform detects iPhone/iPadOS vs Desktop browsers', () => {
     false
   );
 });
+
+test('multi-segment YouTube helpers add, normalize, remove and enforce 3-minute total cap', () => {
+  const initial = [{ id: 's1', startSec: 10, endSec: 25 }];
+  const added = addYouTubeSegment(initial, 300);
+  assert.ok(added);
+  assert.equal(added.segments.length, 2);
+  assert.equal(getTotalSegmentsDuration(added.segments), 30);
+  assert.ok(added.segments[1].startSec >= 25);
+
+  const normalized = normalizeYouTubeSegments(
+    [
+      { id: 'b', startSec: 120, endSec: 240 },
+      { id: 'a', startSec: 10, endSec: 100 },
+    ],
+    300,
+    180
+  );
+  assert.equal(normalized[0].id, 'a');
+  assert.ok(getTotalSegmentsDuration(normalized) <= 180);
+
+  const afterRemove = removeYouTubeSegment(added.segments, added.addedId);
+  assert.equal(afterRemove.length, 1);
+  // Cannot remove the last remaining segment
+  assert.equal(removeYouTubeSegment(afterRemove, afterRemove[0].id).length, 1);
+});
+
+test('computeCleanSwitchPreRoll computes UI-hiding pre-roll before segment start', () => {
+  const mid = computeCleanSwitchPreRoll(45, 3.2);
+  assert.equal(mid.seekToSec, 41.8);
+  assert.equal(mid.preRollActualSec, 3.2);
+  assert.equal(mid.extraHudFadeMs, 0);
+
+  const nearZero = computeCleanSwitchPreRoll(1, 3.2);
+  assert.equal(nearZero.seekToSec, 0);
+  assert.equal(nearZero.preRollActualSec, 1);
+  assert.ok(nearZero.extraHudFadeMs > 0);
+});
+
 
 

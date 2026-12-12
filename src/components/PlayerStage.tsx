@@ -1751,7 +1751,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                     >
                       {!reg.confirmed && (
                         <div className="absolute -top-8 left-1/2 -translate-x-1/2 flex items-center gap-1 whitespace-nowrap rounded-lg bg-slate-950/95 px-2 py-1 text-[9px] font-bold text-amber-300 border border-amber-400/50 shadow-lg">
-                          <span>Detektovano!</span>
+                          <span>Detected!</span>
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1760,7 +1760,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                             }}
                             className="rounded bg-emerald-400 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-950 hover:bg-emerald-300"
                           >
-                            Potvrdi
+                            Confirm
                           </button>
                           <button
                             type="button"
@@ -1877,10 +1877,10 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                   {/* Visual HUD badge showing active blur interaction mode */}
                   <div className="pointer-events-none absolute left-2 top-2 rounded-full bg-slate-950/85 px-2.5 py-1 text-[10px] font-bold text-sky-300 border border-sky-400/40 backdrop-blur-md">
                     {activeBlurMode === 'detect'
-                      ? 'Mod 1: Klikni & zadrži na objektu (npr. vozilu)'
+                      ? 'Mode 1: Click & hold on an object (e.g. vehicle)'
                       : activeBlurMode === 'lasso'
-                        ? 'Mod 2: Obkruži objekat prstom/mišem'
-                        : 'Mod 3: Povuci pravougaonik preko dijela kadra'}
+                        ? 'Mode 2: Circle the object with mouse or finger'
+                        : 'Mode 3: Drag a rectangle across the frame area'}
                   </div>
 
                   {holdDetectPulse && (

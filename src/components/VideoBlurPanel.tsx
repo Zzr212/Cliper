@@ -115,7 +115,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
       intensity: 24,
       feather: 14,
       confirmed: true,
-      label: 'Obkruženi Objekat (Lasso)',
+      label: 'Freehand Lasso Object',
       polygonPoints: pts,
     });
     onAddBlurRegion(region);
@@ -182,10 +182,10 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             </span>
             <div>
               <h3 className="text-[13px] font-bold text-[#1D1D1F] tracking-tight">
-                Smart Video Blur & Object Tracker (3 Moda)
+                Smart Video Blur & Object Tracker (3 Modes)
               </h3>
               <p className="text-[11px] text-[#6E6E73]">
-                Bluruj vozilo u pokretu, lice, tablice ili cijeli dio kadra u odabranom vremenu
+                Blur moving vehicles, faces, license plates, or an entire frame region at any timestamp
               </p>
             </div>
           </div>
@@ -202,7 +202,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
               }`}
             >
               <Crosshair className="h-3.5 w-3.5" />
-              {blurInteractiveEnabled ? 'Interaktivni Blur na Videu: UPALJEN' : 'Upali Klik na Videu'}
+              {blurInteractiveEnabled ? 'Interactive Video Blur: ON' : 'Enable Video Selection'}
             </button>
           </div>
         </div>
@@ -226,14 +226,14 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[#1D1D1F]">
                 <Crosshair className="h-3.5 w-3.5 text-[#0071E3]" />
-                1. Klikni & Zadrži (Auto)
+                1. Click & Hold (Auto)
               </span>
               <span className="rounded-md bg-[#0071E3]/12 px-1.5 py-0.5 text-[9.5px] font-bold text-[#0071E3]">
                 AI Track
               </span>
             </div>
             <p className="mt-1 text-[10.5px] text-[#6E6E73] leading-snug">
-              Klikni i zadrži na vozilu ili objektu u videu — sistem sam dijagnosticira, traži tvoju potvrdu i prati ga 3s.
+              Click and hold on a vehicle or object in the video — the system detects it, asks you to confirm, and tracks it smoothly.
             </p>
           </button>
 
@@ -254,14 +254,14 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[#1D1D1F]">
                 <Lasso className="h-3.5 w-3.5 text-amber-600" />
-                2. Obkruži Približno
+                2. Freehand Circle
               </span>
               <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-700">
                 Lasso
               </span>
             </div>
             <p className="mt-1 text-[10.5px] text-[#6E6E73] leading-snug">
-              Povuci mišem ili prstom direktno po videu i obkruži približno dio ili objekat koji želiš blurovati.
+              Draw directly over the video with your mouse or finger to loosely circle any area or object you want to blur.
             </p>
           </button>
 
@@ -282,14 +282,14 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[#1D1D1F]">
                 <Maximize2 className="h-3.5 w-3.5 text-emerald-600" />
-                3. Bluruj Dio Kadra
+                3. Blur Frame Region
               </span>
               <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-bold text-emerald-700">
                 Frame Zone
               </span>
             </div>
             <p className="mt-1 text-[10.5px] text-[#6E6E73] leading-snug">
-              Bluruj cijelu zonu ili traku video kadra (npr. donji dio, gornji dio, polovinu ekrana ili pravougaonik).
+              Blur an entire section or strip of the video frame (bottom bar, top area, left/right half, or custom rectangle).
             </p>
           </button>
         </div>
@@ -297,7 +297,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
         {/* Mode-specific Quick Action Bar */}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-[#F5F5F7] px-3 py-2">
           <div className="flex items-center gap-2 text-[11px] font-semibold text-[#1D1D1F]">
-            <span className="text-[#6E6E73]">Trajanje blura:</span>
+            <span className="text-[#6E6E73]">Blur duration:</span>
             {[2, 3, 5, 8].map((sec) => (
               <button
                 key={sec}
@@ -322,7 +322,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#0071E3] px-3.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#0077ED] transition shadow-xs cursor-pointer"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Dijagnosticiraj & Detektuj Objekat u Kadru ({defaultDurationSec}s)
+              Diagnose & Detect Object in Frame ({defaultDurationSec}s)
             </button>
           )}
 
@@ -334,7 +334,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
               className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-600 transition shadow-xs cursor-pointer"
             >
               <Lasso className="h-3.5 w-3.5" />
-              Dodaj Obkruženu Masku ({defaultDurationSec}s) ili Crtaj po Videu
+              Add Lasso Mask ({defaultDurationSec}s) or Draw on Video
             </button>
           )}
 
@@ -358,7 +358,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
                 className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700 transition cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
-                Bluruj Odabrani Dio Kadra
+                Blur Selected Region
               </button>
             </div>
           )}
@@ -376,10 +376,10 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0" />
             <div>
               <div className="text-[12.5px] font-bold text-[#1D1D1F]">
-                Sistem je detektovao: {pending.label} ({pending.start.toFixed(1)}s – {pending.end.toFixed(1)}s)
+                Detected: {pending.label} ({pending.start.toFixed(1)}s – {pending.end.toFixed(1)}s)
               </div>
               <div className="text-[11px] font-medium text-amber-900">
-                Provjeri označeni okvir na videu. Potvrdi ako je to objekat (npr. vozilo) koji želiš blurovati!
+                Check the highlighted box on the video. Confirm if this is the object you want to blur!
               </div>
             </div>
           </div>
@@ -392,7 +392,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
               className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-[11.5px] font-bold text-white hover:bg-emerald-700 transition shadow-xs cursor-pointer"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Potvrdi Detekciju (To je to!)
+              Confirm Detection
             </button>
             <button
               type="button"
@@ -400,7 +400,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
               className="inline-flex items-center gap-1 rounded-xl border border-black/[0.12] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#1D1D1F] hover:bg-rose-50 hover:text-rose-700 transition cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              Ponovi
+              Retry
             </button>
           </div>
         </div>
@@ -442,7 +442,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
                 onClick={() => onDeleteBlurRegion(selectedRegion.id)}
                 className="inline-flex items-center gap-1 rounded-xl border border-rose-500/30 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 transition cursor-pointer"
               >
-                <Trash2 className="h-3.5 w-3.5" /> Obriši Blur
+                <Trash2 className="h-3.5 w-3.5" /> Delete Blur
               </button>
               {blurRegions.length > 1 && (
                 <button
@@ -450,7 +450,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
                   onClick={onClearAllBlurRegions}
                   className="rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-semibold text-[#6E6E73] hover:text-[#1D1D1F] transition cursor-pointer"
                 >
-                  Obriši Sve ({blurRegions.length})
+                  Clear All ({blurRegions.length})
                 </button>
               )}
             </div>
@@ -461,14 +461,14 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             {/* Blur Style */}
             <div>
               <label className="block text-[10.5px] font-semibold text-[#6E6E73] mb-1">
-                Vrsta Blura (Style)
+                Blur Style
               </label>
               <div className="grid grid-cols-3 gap-1">
                 {(
                   [
                     { id: 'gaussian', label: 'Gaussian' },
-                    { id: 'pixelate', label: 'Mozaik' },
-                    { id: 'frosted', label: 'Staklo' },
+                    { id: 'pixelate', label: 'Mosaic' },
+                    { id: 'frosted', label: 'Frosted' },
                   ] as { id: VideoBlurStyle; label: string }[]
                 ).map((st) => (
                   <button
@@ -491,7 +491,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             <div>
               <div className="flex justify-between text-[10.5px] font-semibold text-[#6E6E73] mb-1">
                 <span className="inline-flex items-center gap-1">
-                  <Sliders className="h-3 w-3 text-[#0071E3]" /> Jačina Blura
+                  <Sliders className="h-3 w-3 text-[#0071E3]" /> Blur Strength
                 </span>
                 <span className="font-mono font-bold text-[#0071E3]">{selectedRegion.intensity}px</span>
               </div>
@@ -513,7 +513,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             {/* Time Start & End */}
             <div>
               <div className="flex justify-between text-[10.5px] font-semibold text-[#6E6E73] mb-1">
-                <span>Vrijeme (Od – Do)</span>
+                <span>Time Range (From – To)</span>
                 <button
                   type="button"
                   onClick={() =>
@@ -524,7 +524,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
                   }
                   className="text-[10px] font-bold text-[#0071E3] hover:underline cursor-pointer"
                 >
-                  Cijeli video
+                  Full video
                 </button>
               </div>
               <div className="flex items-center gap-1.5">
@@ -565,7 +565,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
             <div>
               <label className="block text-[10.5px] font-semibold text-[#6E6E73] mb-1">
                 <Move className="inline h-3 w-3 text-[#0071E3] mr-1" />
-                Kretanje Objekta (Praćenje)
+                Object Motion Tracking
               </label>
               <div className="grid grid-cols-3 gap-1">
                 <button
@@ -573,21 +573,21 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
                   onClick={() => handleSetMovingTrajectory(selectedRegion, 'stationary')}
                   className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
                 >
-                  Stoji
+                  Static
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSetMovingTrajectory(selectedRegion, 'left-to-right')}
                   className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
                 >
-                  Ide Desno →
+                  Right →
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSetMovingTrajectory(selectedRegion, 'right-to-left')}
                   className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
                 >
-                  ← Ide Lijevo
+                  ← Left
                 </button>
               </div>
             </div>

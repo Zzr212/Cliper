@@ -699,5 +699,159 @@ export function isIosPlatform(userAgent: string, maxTouchPoints = 0): boolean {
   return false;
 }
 
+export interface YouTubeRecordSegment {
+  id: string;
+  startSec: number;
+  endSec: number;
+}
+
+export function getTotalSegmentsDuration(segments: YouTubeRecordSegment[]): number {
+  const total = segments.reduce((sum, s) => sum + Math.max(0, s.endSec - s.startSec), 0);
+  return Math.round(total * 10) / 10;
+}
+
+/**
+ * Clamps and sorts multi-segment YouTube recording selections inside the video duration,
+ * ensuring each segment is >= minSegSec and total combined duration <= maxTotalSec.
+ */
+export function normalizeYouTubeSegments(
+  segments: YouTubeRecordSegment[],
+  videoDurationSec: number,
+  maxTotalSec = MAX_YT_CLIP_SECONDS,
+  minSegSec = 3
+): YouTubeRecordSegment[] {
+  const safeDur = Math.max(1, Number.isFinite(videoDurationSec) ? videoDurationSec : 180);
+  const effMin = Math.min(minSegSec, safeDur);
+  const baseList =
+    segments.length > 0
+      ? segments
+      : [{ id: 'seg-1', startSec: 0, endSec: Math.min(safeDur, 15) }];
+
+  const clamped = baseList
+    .map((seg, idx) => {
+      const rawStart = Number.isFinite(seg.startSec) ? seg.startSec : 0;
+      const rawEnd = Number.isFinite(seg.endSec) ? seg.endSec : rawStart + 10;
+      const len = Math.max(effMin, Math.min(maxTotalSec, rawEnd - rawStart));
+      const start = Math.max(0, Math.min(safeDur - effMin, rawStart));
+      const end = Math.min(safeDur, Math.max(start + effMin, start + len));
+      return {
+        id: seg.id || `seg-${idx + 1}`,
+        startSec: Math.round(start * 10) / 10,
+        endSec: Math.round(end * 10) / 10,
+      };
+    })
+    .sort((a, b) => a.startSec - b.startSec);
+
+  // Enforce combined total <= maxTotalSec by trimming excess from the end
+  let remaining = maxTotalSec;
+  const bounded: YouTubeRecordSegment[] = [];
+  for (const seg of clamped) {
+    if (remaining < effMin && bounded.length > 0) break;
+    const dur = seg.endSec - seg.startSec;
+    const allowedDur = Math.min(dur, Math.max(effMin, remaining));
+    bounded.push({
+      id: seg.id,
+      startSec: seg.startSec,
+      endSec: Math.round(Math.min(safeDur, seg.startSec + allowedDur) * 10) / 10,
+    });
+    remaining = Math.max(0, Math.round((remaining - allowedDur) * 10) / 10);
+  }
+  return bounded;
+}
+
+/**
+ * Adds a new segment in the next available open spot on the full-video timeline.
+ * Returns null if the 3-minute combined budget is already nearly full (< 3s remaining).
+ */
+export function addYouTubeSegment(
+  segments: YouTubeRecordSegment[],
+  videoDurationSec: number,
+  maxTotalSec = MAX_YT_CLIP_SECONDS,
+  minSegSec = 3
+): { segments: YouTubeRecordSegment[]; addedId: string } | null {
+  const safeDur = Math.max(5, Number.isFinite(videoDurationSec) ? videoDurationSec : 180);
+  const currentTotal = getTotalSegmentsDuration(segments);
+  const remainingBudget = Math.round((maxTotalSec - currentTotal) * 10) / 10;
+  if (remainingBudget < minSegSec) return null;
+
+  const desiredLen = Math.max(minSegSec, Math.min(15, remainingBudget, Math.floor(safeDur * 0.25)));
+  const sorted = [...segments].sort((a, b) => a.startSec - b.startSec);
+
+  // Try placing right after the last segment with a clean 5s gap
+  let candidateStart = 0;
+  if (sorted.length > 0) {
+    const lastEnd = sorted[sorted.length - 1].endSec;
+    if (lastEnd + 5 + desiredLen <= safeDur) {
+      candidateStart = lastEnd + 5;
+    } else {
+      // Find the widest gap between segments (or before the first segment)
+      let bestGapStart = 0;
+      let bestGapLen = sorted[0].startSec;
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const gapStart = sorted[i].endSec + 1;
+        const gapLen = sorted[i + 1].startSec - gapStart;
+        if (gapLen > bestGapLen) {
+          bestGapLen = gapLen;
+          bestGapStart = gapStart;
+        }
+      }
+      const tailGap = safeDur - (lastEnd + 1);
+      if (tailGap > bestGapLen) {
+        bestGapStart = lastEnd + 1;
+        bestGapLen = tailGap;
+      }
+      if (bestGapLen >= minSegSec) {
+        candidateStart = bestGapStart;
+      } else {
+        candidateStart = Math.max(0, Math.min(safeDur - desiredLen, Math.round(safeDur * 0.5)));
+      }
+    }
+  }
+
+  const finalLen = Math.max(minSegSec, Math.min(desiredLen, safeDur - candidateStart));
+  const addedId = `seg-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  const nextSeg: YouTubeRecordSegment = {
+    id: addedId,
+    startSec: Math.round(candidateStart * 10) / 10,
+    endSec: Math.round(Math.min(safeDur, candidateStart + finalLen) * 10) / 10,
+  };
+
+  return {
+    segments: normalizeYouTubeSegments([...segments, nextSeg], safeDur, maxTotalSec, minSegSec),
+    addedId,
+  };
+}
+
+export function removeYouTubeSegment(
+  segments: YouTubeRecordSegment[],
+  id: string
+): YouTubeRecordSegment[] {
+  if (segments.length <= 1) return segments;
+  const filtered = segments.filter((s) => s.id !== id);
+  return filtered.length > 0 ? filtered : segments;
+}
+
+/**
+ * Computes a clean pre-roll seek point before a segment starts so YouTube's title bar,
+ * channel avatar, buffering spinner, and bottom HUD completely auto-hide while recording
+ * is paused, ensuring ZERO YouTube UI ever leaks into recorded frames.
+ */
+export function computeCleanSwitchPreRoll(
+  targetStartSec: number,
+  preRollSec = 3.2
+): {
+  seekToSec: number;
+  preRollActualSec: number;
+  extraHudFadeMs: number;
+} {
+  const safeTarget = Math.max(0, Number.isFinite(targetStartSec) ? targetStartSec : 0);
+  const seekToSec = Math.max(0, Math.round((safeTarget - preRollSec) * 10) / 10);
+  const preRollActualSec = Math.round((safeTarget - seekToSec) * 10) / 10;
+  // If target is near 0:00 and cannot pre-roll the full 3.2s, wait slightly before resuming
+  const extraHudFadeMs = preRollActualSec < 2.2 ? Math.round((2.6 - preRollActualSec) * 700) : 0;
+  return { seekToSec, preRollActualSec, extraHudFadeMs };
+}
+
+
 
 

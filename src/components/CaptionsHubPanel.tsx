@@ -66,13 +66,14 @@ interface CaptionsHubPanelProps {
 const SUB_TABS: Array<{
   id: CaptionsSubTab;
   label: string;
+  mobileLabel: string;
   Icon: React.FC<{ className?: string }>;
 }> = [
-  { id: 'transcript', label: 'Transcript & Titles', Icon: FileText },
-  { id: 'voiceover', label: 'Voice Over', Icon: Mic },
-  { id: 'styles', label: 'Styles & Frames', Icon: Palette },
-  { id: 'animations', label: 'Animations', Icon: Sparkles },
-  { id: 'appearance', label: 'Appearance', Icon: SlidersHorizontal },
+  { id: 'transcript', label: 'Transcript & Titles', mobileLabel: 'Titles', Icon: FileText },
+  { id: 'voiceover', label: 'Voice Over', mobileLabel: 'Voice', Icon: Mic },
+  { id: 'styles', label: 'Styles & Frames', mobileLabel: 'Styles', Icon: Palette },
+  { id: 'animations', label: 'Animations', mobileLabel: 'Motion', Icon: Sparkles },
+  { id: 'appearance', label: 'Appearance', mobileLabel: 'Look', Icon: SlidersHorizontal },
 ];
 
 export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
@@ -108,16 +109,16 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
   autoResyncedNotice,
 }) => {
   return (
-    <div data-testid="captions-hub-panel" className="flex flex-col gap-3">
+    <div data-testid="captions-hub-panel" className="flex flex-col gap-2.5 sm:gap-3">
       {/* Dedicated Secondary Sub-Navigation Bar for all Captions & Voice Over tools */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div
           role="tablist"
           aria-label="Caption settings navigation"
           data-testid="captions-subnav"
-          className="flex flex-1 items-center gap-1 rounded-2xl border border-black/[0.08] bg-white p-1 overflow-x-auto apple-scroll"
+          className="grid w-full grid-cols-5 items-center gap-0.5 rounded-2xl border border-black/[0.08] bg-white p-1 sm:flex sm:flex-1 sm:gap-1"
         >
-          {SUB_TABS.map(({ id, label, Icon }) => {
+          {SUB_TABS.map(({ id, label, mobileLabel, Icon }) => {
             const active = subTab === id;
             return (
               <button
@@ -127,14 +128,15 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
                 aria-selected={active}
                 data-testid={`captions-subtab-${id}`}
                 onClick={() => onChangeSubTab(id)}
-                className={`flex h-8 flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl px-2.5 text-[11.5px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                className={`flex h-8 min-w-0 sm:flex-1 items-center justify-center gap-1 sm:gap-1.5 rounded-xl px-1 sm:px-2.5 text-[10.5px] sm:text-[11.5px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
                   active
                     ? 'bg-[#1D1D1F] text-white shadow-xs'
                     : 'text-[#6E6E73] hover:bg-black/[0.04] hover:text-[#1D1D1F]'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5 shrink-0" />
-                <span>{label}</span>
+                <Icon className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" />
+                <span className="truncate sm:hidden">{mobileLabel}</span>
+                <span className="hidden sm:inline">{label}</span>
                 {id === 'transcript' && segments.length > 0 && (
                   <span
                     className={`font-mono-tabular text-[10px] ${
@@ -154,11 +156,11 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
             type="button"
             onClick={onResyncTitlesToCuts}
             data-testid="resync-titles-to-cuts-btn"
-            title="Automatski uskladi titlove sa isječenim dijelovima videa na timeline-u"
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/15 px-3 text-[11px] font-bold text-sky-300 hover:bg-sky-500/25 transition shrink-0"
+            title="Automatically align titles with your trimmed or cut clips on the timeline"
+            className="inline-flex h-8 sm:h-9 w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl border border-[#0071E3]/30 bg-[#0071E3]/10 px-3 text-[11px] font-bold text-[#0071E3] hover:bg-[#0071E3]/15 transition shrink-0 cursor-pointer"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            <span>Re-Sync Titles na Rezove</span>
+            <span>Re-Sync Titles to Cuts</span>
           </button>
         )}
       </div>
@@ -166,7 +168,7 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
       {autoResyncedNotice && (
         <div
           data-testid="auto-resynced-titles-banner"
-          className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-300"
+          className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-semibold text-emerald-800"
         >
           <span>{autoResyncedNotice}</span>
         </div>

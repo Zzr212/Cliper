@@ -383,7 +383,7 @@ export default function App() {
         return remapped.timelineSegments;
       });
       setAutoResyncedNotice(
-        'Titlovi (Titles) su automatski re-sinhronizovani sa isječenim dijelovima videa!'
+        'Titles were automatically re-synced to match your trimmed video cuts!'
       );
     },
     [source?.clipStartOffset]
@@ -883,6 +883,9 @@ export default function App() {
                   startSec: youtubeAudio.startSec,
                   endSec: youtubeAudio.endSec,
                   hasCapturedAudio: youtubeAudio.hasCapturedAudio,
+                  ...(youtubeAudio.segments && youtubeAudio.segments.length > 1
+                    ? { segments: youtubeAudio.segments }
+                    : {}),
                 },
               }
             : {}),
@@ -1594,7 +1597,7 @@ export default function App() {
     );
     setSegments(projected);
     setAutoResyncedNotice(
-      `Titlovi (${projected.length}) su precizno re-sinhronizovani sa trenutnim rezovima videa!`
+      `Titles (${projected.length}) have been accurately re-synced to your current video cuts!`
     );
   }, [segments, timelineClips, source?.transcriptHint, source?.clipStartOffset]);
 
@@ -1607,7 +1610,7 @@ export default function App() {
         widthPct: 26,
         heightPct: 20,
         confidence: 0.91,
-        objectCategoryHint: 'Vozilo / Objekat u kadru',
+        objectCategoryHint: 'Vehicle / Object in frame',
         dominantRgb: [120, 130, 140] as [number, number, number],
       };
 
@@ -1687,7 +1690,7 @@ export default function App() {
         intensity: 24,
         feather: 14,
         confirmed: true,
-        label: 'Obkruženi Objekat (Lasso)',
+        label: 'Circled Object (Lasso)',
         polygonPoints: fitted.polygonPoints,
       });
       setBlurRegions((prev) => [...prev, newRegion]);
@@ -1711,7 +1714,7 @@ export default function App() {
         intensity: 26,
         feather: 8,
         confirmed: true,
-        label: 'Dio Kadra (Frame Blur)',
+        label: 'Frame Region (Frame Blur)',
       });
       setBlurRegions((prev) => [...prev, newRegion]);
       setSelectedBlurId(newRegion.id);

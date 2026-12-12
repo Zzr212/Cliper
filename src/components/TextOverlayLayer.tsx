@@ -1,6 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, Trash2 } from 'lucide-react';
-import type { TextOverlayAnimation, TextOverlayItem } from '../types/studio';
+import type { TextOverlayItem } from '../types/studio';
+import {
+  computeTextMotionFrame,
+  getTextFillVisualSpec,
+  type PerLetterMotion,
+} from '../utils/textMotionEngine';
 
 interface TextOverlayLayerProps {
   items: TextOverlayItem[];
@@ -28,33 +33,15 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha))})`;
 }
 
-const TEXT_ENTER_ANIM_CLASS: Record<TextOverlayAnimation, string> = {
-  none: '',
-  fade: 'text-anim-fade',
-  pop: 'text-anim-pop',
-  'slide-up': 'text-anim-slide-up',
-  'slide-down': 'text-anim-slide-down',
-  'zoom-in': 'text-anim-zoom-in',
-  bounce: 'text-anim-bounce',
-  typewriter: '',
-  'blur-reveal': 'text-anim-blur-reveal',
-  glitch: 'text-anim-glitch',
-  glow: 'text-anim-glow',
-};
-
-const TEXT_LOOP_ANIM_CLASS: Record<TextOverlayAnimation, string> = {
-  none: '',
-  fade: 'text-anim-loop-float',
-  pop: 'text-anim-loop-pulse',
-  'slide-up': 'text-anim-loop-float',
-  'slide-down': 'text-anim-loop-float',
-  'zoom-in': 'text-anim-loop-pulse',
-  bounce: 'text-anim-loop-float',
-  typewriter: '',
-  'blur-reveal': 'text-anim-loop-float',
-  glitch: 'text-anim-loop-glitch',
-  glow: 'text-anim-loop-glow',
-};
+function buildExtrudeShadow(depthPx: number, color: string): string {
+  const steps = Math.max(3, Math.min(8, Math.round(depthPx)));
+  const parts: string[] = [];
+  for (let i = 1; i <= steps; i++) {
+    parts.push(`${i}px ${i}px 0 ${color}`);
+  }
+  parts.push(`0 ${steps + 4}px ${steps * 2 + 8}px rgba(0,0,0,0.6)`);
+  return parts.join(', ');
+}
 
 export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
   items,
@@ -67,6 +54,78 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
   previewHeightPx,
 }) => {
   const [snapGuide, setSnapGuide] = useState<{ x: boolean; y: boolean }>({ x: false, y: false });
+  const [previewClockSec, setPreviewClockSec] = useState<number>(0);
+
+  // Detect whether video timeline is actively playing vs paused so animations
+  // stay alive & replay smoothly when editing while paused, and stay frame-locked during playback.
+  const lastTimeRef = useRef<{ t: number; ts: number }>({ t: currentTime, ts: performance.now() });
+  const [isTimelineAdvancing, setIsTimelineAdvancing] = useState(false);
+  const previewStartTsRef = useRef<number>(performance.now());
+
+  const visibleItems = useMemo(
+    () => items.filter((item) => currentTime >= item.start - 0.02 && currentTime <= item.end + 0.02),
+    [items, currentTime]
+  );
+
+  // Key that resets the paused live preview clock whenever user edits animation/style/text
+  const motionConfigSignature = useMemo(
+    () =>
+      visibleItems
+        .map(
+          (i) =>
+            `${i.id}:${i.animation}:${i.animationDuration ?? 1.2}:${i.animationLoop ?? true}:${i.text.length}`
+        )
+        .join('|'),
+    [visibleItems]
+  );
+
+  useEffect(() => {
+    const now = performance.now();
+    const dt = Math.abs(currentTime - lastTimeRef.current.t);
+    const wallDt = now - lastTimeRef.current.ts;
+    lastTimeRef.current = { t: currentTime, ts: now };
+
+    if (dt > 0.002 && wallDt < 250) {
+      setIsTimelineAdvancing(true);
+      const timer = window.setTimeout(() => {
+        setIsTimelineAdvancing(false);
+        previewStartTsRef.current = performance.now();
+      }, 240);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [currentTime]);
+
+  // Reset preview clock to 0 whenever the user changes an animation or text while paused
+  useEffect(() => {
+    previewStartTsRef.current = performance.now();
+    setPreviewClockSec(0);
+  }, [motionConfigSignature, selectedId]);
+
+  // Run 60fps local animation loop when paused and any visible item has an animation
+  const hasAnimatedVisible = visibleItems.some((item) => item.animation !== 'none');
+  useEffect(() => {
+    if (!hasAnimatedVisible || isTimelineAdvancing) return;
+
+    let rafId = 0;
+    const tick = (now: number) => {
+      const elapsed = Math.max(0, (now - previewStartTsRef.current) / 1000);
+      setPreviewClockSec(elapsed);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [hasAnimatedVisible, isTimelineAdvancing, motionConfigSignature]);
+
+  // Listen for explicit "Replay Motion" events from TextOverlayPanel
+  useEffect(() => {
+    const onReplay = () => {
+      previewStartTsRef.current = performance.now();
+      setPreviewClockSec(0);
+    };
+    window.addEventListener('clipstudio:replay-text-motion', onReplay);
+    return () => window.removeEventListener('clipstudio:replay-text-motion', onReplay);
+  }, []);
 
   // Active pointers per overlay for 1-finger drag + 2-finger pinch scale/rotate
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -82,10 +141,6 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
     startDist: number;
     startAngle: number;
   } | null>(null);
-
-  const visibleItems = items.filter(
-    (item) => currentTime >= item.start - 0.02 && currentTime <= item.end + 0.02
-  );
 
   if (visibleItems.length === 0) return null;
 
@@ -253,23 +308,177 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
       {visibleItems.map((item) => {
         const isSelected = selectedId === item.id;
         const computedFontSize = Math.max(10, item.fontSize * scaleFactor);
-        const displayRaw = item.uppercase ? item.text.toUpperCase() : item.text;
-        const animDurSec = Math.max(0.5, Math.min(3.0, item.animationDuration ?? 1.2));
-        const shouldLoop = item.animationLoop !== false && item.animation !== 'none';
+        const elapsed = isTimelineAdvancing
+          ? Math.max(0, currentTime - item.start)
+          : previewClockSec;
 
-        let displayText = displayRaw;
-        if (item.animation === 'typewriter') {
-          const elapsed = Math.max(0, currentTime - item.start);
-          const revealDur = Math.max(0.6, Math.min(item.end - item.start, animDurSec * 1.6));
-          const chars = Math.max(1, Math.ceil((elapsed / revealDur) * displayRaw.length));
-          displayText = displayRaw.slice(0, chars);
-        }
+        const motion = computeTextMotionFrame(item, elapsed, scaleFactor);
+        const fillSpec = getTextFillVisualSpec(item);
+        const { fillStyle, palette, effectiveStrokeWidth, effectiveStrokeColor } = fillSpec;
 
-        const enterClass = TEXT_ENTER_ANIM_CLASS[item.animation] || '';
-        const loopClass = shouldLoop ? TEXT_LOOP_ANIM_CLASS[item.animation] || '' : '';
-        const letterSpacingEm = item.letterSpacing ?? 0;
+        const letterSpacingEm = (item.letterSpacing ?? 0) + motion.letterSpacingDeltaEm;
         const radiusPx = Math.round((item.borderRadius ?? 12) * scaleFactor);
         const shadowStrength = item.shadowIntensity ?? 1;
+        const strokePx = effectiveStrokeWidth > 0 ? Math.max(0.7, effectiveStrokeWidth * scaleFactor) : 0;
+
+        // Build letter-fill styling for the foreground text
+        const gradientCss =
+          fillStyle === 'chrome-metal'
+            ? 'linear-gradient(180deg, #FFFFFF 0%, #CBD5E1 28%, #475569 52%, #F8FAFC 76%, #94A3B8 100%)'
+            : `linear-gradient(125deg, ${palette.join(', ')})`;
+
+        const isGradientFill = fillStyle === 'multi-gradient' || fillStyle === 'chrome-metal';
+        const isHollow = fillStyle === 'hollow-outline' || fillStyle === 'neon-hollow';
+        const isFrosted = fillStyle === 'frosted-glass';
+        const isMultiLetter = fillStyle === 'multi-letter';
+        const isExtrude3d = fillStyle === 'extrude-3d';
+
+        const computedTextShadow = isExtrude3d
+          ? buildExtrudeShadow(Math.max(4, 7 * scaleFactor), item.strokeColor && item.strokeColor !== '#000000' ? item.strokeColor : '#0F172A')
+          : fillStyle === 'neon-hollow'
+          ? `0 0 ${Math.round(8 * scaleFactor)}px ${effectiveStrokeColor}, 0 0 ${Math.round(20 * scaleFactor)}px ${effectiveStrokeColor}`
+          : isGradientFill || isHollow
+          ? 'none'
+          : shadowStrength > 0.05
+          ? `0 ${Math.round(2 * shadowStrength)}px ${Math.round(12 * shadowStrength)}px rgba(0,0,0,${Math.min(
+              0.92,
+              0.55 * shadowStrength
+            )})`
+          : 'none';
+
+        const filterParts: string[] = [];
+        if (motion.blurPx > 0.15) filterParts.push(`blur(${motion.blurPx.toFixed(1)}px)`);
+        if (motion.glowStrength > 0.05) {
+          const glowPx = Math.round(18 * motion.glowStrength * scaleFactor + 4);
+          filterParts.push(`drop-shadow(0 0 ${glowPx}px ${hexToRgba(item.color || '#FFFFFF', 0.9)})`);
+        }
+        if (fillStyle === 'neon-hollow') {
+          filterParts.push(
+            `drop-shadow(0 0 ${Math.round(6 * scaleFactor + 2)}px ${effectiveStrokeColor})`,
+            `drop-shadow(0 0 ${Math.round(16 * scaleFactor + 4)}px ${effectiveStrokeColor})`
+          );
+        } else if ((isGradientFill || isHollow) && shadowStrength > 0.05) {
+          filterParts.push(
+            `drop-shadow(0 ${Math.round(2 * shadowStrength)}px ${Math.round(10 * shadowStrength)}px rgba(0,0,0,${Math.min(
+              0.85,
+              0.55 * shadowStrength
+            )}))`
+          );
+        }
+
+        const motionTransform = [
+          `translate3d(${motion.dxPx.toFixed(1)}px, ${motion.dyPx.toFixed(1)}px, 0)`,
+          `scale(${motion.scaleX.toFixed(3)}, ${motion.scaleY.toFixed(3)})`,
+          motion.skewXDeg !== 0 ? `skewX(${motion.skewXDeg.toFixed(1)}deg)` : '',
+          motion.rotateYDeg !== 0 ? `perspective(600px) rotateY(${motion.rotateYDeg.toFixed(1)}deg)` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        const clipPathStyle =
+          item.animation === 'split-reveal' && motion.clipRevealPct < 100
+            ? `inset(0 ${(100 - motion.clipRevealPct) / 2}% 0 ${(100 - motion.clipRevealPct) / 2}%)`
+            : undefined;
+
+        const baseTextStyle: React.CSSProperties = {
+          fontFamily: item.fontFamily,
+          fontWeight: item.fontWeight,
+          fontSize: `${computedFontSize}px`,
+          letterSpacing: `${letterSpacingEm}em`,
+          lineHeight: 1.15,
+          textAlign: item.align,
+          WebkitTextStroke:
+            strokePx > 0 ? `${strokePx.toFixed(2)}px ${effectiveStrokeColor}` : undefined,
+          paintOrder: 'stroke fill',
+          textShadow: computedTextShadow,
+          ...(isHollow
+            ? { color: 'transparent', WebkitTextFillColor: 'transparent' }
+            : isFrosted
+            ? {
+                color: hexToRgba(item.color || '#FFFFFF', 0.24),
+                WebkitTextFillColor: hexToRgba(item.color || '#FFFFFF', 0.24),
+              }
+            : isGradientFill
+            ? {
+                backgroundImage: gradientCss,
+                WebkitBackgroundClip: 'text',
+                backgroundClip: 'text',
+                color: 'transparent',
+                WebkitTextFillColor: 'transparent',
+              }
+            : { color: item.color }),
+        };
+
+        // Render text content: per-letter spans for per-letter animations OR multi-color letters
+        const renderTextContent = () => {
+          const needsLetterSpans = motion.usesPerLetterMotion || isMultiLetter;
+          if (!needsLetterSpans) {
+            return (
+              <>
+                {motion.displayText}
+                {item.animation === 'typewriter' && motion.showCursor && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="typewriter-cursor"
+                    className="inline-block align-baseline"
+                    style={{
+                      width: `${Math.max(2, Math.round(computedFontSize * 0.08))}px`,
+                      height: '0.9em',
+                      marginLeft: `${Math.max(2, Math.round(computedFontSize * 0.05))}px`,
+                      backgroundColor: isHollow || isGradientFill ? effectiveStrokeColor : item.color,
+                      verticalAlign: '-0.06em',
+                      borderRadius: '1px',
+                    }}
+                  />
+                )}
+              </>
+            );
+          }
+
+          const letterItems: PerLetterMotion[] = motion.usesPerLetterMotion
+            ? motion.letters
+            : Array.from(motion.displayText).map((char) => ({
+                char,
+                alpha: 1,
+                dyPx: 0,
+                scale: 1,
+                rotateDeg: 0,
+                highlighted: false,
+              }));
+
+          let colorIdx = 0;
+          return letterItems.map((entry, idx) => {
+            if (entry.char === '\n') return <br key={`br-${idx}`} />;
+            const isSpace = entry.char === ' ';
+            const charColor = isMultiLetter
+              ? palette[colorIdx++ % palette.length]
+              : item.animation === 'karaoke-sweep' && entry.highlighted
+              ? '#FFE600'
+              : undefined;
+
+            const spanStyle: React.CSSProperties = {
+              display: 'inline-block',
+              whiteSpace: 'pre',
+              opacity: entry.alpha,
+              transform:
+                entry.dyPx !== 0 || entry.scale !== 1 || entry.rotateDeg !== 0
+                  ? `translateY(${entry.dyPx.toFixed(1)}px) scale(${entry.scale.toFixed(3)}) rotate(${entry.rotateDeg.toFixed(1)}deg)`
+                  : undefined,
+              ...(charColor
+                ? {
+                    color: charColor,
+                    WebkitTextFillColor: charColor,
+                  }
+                : {}),
+            };
+
+            return (
+              <span key={`ch-${idx}`} style={spanStyle}>
+                {isSpace ? '\u00A0' : entry.char}
+              </span>
+            );
+          });
+        };
 
         return (
           <div
@@ -278,6 +487,9 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
             data-x={item.x.toFixed(1)}
             data-y={item.y.toFixed(1)}
             data-scale={item.scale.toFixed(2)}
+            data-animation={item.animation}
+            data-fill-style={fillStyle}
+            data-visible-chars={motion.visibleCount}
             onPointerDown={(e) => handleOverlayPointerDown(e, item)}
             onPointerMove={handleOverlayPointerMove}
             onPointerUp={handleOverlayPointerUp}
@@ -295,45 +507,61 @@ export const TextOverlayLayer: React.FC<TextOverlayLayerProps> = ({
                 : 'hover:ring-1 hover:ring-white/40 rounded-xl'
             }`}
           >
-            {/* Outer loop wrapper + inner entrance wrapper so entrance plays smoothly for full animDurSec then transitions into gentle ambient motion */}
             <div
-              key={`${item.id}-${item.animation}-${animDurSec}-${shouldLoop}`}
-              className={loopClass}
-              style={{ ['--text-anim-dur' as string]: `${Math.round(animDurSec * 1000)}ms` }}
+              style={{
+                opacity: motion.alpha,
+                transform: motionTransform,
+                filter: filterParts.length ? filterParts.join(' ') : undefined,
+                clipPath: clipPathStyle,
+                borderRadius: `${radiusPx}px`,
+                backgroundColor:
+                  item.bgOpacity > 0.01
+                    ? hexToRgba(item.bgColor, item.bgOpacity)
+                    : isFrosted
+                    ? 'rgba(255, 255, 255, 0.06)'
+                    : 'transparent',
+                backdropFilter: isFrosted
+                  ? 'blur(12px) saturate(145%)'
+                  : item.bgOpacity > 0.01 && item.bgOpacity < 0.85
+                  ? 'blur(6px)'
+                  : undefined,
+                WebkitBackdropFilter: isFrosted
+                  ? 'blur(12px) saturate(145%)'
+                  : item.bgOpacity > 0.01 && item.bgOpacity < 0.85
+                  ? 'blur(6px)'
+                  : undefined,
+                border: isFrosted ? '1px solid rgba(255,255,255,0.2)' : undefined,
+                padding:
+                  item.bgOpacity > 0.01 || isFrosted
+                    ? `${Math.max(4, 11 * scaleFactor)}px ${Math.max(8, 20 * scaleFactor)}px`
+                    : `${Math.max(2, 4 * scaleFactor)}px ${Math.max(4, 6 * scaleFactor)}px`,
+              }}
+              className="relative whitespace-pre-wrap break-words"
             >
-              <div
-                className={`whitespace-pre-wrap break-words ${enterClass}`}
-                style={{
-                  ['--text-anim-dur' as string]: `${Math.round(animDurSec * 1000)}ms`,
-                  fontFamily: item.fontFamily,
-                  fontWeight: item.fontWeight,
-                  fontSize: `${computedFontSize}px`,
-                  letterSpacing: `${letterSpacingEm}em`,
-                  lineHeight: 1.15,
-                  color: item.color,
-                  textAlign: item.align,
-                  borderRadius: `${radiusPx}px`,
-                  backgroundColor:
-                    item.bgOpacity > 0.01 ? hexToRgba(item.bgColor, item.bgOpacity) : 'transparent',
-                  padding:
-                    item.bgOpacity > 0.01
-                      ? `${Math.max(4, 11 * scaleFactor)}px ${Math.max(8, 20 * scaleFactor)}px`
-                      : `${Math.max(2, 4 * scaleFactor)}px ${Math.max(4, 6 * scaleFactor)}px`,
-                  WebkitTextStroke:
-                    item.strokeWidth > 0
-                      ? `${Math.max(0.5, item.strokeWidth * scaleFactor)}px ${item.strokeColor}`
-                      : undefined,
-                  paintOrder: 'stroke fill',
-                  textShadow:
-                    shadowStrength > 0.05
-                      ? `0 ${Math.round(2 * shadowStrength)}px ${Math.round(12 * shadowStrength)}px rgba(0,0,0,${Math.min(
-                          0.92,
-                          0.55 * shadowStrength
-                        )})`
-                      : 'none',
-                }}
-              >
-                {displayText || 'Text'}
+              {/* Frosted Glass blurred inner letterform underlay so the letter interior itself looks frosted & blurred */}
+              {isFrosted && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center whitespace-pre-wrap break-words"
+                  style={{
+                    fontFamily: item.fontFamily,
+                    fontWeight: item.fontWeight,
+                    fontSize: `${computedFontSize}px`,
+                    letterSpacing: `${letterSpacingEm}em`,
+                    lineHeight: 1.15,
+                    textAlign: item.align,
+                    color: hexToRgba(item.color || '#FFFFFF', 0.62),
+                    filter: `blur(${Math.max(2.5, 5.5 * scaleFactor)}px)`,
+                    padding: `${Math.max(4, 11 * scaleFactor)}px ${Math.max(8, 20 * scaleFactor)}px`,
+                  }}
+                >
+                  {motion.displayText}
+                </div>
+              )}
+
+              {/* Crisp foreground text layer */}
+              <div className="relative" style={baseTextStyle}>
+                {renderTextContent()}
               </div>
             </div>
 

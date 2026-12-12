@@ -6,23 +6,32 @@ import {
   Circle,
   Copy,
   ExternalLink,
+  Plus,
+  Scissors,
   ShieldCheck,
   Square,
   Upload,
   Volume2,
+  X,
 } from 'lucide-react';
 import {
   type CaptureFrameMode,
   MAX_YT_CLIP_SECONDS,
+  type YouTubeRecordSegment,
+  addYouTubeSegment,
   buildDisplayMediaOptions,
   buildStandaloneCaptureUrl,
   clampYouTubeWindow,
   classifyDisplayCaptureError,
   computeCaptureCropRect,
+  computeCleanSwitchPreRoll,
   computeTimelinePointerStartSec,
   detectCalibrationBoxFromImageData,
   formatTimecode,
+  getTotalSegmentsDuration,
   isIosPlatform,
+  normalizeYouTubeSegments,
+  removeYouTubeSegment,
   type CaptureCropRect,
 } from '../utils/youtube';
 import { ClipStudioLogo } from './ClipStudioLogo';
@@ -163,6 +172,7 @@ export interface RecordedClipAudioMeta {
   startSec: number;
   endSec: number;
   hasCapturedAudio: boolean;
+  segments?: Array<{ startSec: number; endSec: number }>;
 }
 
 interface YouTubeCaptureScreenProps {
@@ -176,7 +186,15 @@ interface YouTubeCaptureScreenProps {
   ) => Promise<void>;
 }
 
-type CaptureStatus = 'idle' | 'authorizing' | 'starting' | 'recording' | 'finalizing';
+type CaptureStatus = 'idle' | 'authorizing' | 'starting' | 'recording' | 'switching' | 'finalizing';
+
+const SEGMENT_CHIP_COLORS = [
+  { border: 'border-[#0071E3]', bg: 'bg-[#0071E3]/22', badge: 'bg-[#0071E3]', dot: 'bg-[#0071E3]' },
+  { border: 'border-[#8B5CF6]', bg: 'bg-[#8B5CF6]/22', badge: 'bg-[#8B5CF6]', dot: 'bg-[#8B5CF6]' },
+  { border: 'border-[#10B981]', bg: 'bg-[#10B981]/22', badge: 'bg-[#10B981]', dot: 'bg-[#10B981]' },
+  { border: 'border-[#F59E0B]', bg: 'bg-[#F59E0B]/22', badge: 'bg-[#F59E0B]', dot: 'bg-[#F59E0B]' },
+  { border: 'border-[#EC4899]', bg: 'bg-[#EC4899]/22', badge: 'bg-[#EC4899]', dot: 'bg-[#EC4899]' },
+];
 
 export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   target,
@@ -198,6 +216,9 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   const chunksRef = useRef<Blob[]>([]);
   const actualRecordStartSecRef = useRef<number>(target.startSec);
   const recordedElapsedSecRef = useRef<number>(0);
+  const captureGateRef = useRef<boolean>(true);
+  const recordingAbortedRef = useRef<boolean>(false);
+  const recordedSegmentsRef = useRef<Array<{ startSec: number; endSec: number }>>([]);
 
   const isIosDevice = useMemo(
     () =>
@@ -209,8 +230,10 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   const timelineTrackRef = useRef<HTMLDivElement>(null);
   const timelineDragRef = useRef<{
     mode: 'window' | 'track';
+    segmentId: string;
     pointerStartX: number;
     initialStartSec: number;
+    segmentLenSec: number;
   } | null>(null);
   const lastSeekWallMsRef = useRef<number>(0);
   const probeAbortRef = useRef<AbortController | null>(null);
@@ -225,10 +248,20 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     Math.max(MAX_YT_CLIP_SECONDS, target.endSec, 300)
   );
   const [resolvedTitle, setResolvedTitle] = useState<string>(target.title);
-  const [clipStartSec, setClipStartSec] = useState<number>(Math.max(0, target.startSec));
-  const [clipLenSec, setClipLenSec] = useState<number>(initialClipLen);
+
+  // Multi-segment state (1 segment by default; users can add multiple segments on the timeline!)
+  const [segments, setSegments] = useState<YouTubeRecordSegment[]>(() => [
+    {
+      id: 'seg-1',
+      startSec: Math.max(0, Math.round(target.startSec * 10) / 10),
+      endSec: Math.round((Math.max(0, target.startSec) + initialClipLen) * 10) / 10,
+    },
+  ]);
+  const [activeSegmentId, setActiveSegmentId] = useState<string>('seg-1');
 
   const [status, setStatus] = useState<CaptureStatus>('idle');
+  const [activeRecSegIndex, setActiveRecSegIndex] = useState<number>(0);
+  const [switchingLabel, setSwitchingLabel] = useState<string>('');
   const [calibratingFrame, setCalibratingFrame] = useState(false);
   const [playerReady, setPlayerReady] = useState(false);
   const [frameMode, setFrameMode] = useState<CaptureFrameMode>(target.frameMode || '9:16');
@@ -243,14 +276,33 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   const [authConnected, setAuthConnected] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
 
-  const clampedRange = useMemo(
-    () => clampYouTubeWindow(clipStartSec, clipLenSec, fullDurationSec, MAX_YT_CLIP_SECONDS, 5),
-    [clipStartSec, clipLenSec, fullDurationSec]
+  const normalizedSegments = useMemo(
+    () => normalizeYouTubeSegments(segments, fullDurationSec, MAX_YT_CLIP_SECONDS, 3),
+    [segments, fullDurationSec]
   );
-  const effectiveStartSec = clampedRange.startSec;
-  const effectiveEndSec = clampedRange.endSec;
-  const durationSec = clampedRange.clipLenSec;
-  const maxSelectableLen = Math.max(5, Math.min(MAX_YT_CLIP_SECONDS, Math.floor(fullDurationSec)));
+
+  const activeSegment = useMemo(
+    () => normalizedSegments.find((s) => s.id === activeSegmentId) ?? normalizedSegments[0],
+    [normalizedSegments, activeSegmentId]
+  );
+
+  const effectiveStartSec = activeSegment.startSec;
+  const effectiveEndSec = activeSegment.endSec;
+  const activeSegLenSec = Math.round(Math.max(3, effectiveEndSec - effectiveStartSec) * 10) / 10;
+  const totalSelectedDurationSec = useMemo(
+    () => getTotalSegmentsDuration(normalizedSegments),
+    [normalizedSegments]
+  );
+  const durationSec = totalSelectedDurationSec;
+  const otherSegmentsDuration = Math.max(0, totalSelectedDurationSec - activeSegLenSec);
+  const maxActiveSegLen = Math.max(
+    3,
+    Math.min(
+      Math.floor(fullDurationSec),
+      Math.floor(MAX_YT_CLIP_SECONDS - otherSegmentsDuration)
+    )
+  );
+  const canAddSegment = MAX_YT_CLIP_SECONDS - totalSelectedDurationSec >= 3 && normalizedSegments.length < 8;
   const activeFrameSpec =
     FRAME_MODE_OPTIONS.find((f) => f.id === frameMode) ?? FRAME_MODE_OPTIONS[0];
 
@@ -260,11 +312,11 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       window.location.origin,
       window.location.pathname,
       target.videoId,
-      effectiveStartSec,
-      effectiveEndSec,
+      normalizedSegments[0].startSec,
+      normalizedSegments[0].endSec,
       { auto: true, frame: frameMode }
     );
-  }, [target.videoId, effectiveStartSec, effectiveEndSec, frameMode]);
+  }, [target.videoId, normalizedSegments, frameMode]);
 
   const sendIframeCommand = useCallback((func: string, args: unknown[] = []) => {
     const iframe = playerHostRef.current?.querySelector('iframe');
@@ -366,32 +418,79 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     [sendIframeCommand]
   );
 
+  const updateSegmentById = useCallback(
+    (segId: string, nextStart: number, nextLen: number) => {
+      setSegments((prev) =>
+        prev.map((seg) => {
+          if (seg.id !== segId) return seg;
+          const clamped = clampYouTubeWindow(nextStart, nextLen, fullDurationSec, MAX_YT_CLIP_SECONDS, 3);
+          return { ...seg, startSec: clamped.startSec, endSec: clamped.endSec };
+        })
+      );
+    },
+    [fullDurationSec]
+  );
+
+  const handleAddSegment = useCallback(() => {
+    if (status !== 'idle') return;
+    const result = addYouTubeSegment(normalizedSegments, fullDurationSec, MAX_YT_CLIP_SECONDS, 3);
+    if (!result) return;
+    setSegments(result.segments);
+    setActiveSegmentId(result.addedId);
+    const added = result.segments.find((s) => s.id === result.addedId);
+    if (added) {
+      seekPlayerPreview(added.startSec, true);
+    }
+  }, [status, normalizedSegments, fullDurationSec, seekPlayerPreview]);
+
+  const handleRemoveSegment = useCallback(
+    (segId: string) => {
+      if (status !== 'idle' || normalizedSegments.length <= 1) return;
+      const next = removeYouTubeSegment(normalizedSegments, segId);
+      setSegments(next);
+      if (activeSegmentId === segId && next[0]) {
+        setActiveSegmentId(next[0].id);
+        seekPlayerPreview(next[0].startSec, true);
+      }
+    },
+    [status, normalizedSegments, activeSegmentId, seekPlayerPreview]
+  );
+
   const handleTimelinePointerDown = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>, mode: 'window' | 'track') => {
+    (e: React.PointerEvent<HTMLDivElement>, mode: 'window' | 'track', segId?: string) => {
       if (status !== 'idle' || !timelineTrackRef.current) return;
       e.preventDefault();
       e.stopPropagation();
       e.currentTarget.setPointerCapture(e.pointerId);
+      const targetSeg =
+        (segId ? normalizedSegments.find((s) => s.id === segId) : activeSegment) ?? activeSegment;
+      setActiveSegmentId(targetSeg.id);
+      const segLen = Math.max(3, targetSeg.endSec - targetSeg.startSec);
       const rect = timelineTrackRef.current.getBoundingClientRect();
+
       if (mode === 'track') {
         const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
-        const nextStart = computeTimelinePointerStartSec(ratio, durationSec, fullDurationSec);
-        setClipStartSec(nextStart);
+        const nextStart = computeTimelinePointerStartSec(ratio, segLen, fullDurationSec);
+        updateSegmentById(targetSeg.id, nextStart, segLen);
         seekPlayerPreview(nextStart, true);
         timelineDragRef.current = {
           mode: 'window',
+          segmentId: targetSeg.id,
           pointerStartX: e.clientX,
           initialStartSec: nextStart,
+          segmentLenSec: segLen,
         };
       } else {
         timelineDragRef.current = {
           mode: 'window',
+          segmentId: targetSeg.id,
           pointerStartX: e.clientX,
-          initialStartSec: effectiveStartSec,
+          initialStartSec: targetSeg.startSec,
+          segmentLenSec: segLen,
         };
       }
     },
-    [status, durationSec, fullDurationSec, effectiveStartSec, seekPlayerPreview]
+    [status, normalizedSegments, activeSegment, fullDurationSec, updateSegmentById, seekPlayerPreview]
   );
 
   const handleTimelinePointerMove = useCallback(
@@ -402,15 +501,15 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       const deltaSec = ((e.clientX - drag.pointerStartX) / Math.max(1, rect.width)) * fullDurationSec;
       const clamped = clampYouTubeWindow(
         drag.initialStartSec + deltaSec,
-        durationSec,
+        drag.segmentLenSec,
         fullDurationSec,
         MAX_YT_CLIP_SECONDS,
-        5
+        3
       );
-      setClipStartSec(clamped.startSec);
+      updateSegmentById(drag.segmentId, clamped.startSec, drag.segmentLenSec);
       seekPlayerPreview(clamped.startSec);
     },
-    [fullDurationSec, durationSec, seekPlayerPreview]
+    [fullDurationSec, updateSegmentById, seekPlayerPreview]
   );
 
   const handleTimelinePointerUp = useCallback(
@@ -430,21 +529,17 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   const handleClipLengthChange = useCallback(
     (nextLen: number) => {
       if (status !== 'idle') return;
-      const clamped = clampYouTubeWindow(
-        effectiveStartSec,
-        nextLen,
-        fullDurationSec,
-        MAX_YT_CLIP_SECONDS,
-        5
-      );
-      setClipLenSec(clamped.clipLenSec);
-      setClipStartSec(clamped.startSec);
+      const cappedLen = Math.max(3, Math.min(maxActiveSegLen, nextLen));
+      updateSegmentById(activeSegment.id, activeSegment.startSec, cappedLen);
     },
-    [status, effectiveStartSec, fullDurationSec]
+    [status, maxActiveSegLen, activeSegment, updateSegmentById]
   );
 
   const cleanupRecordingHandles = useCallback(() => {
+    recordingAbortedRef.current = true;
+    captureGateRef.current = true;
     setCalibratingFrame(false);
+    setSwitchingLabel('');
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -613,6 +708,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   }, []);
 
   const stopRecordingNow = useCallback(() => {
+    recordingAbortedRef.current = true;
+    captureGateRef.current = false;
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -625,6 +722,13 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     const mr = mediaRecorderRef.current;
     if (mr && mr.state !== 'inactive') {
       setStatus('finalizing');
+      try {
+        if (mr.state === 'paused') {
+          mr.resume();
+        }
+      } catch {
+        // Ignore
+      }
       mr.stop();
     } else {
       cleanupRecordingHandles();
@@ -753,6 +857,12 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       setAudioSource(capturedAudioTracks.length > 0 ? 'tab' : 'none');
       setStatus('starting');
 
+      const plannedSegments = [...normalizedSegments];
+      const isMultiSegment = plannedSegments.length > 1;
+      recordingAbortedRef.current = false;
+      captureGateRef.current = false;
+      recordedSegmentsRef.current = [];
+
       // Step 1: Strictly crop captured stream to the configured player record frame
       // (Works for BOTH desktop tab capture AND iPhone/Android screen capture!)
       const cropEl = frameCropBoxRef.current || captureRegionRef.current;
@@ -765,6 +875,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       };
 
       if (
+        !isMultiSegment &&
         cropEl &&
         winWithCrop.CropTarget &&
         typeof trackWithCrop.cropTo === 'function'
@@ -783,7 +894,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         ...capturedAudioTracks,
       ]);
 
-      if (!usingNativeCrop && cropEl) {
+      if ((!usingNativeCrop || isMultiSegment) && cropEl) {
         const trackSettings = videoTrack.getSettings();
         try {
           const hiddenVideo = document.createElement('video');
@@ -935,7 +1046,6 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           };
 
           const initialCrop = getLiveCrop();
-          // Ensure crisp HD output canvas even if browser window is compact (avoid blurry upscale later)
           const minShortSide = 720;
           const shortSide = Math.min(initialCrop.outWidth, initialCrop.outHeight);
           const qualityScale =
@@ -953,6 +1063,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
 
           if (ctx) {
             const drawSingleFrame = () => {
+              // Strictly gate drawing during segment switches so ZERO YouTube UI/title frames enter canvas
+              if (!captureGateRef.current) return;
               if (hiddenVideo.readyState >= 2) {
                 const live = getLiveCrop();
                 ctx.drawImage(
@@ -968,7 +1080,6 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                 );
               }
             };
-            drawSingleFrame();
             let rafId = 0;
             const drawLoop = () => {
               drawSingleFrame();
@@ -996,7 +1107,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         }
       }
 
-      // Step 2: Rewind cleanly to exact startSec, unmute & ensure PLAYING
+      // Helper: wait until YouTube player enters PLAYING state
       const waitForStatePlaying = (timeoutMs: number) =>
         new Promise<boolean>((resolve) => {
           try {
@@ -1025,69 +1136,126 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           };
         });
 
-      disableYouTubeCaptions();
-      try {
-        ytPlayerRef.current?.unMute?.();
-        ytPlayerRef.current?.setVolume?.(100);
-        ytPlayerRef.current?.seekTo?.(effectiveStartSec, true);
-        ytPlayerRef.current?.playVideo?.();
-      } catch {
-        // Fallback below
-      }
-      sendIframeCommand('unMute');
-      sendIframeCommand('setVolume', [100]);
-      sendIframeCommand('seekTo', [effectiveStartSec, true]);
-      sendIframeCommand('playVideo');
+      /**
+       * Seeks with a ~3.2s clean pre-roll while recording & canvas gate are PAUSED so
+       * YouTube's title bar, channel avatar, buffering spinner, and bottom HUD completely
+       * auto-hide BEFORE the target segment starts — ensuring zero YouTube UI leaks!
+       */
+      const prepareCleanSegmentStart = async (
+        targetStartSec: number,
+        isSwitch: boolean
+      ): Promise<number> => {
+        captureGateRef.current = false;
+        for (const t of capturedAudioTracks) {
+          t.enabled = false;
+        }
+        disableYouTubeCaptions();
 
-      let started = await waitForStatePlaying(2500);
-      if (!started && displayStreamRef.current) {
-        // Retry unmuted first so tab audio is never muted during the start of capture
+        const preRoll = computeCleanSwitchPreRoll(targetStartSec, 3.2);
+        const seekTarget = isSwitch || targetStartSec >= 3.2 ? preRoll.seekToSec : targetStartSec;
+
+        try {
+          // Mute YouTube during clean switch pre-roll so pre-roll audio doesn't disturb user
+          if (isSwitch) ytPlayerRef.current?.mute?.();
+          else {
+            ytPlayerRef.current?.unMute?.();
+            ytPlayerRef.current?.setVolume?.(100);
+          }
+          ytPlayerRef.current?.seekTo?.(seekTarget, true);
+          ytPlayerRef.current?.playVideo?.();
+        } catch {
+          // Fallback below
+        }
+        sendIframeCommand(isSwitch ? 'mute' : 'unMute');
+        if (!isSwitch) sendIframeCommand('setVolume', [100]);
+        sendIframeCommand('seekTo', [seekTarget, true]);
+        sendIframeCommand('playVideo');
+
+        let started = await waitForStatePlaying(2600);
+        if (!started && displayStreamRef.current && !recordingAbortedRef.current) {
+          try {
+            ytPlayerRef.current?.mute?.();
+            ytPlayerRef.current?.playVideo?.();
+          } catch {
+            // Ignore
+          }
+          sendIframeCommand('mute');
+          sendIframeCommand('playVideo');
+          started = await waitForStatePlaying(1200);
+        }
+
+        // Let YouTube play through the pre-roll window until targetStartSec so all YouTube HUD fades out
+        if (targetStartSec - seekTarget >= 0.4) {
+          const maxWaitMs = Math.min(7000, Math.round((targetStartSec - seekTarget) * 1650 + 2000));
+          const waitBegin = Date.now();
+          while (
+            Date.now() - waitBegin < maxWaitMs &&
+            displayStreamRef.current &&
+            !recordingAbortedRef.current
+          ) {
+            const cur = ytPlayerRef.current?.getCurrentTime?.();
+            const st = ytPlayerRef.current?.getPlayerState?.();
+            if (
+              typeof cur === 'number' &&
+              Number.isFinite(cur) &&
+              cur >= targetStartSec - 0.08 &&
+              st === window.YT?.PlayerState.PLAYING
+            ) {
+              break;
+            }
+            await new Promise((r) => window.setTimeout(r, 45));
+          }
+        } else if (preRoll.extraHudFadeMs > 0 && isSwitch) {
+          // Segment starts near 0:00 — allow brief settle for HUD fade
+          await new Promise((r) => window.setTimeout(r, Math.min(1800, preRoll.extraHudFadeMs)));
+        }
+
+        // Unmute & re-enable audio tracks right at clean segment entry
+        disableYouTubeCaptions();
         try {
           ytPlayerRef.current?.unMute?.();
           ytPlayerRef.current?.setVolume?.(100);
-          ytPlayerRef.current?.playVideo?.();
         } catch {
           // Ignore
         }
         sendIframeCommand('unMute');
         sendIframeCommand('setVolume', [100]);
-        sendIframeCommand('playVideo');
-        started = await waitForStatePlaying(900);
-      }
+        for (const t of capturedAudioTracks) {
+          t.enabled = true;
+        }
+        captureGateRef.current = true;
 
-      if (!started && displayStreamRef.current) {
-        // Browser autoplay policy blocked unmuted playback — start muted briefly then unmute immediately
+        let exactStart = targetStartSec;
         try {
-          ytPlayerRef.current?.mute?.();
-          ytPlayerRef.current?.playVideo?.();
-        } catch {
-          // Ignore
-        }
-        sendIframeCommand('mute');
-        sendIframeCommand('playVideo');
-        started = await waitForStatePlaying(1000);
-        if (started) {
-          try {
-            ytPlayerRef.current?.unMute?.();
-            ytPlayerRef.current?.setVolume?.(100);
-          } catch {
-            // Ignore
+          const curYt = ytPlayerRef.current?.getCurrentTime?.();
+          if (
+            typeof curYt === 'number' &&
+            Number.isFinite(curYt) &&
+            Math.abs(curYt - targetStartSec) <= 2.5
+          ) {
+            exactStart = Math.round(curYt * 100) / 100;
           }
-          sendIframeCommand('unMute');
-          sendIframeCommand('setVolume', [100]);
+        } catch {
+          // Fallback
         }
-      }
+        return exactStart;
+      };
+
+      // Prepare Segment 0 with clean HUD-free pre-roll
+      setActiveRecSegIndex(0);
+      setSwitchingLabel(
+        isMultiSegment
+          ? `Preparing Segment 1/${plannedSegments.length} (hiding YouTube UI)...`
+          : `Starting cleanly from ${formatTimecode(plannedSegments[0].startSec, false)} (hiding YouTube UI)...`
+      );
+      const firstExactStart = await prepareCleanSegmentStart(plannedSegments[0].startSec, false);
 
       setTouchRipple(null);
-      await new Promise((r) => window.setTimeout(r, 220));
-
-      if (!displayStreamRef.current) {
+      if (!displayStreamRef.current || recordingAbortedRef.current) {
         return;
       }
 
-      // Step 3: Start MediaRecorder strictly for the chosen Od -> Do duration.
-      // Prefer hardware H.264 MP4 first so the server can zero-CPU stream-copy on upload!
-      // Fall back to VP8 before VP9 (VP9 is 3x slower to decode on low-CPU servers).
+      // Step 3: Start MediaRecorder strictly for the chosen segment(s)
       const mimeCandidates = [
         'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
         'video/mp4;codecs=avc1.4d401f,mp4a.40.2',
@@ -1138,7 +1306,11 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         chunksRef.current = [];
         const hasCapturedAudio = capturedAudioTracks.some((t) => t.readyState === 'live');
         const startOffset = actualRecordStartSecRef.current;
-        const recDur = Math.max(1, recordedElapsedSecRef.current || durationSec);
+        const recDur = Math.max(1, recordedElapsedSecRef.current || totalSelectedDurationSec);
+        const capturedSegs =
+          recordedSegmentsRef.current.length > 0
+            ? [...recordedSegmentsRef.current]
+            : [{ startSec: startOffset, endSec: Math.round((startOffset + recDur) * 100) / 100 }];
         cleanupRecordingHandles();
 
         if (recordedBlob.size < 2000) {
@@ -1154,9 +1326,10 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         });
         void onClipRecorded(recordedFile, resolvedTitle || target.title, frameMode, {
           youtubeVideoId: target.videoId,
-          startSec: startOffset,
-          endSec: Math.round((startOffset + recDur) * 100) / 100,
+          startSec: capturedSegs[0].startSec,
+          endSec: capturedSegs[capturedSegs.length - 1].endSec,
           hasCapturedAudio,
+          ...(capturedSegs.length > 1 ? { segments: capturedSegs } : {}),
         });
       };
 
@@ -1166,49 +1339,104 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
         }
       };
 
-      // Snapshot exact YouTube playback offset at recording start for frame-accurate direct audio sync
-      disableYouTubeCaptions();
-      let exactStart = effectiveStartSec;
-      try {
-        ytPlayerRef.current?.unMute?.();
-        ytPlayerRef.current?.setVolume?.(100);
-        const curYtTime = ytPlayerRef.current?.getCurrentTime?.();
-        if (
-          typeof curYtTime === 'number' &&
-          Number.isFinite(curYtTime) &&
-          curYtTime >= Math.max(0, effectiveStartSec - 1.5) &&
-          curYtTime <= effectiveEndSec
-        ) {
-          exactStart = Math.round(curYtTime * 100) / 100;
-        }
-      } catch {
-        // Fallback to configured effectiveStartSec
-      }
-      sendIframeCommand('unMute');
-      sendIframeCommand('setVolume', [100]);
-
-      actualRecordStartSecRef.current = exactStart;
+      actualRecordStartSecRef.current = firstExactStart;
       recordedElapsedSecRef.current = 0;
       setElapsedSec(0);
+      setSwitchingLabel('');
       setStatus('recording');
-      const startedAt = Date.now();
       recorder.start(250);
 
-      timerRef.current = window.setInterval(() => {
-        const elapsed = (Date.now() - startedAt) / 1000;
-        recordedElapsedSecRef.current = elapsed;
-        setElapsedSec(Math.min(durationSec, elapsed));
-        if (elapsed >= durationSec) {
+      // Run sequential multi-segment recording loop with clean paused switches
+      const runMultiSegmentLoop = async () => {
+        let cumulativeRecordedSec = 0;
+        let currentExactStart = firstExactStart;
+
+        for (let segIdx = 0; segIdx < plannedSegments.length; segIdx++) {
+          if (recordingAbortedRef.current || !displayStreamRef.current) break;
+          const seg = plannedSegments[segIdx];
+          const segDur = Math.max(1, seg.endSec - seg.startSec);
+          setActiveRecSegIndex(segIdx);
+
+          if (segIdx > 0) {
+            // Pause recorder & freeze capture canvas gate so zero YouTube UI frames enter the recording!
+            captureGateRef.current = false;
+            try {
+              if (recorder.state === 'recording') {
+                recorder.pause();
+              }
+            } catch {
+              // Ignore pause error
+            }
+            setStatus('switching');
+            setSwitchingLabel(
+              `Switching cleanly to Segment ${segIdx + 1}/${plannedSegments.length} (hiding YouTube UI)...`
+            );
+
+            currentExactStart = await prepareCleanSegmentStart(seg.startSec, true);
+            if (recordingAbortedRef.current || !displayStreamRef.current) break;
+
+            setSwitchingLabel('');
+            setStatus('recording');
+            try {
+              if (recorder.state === 'paused') {
+                recorder.resume();
+              }
+            } catch {
+              // Ignore resume error
+            }
+          }
+
+          // Record this segment for its exact duration
+          const segStartWall = Date.now();
+          let segElapsed = 0;
+          await new Promise<void>((resolve) => {
+            if (timerRef.current !== null) {
+              window.clearInterval(timerRef.current);
+            }
+            timerRef.current = window.setInterval(() => {
+              if (recordingAbortedRef.current || !displayStreamRef.current) {
+                if (timerRef.current !== null) {
+                  window.clearInterval(timerRef.current);
+                  timerRef.current = null;
+                }
+                resolve();
+                return;
+              }
+              segElapsed = (Date.now() - segStartWall) / 1000;
+              const totalSoFar = cumulativeRecordedSec + Math.min(segDur, segElapsed);
+              recordedElapsedSecRef.current = totalSoFar;
+              setElapsedSec(Math.min(totalSelectedDurationSec, totalSoFar));
+
+              if (segElapsed >= segDur) {
+                if (timerRef.current !== null) {
+                  window.clearInterval(timerRef.current);
+                  timerRef.current = null;
+                }
+                resolve();
+              }
+            }, 80);
+          });
+
+          const actualCapturedDur = Math.max(0.5, Math.min(segDur, segElapsed));
+          recordedSegmentsRef.current.push({
+            startSec: currentExactStart,
+            endSec: Math.round((currentExactStart + actualCapturedDur) * 100) / 100,
+          });
+          cumulativeRecordedSec += actualCapturedDur;
+        }
+
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
           stopRecordingNow();
         }
-      }, 100);
+      };
+
+      void runMultiSegmentLoop();
     },
     [
       status,
       frameMode,
-      durationSec,
-      effectiveStartSec,
-      effectiveEndSec,
+      normalizedSegments,
+      totalSelectedDurationSec,
       isIosDevice,
       resolvedTitle,
       target.videoId,
@@ -1244,8 +1472,9 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     void handleTakeClip({ tapPoint: { xPct, yPct } });
   };
 
-  const progressPct = Math.min(100, Math.round((elapsedSec / durationSec) * 100));
-  const hideGuidesForCleanCapture = status === 'recording' || status === 'starting';
+  const progressPct = Math.min(100, Math.round((elapsedSec / Math.max(1, durationSec)) * 100));
+  const hideGuidesForCleanCapture =
+    status === 'recording' || status === 'starting' || status === 'switching';
 
   return (
     <div
@@ -1256,7 +1485,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       <header className="flex h-13 shrink-0 items-center justify-between border-b border-black/[0.06] bg-white/85 px-3 backdrop-blur-xl sm:px-5">
         <button
           type="button"
-          disabled={status === 'recording' || status === 'finalizing'}
+          disabled={status === 'recording' || status === 'switching' || status === 'finalizing'}
           onClick={() => {
             cleanupRecordingHandles();
             onCancel();
@@ -1272,15 +1501,16 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             {resolvedTitle}
           </p>
           <p className="font-mono-tabular text-[11px] text-[#6E6E73]">
-            {formatTimecode(effectiveStartSec, false)} – {formatTimecode(effectiveEndSec, false)} ·{' '}
-            {formatTimecode(durationSec, false)}
+            {normalizedSegments.length > 1
+              ? `${normalizedSegments.length} segments · ${formatTimecode(durationSec, false)} total`
+              : `${formatTimecode(effectiveStartSec, false)} – ${formatTimecode(effectiveEndSec, false)} · ${formatTimecode(durationSec, false)}`}
           </p>
         </div>
 
         <div className="flex items-center justify-end gap-2">
           <button
             type="button"
-            disabled={status === 'recording' || status === 'finalizing'}
+            disabled={status === 'recording' || status === 'switching' || status === 'finalizing'}
             onClick={() => setSyncModalOpen(true)}
             data-testid="yt-header-audio-sync-btn"
             aria-label={
@@ -1391,7 +1621,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             )}
 
             {/* Instant tactile touch ripple at the exact tap location (clears before recording) */}
-            {touchRipple && status !== 'recording' && (
+            {touchRipple && status !== 'recording' && status !== 'switching' && (
               <div
                 data-testid="yt-autoclick-pulse"
                 aria-hidden="true"
@@ -1412,25 +1642,44 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
             )}
           </div>
 
-          {/* Full-Video Draggable Clip Window Timeline + Duration Slider */}
+          {/* Full-Video Multi-Segment Timeline + Add Segment + Duration Slider */}
           {status === 'idle' && (
             <div
               data-testid="yt-full-timeline-panel"
               className="mt-3.5 w-full rounded-2xl border border-black/[0.08] bg-white/95 p-3 shadow-xs backdrop-blur-md"
             >
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="font-semibold text-[#1D1D1F]">
-                  Clip window on full video
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1 font-semibold text-[#1D1D1F]">
+                    <Scissors className="h-3.5 w-3.5 text-[#0071E3]" />
+                    <span>
+                      {normalizedSegments.length > 1
+                        ? `Recording ${normalizedSegments.length} segments`
+                        : 'Clip window on full video'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="yt-add-segment-btn"
+                    disabled={!canAddSegment}
+                    onClick={handleAddSegment}
+                    title="Add another part of this YouTube video to record seamlessly"
+                    className="inline-flex h-6 items-center gap-1 rounded-full bg-[#0071E3]/10 px-2.5 text-[10px] font-bold text-[#0071E3] transition-colors hover:bg-[#0071E3]/18 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add segment</span>
+                  </button>
+                </div>
+
                 <span className="font-mono-tabular font-semibold text-[#0071E3]">
-                  {formatTimecode(effectiveStartSec, false)} – {formatTimecode(effectiveEndSec, false)}
-                  <span className="ml-1.5 text-[#86868B]">
+                  Total: {formatTimecode(durationSec, false)}
+                  <span className="ml-1 text-[#86868B]">
                     / {formatTimecode(fullDurationSec, false)}
                   </span>
                 </span>
               </div>
 
-              {/* Draggable Full-Video Timeline Track */}
+              {/* Draggable Full-Video Timeline Track showing ALL selected segments */}
               <div
                 ref={timelineTrackRef}
                 data-testid="yt-full-timeline"
@@ -1439,7 +1688,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                 onPointerUp={handleTimelinePointerUp}
                 onPointerCancel={handleTimelinePointerUp}
                 className="relative mt-2.5 h-10 w-full cursor-pointer select-none overflow-hidden rounded-xl border border-black/[0.07] bg-[#F2F2F7] touch-none"
-                aria-label="Full video clip window timeline"
+                aria-label="Full video clip segments timeline"
               >
                 {/* Subtle timeline tick ruler */}
                 <div
@@ -1456,58 +1705,120 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   ))}
                 </div>
 
-                {/* Highlighted Draggable Clip Selection Window (max 3 min) */}
-                <div
-                  data-testid="yt-timeline-window"
-                  onPointerDown={(e) => handleTimelinePointerDown(e, 'window')}
-                  onPointerMove={handleTimelinePointerMove}
-                  onPointerUp={handleTimelinePointerUp}
-                  onPointerCancel={handleTimelinePointerUp}
-                  style={{
-                    left: `${(effectiveStartSec / Math.max(1, fullDurationSec)) * 100}%`,
-                    width: `${Math.max(
-                      3,
-                      (durationSec / Math.max(1, fullDurationSec)) * 100
-                    )}%`,
-                  }}
-                  className="absolute inset-y-0.5 flex cursor-grab items-center justify-center rounded-lg border-2 border-[#0071E3] bg-[#0071E3]/20 shadow-xs active:cursor-grabbing"
-                >
-                  <span className="pointer-events-none truncate rounded bg-[#0071E3] px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold text-white shadow-xs">
-                    {formatTimecode(durationSec, false)}
-                  </span>
-                </div>
+                {/* All Highlighted Draggable Clip Selection Segments */}
+                {normalizedSegments.map((seg, idx) => {
+                  const isActiveSeg = seg.id === activeSegment.id;
+                  const segDur = Math.max(1, seg.endSec - seg.startSec);
+                  const palette = SEGMENT_CHIP_COLORS[idx % SEGMENT_CHIP_COLORS.length];
+                  return (
+                    <div
+                      key={seg.id}
+                      data-testid={isActiveSeg ? 'yt-timeline-window' : `yt-timeline-seg-${idx}`}
+                      onPointerDown={(e) => handleTimelinePointerDown(e, 'window', seg.id)}
+                      onPointerMove={handleTimelinePointerMove}
+                      onPointerUp={handleTimelinePointerUp}
+                      onPointerCancel={handleTimelinePointerUp}
+                      style={{
+                        left: `${(seg.startSec / Math.max(1, fullDurationSec)) * 100}%`,
+                        width: `${Math.max(3, (segDur / Math.max(1, fullDurationSec)) * 100)}%`,
+                        zIndex: isActiveSeg ? 20 : 10 + idx,
+                      }}
+                      className={`absolute inset-y-0.5 flex cursor-grab items-center justify-center rounded-lg border-2 shadow-xs active:cursor-grabbing ${palette.border} ${palette.bg} ${
+                        isActiveSeg ? 'ring-2 ring-[#0071E3]/35' : 'opacity-85 hover:opacity-100'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none truncate rounded px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold text-white shadow-xs ${palette.badge}`}
+                      >
+                        {normalizedSegments.length > 1
+                          ? `#${idx + 1}`
+                          : formatTimecode(segDur, false)}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
 
-              {/* Clip Length Slider + Quick Presets */}
+              {/* Segment Selector Chips (always shown when >1 segment so user can jump, edit length, or remove) */}
+              {normalizedSegments.length > 1 && (
+                <div
+                  data-testid="yt-segments-list"
+                  className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 apple-scroll"
+                >
+                  {normalizedSegments.map((seg, idx) => {
+                    const isActiveSeg = seg.id === activeSegment.id;
+                    const palette = SEGMENT_CHIP_COLORS[idx % SEGMENT_CHIP_COLORS.length];
+                    return (
+                      <div
+                        key={seg.id}
+                        data-testid={`yt-segment-chip-${idx}`}
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border pl-2 pr-1 text-[10px] font-semibold transition-all ${
+                          isActiveSeg
+                            ? 'border-[#0071E3] bg-[#0071E3]/10 text-[#0071E3]'
+                            : 'border-black/[0.08] bg-[#F5F5F7] text-[#1D1D1F]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSegmentId(seg.id);
+                            seekPlayerPreview(seg.startSec, true);
+                          }}
+                          className="inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span className={`h-2 w-2 rounded-full ${palette.dot}`} />
+                          <span>#{idx + 1}</span>
+                          <span className="font-mono-tabular">
+                            {formatTimecode(seg.startSec, false)}–{formatTimecode(seg.endSec, false)}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`yt-remove-segment-${idx}`}
+                          aria-label={`Remove segment ${idx + 1}`}
+                          onClick={() => handleRemoveSegment(seg.id)}
+                          className="flex h-5 w-5 items-center justify-center rounded-full text-[#6E6E73] hover:bg-black/10 hover:text-[#DC2626] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Active Segment Length Slider + Quick Presets */}
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-[170px] flex-1 items-center gap-2.5">
                   <label
                     htmlFor="yt-clip-len-slider"
                     className="shrink-0 text-[11px] font-semibold text-[#6E6E73]"
                   >
-                    Clip length
+                    {normalizedSegments.length > 1
+                      ? `Seg #${normalizedSegments.findIndex((s) => s.id === activeSegment.id) + 1} length`
+                      : 'Clip length'}
                   </label>
                   <input
                     id="yt-clip-len-slider"
                     data-testid="yt-clip-length-slider"
                     type="range"
-                    min={5}
-                    max={maxSelectableLen}
+                    min={3}
+                    max={maxActiveSegLen}
                     step={1}
-                    value={Math.round(durationSec)}
+                    value={Math.round(activeSegLenSec)}
                     onChange={(e) => handleClipLengthChange(Number(e.target.value))}
                     className="h-1.5 flex-1 cursor-pointer accent-[#0071E3]"
                   />
                   <span className="w-11 shrink-0 text-right font-mono-tabular text-[11px] font-bold text-[#1D1D1F]">
-                    {formatTimecode(durationSec, false)}
+                    {formatTimecode(activeSegLenSec, false)}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-1">
-                  {[15, 30, 60, 120, 180]
-                    .filter((sec) => sec <= maxSelectableLen || sec === 15)
+                  {[10, 15, 30, 60, 120]
+                    .filter((sec) => sec <= maxActiveSegLen || sec === 10)
                     .map((sec) => {
-                      const active = Math.abs(durationSec - sec) < 1;
+                      const active = Math.abs(activeSegLenSec - sec) < 1;
                       const label = sec >= 60 ? `${sec / 60}m` : `${sec}s`;
                       return (
                         <button
@@ -1531,14 +1842,25 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
 
           {/* Controls Below Capture Frame — generous spacing & stable height keep crop 100% clean */}
           <div className="mt-4 flex min-h-[168px] w-full max-w-md flex-col items-center justify-start text-center">
-            {status === 'recording' ? (
+            {status === 'recording' || status === 'switching' ? (
               <div data-testid="yt-recording-indicator" className="w-full">
                 <div className="flex items-center justify-between text-xs font-semibold">
-                  <span className="inline-flex items-center gap-2 text-[#DC2626]">
-                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#FF3B30]" />
+                  <span
+                    className={`inline-flex items-center gap-2 ${
+                      status === 'switching' ? 'text-[#0071E3]' : 'text-[#DC2626]'
+                    }`}
+                  >
+                    <span
+                      className={`h-2.5 w-2.5 animate-pulse rounded-full ${
+                        status === 'switching' ? 'bg-[#0071E3]' : 'bg-[#FF3B30]'
+                      }`}
+                    />
                     <span>
-                      Recording ({frameMode}) {formatTimecode(effectiveStartSec + elapsedSec, false)} →{' '}
-                      {formatTimecode(effectiveEndSec, false)}
+                      {status === 'switching'
+                        ? switchingLabel || `Switching cleanly to Segment ${activeRecSegIndex + 1}/${normalizedSegments.length}...`
+                        : normalizedSegments.length > 1
+                        ? `Recording Seg ${activeRecSegIndex + 1}/${normalizedSegments.length} (${frameMode})`
+                        : `Recording (${frameMode}) ${formatTimecode(effectiveStartSec + elapsedSec, false)} → ${formatTimecode(effectiveEndSec, false)}`}
                     </span>
                   </span>
                   <span className="font-mono-tabular text-[#1D1D1F]">
@@ -1546,7 +1868,9 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   </span>
                 </div>
                 <p className="mt-1 text-left text-[10px] font-medium text-[#6E6E73]">
-                  {audioSource === 'tab'
+                  {status === 'switching'
+                    ? 'Capture paused during jump — YouTube title & UI auto-hide before recording resumes'
+                    : audioSource === 'tab'
                     ? 'Audio: recording direct YouTube tab audio (microphone off)'
                     : serverAudioReady
                     ? 'Audio: microphone off — syncing clean YouTube audio automatically'
@@ -1576,7 +1900,8 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   {status === 'authorizing'
                     ? 'Confirm browser permission — only the selected player frame is recorded...'
                     : status === 'starting'
-                    ? `Starting playback from ${formatTimecode(effectiveStartSec, false)} in ${frameMode} frame...`
+                    ? switchingLabel ||
+                      `Starting playback cleanly from ${formatTimecode(normalizedSegments[0].startSec, false)} in ${frameMode} frame...`
                     : 'Finalizing recording and converting to MP4...'}
                 </p>
               </div>
@@ -1600,14 +1925,20 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   }`}
                 >
                   <Circle className="h-3.5 w-3.5 fill-[#FF453A] text-[#FF453A]" />
-                  <span>Take clip</span>
+                  <span>
+                    {normalizedSegments.length > 1
+                      ? `Record ${normalizedSegments.length} segments`
+                      : 'Take clip'}
+                  </span>
                 </button>
 
                 <p className="mt-2 text-[11px] leading-relaxed text-[#6E6E73]">
                   Captures only the{' '}
-                  <strong className="text-[#1D1D1F]">{frameMode} frame</strong> with YouTube captions hidden ·{' '}
+                  <strong className="text-[#1D1D1F]">{frameMode} frame</strong> with YouTube titles & UI hidden ·{' '}
                   <span className="font-mono-tabular font-semibold text-[#1D1D1F]">
-                    {formatTimecode(effectiveStartSec, false)} – {formatTimecode(effectiveEndSec, false)}
+                    {normalizedSegments.length > 1
+                      ? `${normalizedSegments.length} parts (${formatTimecode(durationSec, false)})`
+                      : `${formatTimecode(effectiveStartSec, false)} – ${formatTimecode(effectiveEndSec, false)}`}
                   </span>
                 </p>
 

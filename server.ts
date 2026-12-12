@@ -51,7 +51,7 @@ import {
 } from './src/utils/exportAudio';
 import { AUDIO_LIBRARY_CATALOG, getAudioCatalogEntry } from './src/utils/audioCatalog';
 import { synthesizeAudioLibraryTrack } from './src/utils/audioSynth';
-import { synthesizeFormantVoiceOverWav } from './src/utils/voiceOverEngine';
+import { synthesizeNeuralVoiceOver } from './src/utils/serverTts';
 import {
   EncryptedAnalyticsStore,
   EncryptedSupportStore,
@@ -1158,7 +1158,7 @@ function normalizeSegments(
 
 function streamFileWithRange(req: express.Request, res: express.Response, filePath: string, mime: string) {
   if (!fs.existsSync(filePath)) {
-    res.status(404).json({ error: 'Media fajl nije pronađen.' });
+    res.status(404).json({ error: 'Media file not found.' });
     return;
   }
   const stat = fs.statSync(filePath);
@@ -2246,41 +2246,50 @@ async function startServer() {
     streamFileWithRange(req, res, filePath, 'audio/wav');
   });
 
-  app.post('/api/voiceover/synthesize', (req, res) => {
+  app.post('/api/voiceover/synthesize', async (req, res) => {
     try {
       const scriptText = String(req.body?.scriptText ?? '').trim();
       const voiceId = String(req.body?.voiceId ?? 'vo-marko-deep').trim();
       const speed = Number(req.body?.speed ?? 1.0);
       const pitchShiftPct = Number(req.body?.pitchShiftPct ?? 0);
+      const engineParam = String(req.body?.engine ?? 'neural-hd').trim();
+      const preferredEngine = engineParam === 'gemini' ? 'gemini' : 'neural-hd';
+      const isPreview = Boolean(req.body?.preview);
 
       if (!scriptText) {
-        res.status(400).json({ error: 'Script text is required.' });
+        res.status(400).json({ error: 'Please enter a Voice Over script.' });
         return;
       }
 
-      const synth = synthesizeFormantVoiceOverWav({
-        scriptText: scriptText.slice(0, 4000),
+      const result = await synthesizeNeuralVoiceOver({
+        scriptText,
         voiceId,
         speed: Number.isFinite(speed) ? speed : 1.0,
         pitchShiftPct: Number.isFinite(pitchShiftPct) ? pitchShiftPct : 0,
+        preferredEngine,
+        isPreview,
+        mediaDir: MEDIA_DIR,
+        ffmpegBin: FFMPEG_BIN,
+        ffmpegThreads: SERVER_RESOURCE_PROFILE.ffmpegThreads,
       });
 
-      const id = `vo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const fileName = `${id}.wav`;
-      const filePath = path.join(MEDIA_DIR, fileName);
-      fs.writeFileSync(filePath, Buffer.from(synth.wavBytes));
-      mediaFileRegistry.set(fileName, filePath);
+      mediaFileRegistry.set(result.fileName, result.filePath);
 
       res.json({
         ok: true,
-        id,
-        sourceId: `media:${fileName}`,
-        audioUrl: `/api/media/${fileName}`,
-        durationSec: synth.durationSec,
+        id: path.basename(result.fileName, '.wav'),
+        sourceId: `media:${result.fileName}`,
+        audioUrl: `/api/media/${result.fileName}`,
+        durationSec: result.durationSec,
+        engine: result.usedEngine,
+        cached: result.cached,
+        fallbackNotice: result.fallbackNotice ?? null,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to synthesize voice over.',
+      const message =
+        err instanceof Error ? err.message : 'Failed to synthesize voice over.';
+      res.status(503).json({
+        error: `Voice Over service is temporarily unavailable: ${message}`,
       });
     }
   });
@@ -4039,13 +4048,14 @@ async function startServer() {
       startSec?: number;
       endSec?: number;
       hasCapturedAudio?: boolean;
+      segments?: Array<{ startSec: number; endSec: number }>;
     },
     signal?: AbortSignal
   ): Promise<VideoSource> {
     if (signal?.aborted) throw createServerAbortError();
     if (!fs.existsSync(rawPath) || fs.statSync(rawPath).size < 64) {
       throw new Error(
-        'Prijenos video fajla nije uspio (primljen prazan fajl). Provjerite konekciju i pokušajte ponovo.'
+        'Video upload failed (empty file received). Check your connection and try again.'
       );
     }
 
@@ -4141,10 +4151,66 @@ async function startServer() {
 
     let muxedYtAudioPath: string | null = null;
     if (!rawHasAudibleAudio && ytVideoId) {
-      const probedRawDur =
-        probedFormatDuration || (await probeDuration(rawPath, ytSpanDur > 0 ? ytSpanDur : 0));
-      const targetAudioDur = Math.min(240, Math.max(probedRawDur, ytSpanDur, 15) + 2);
-      muxedYtAudioPath = await extractYouTubeAudioSlice(ytVideoId, ytStartSec, targetAudioDur, signal);
+      const validSegments = Array.isArray(youtubeAudio?.segments)
+        ? youtubeAudio.segments
+            .map((s) => ({
+              startSec: Math.max(0, Number(s?.startSec) || 0),
+              endSec: Math.max(0, Number(s?.endSec) || 0),
+            }))
+            .filter((s) => s.endSec - s.startSec >= 0.5)
+        : [];
+
+      if (validSegments.length > 1) {
+        const partPaths: string[] = [];
+        for (const seg of validSegments) {
+          const segDur = Math.min(180, Math.max(1, seg.endSec - seg.startSec));
+          const partPath = await extractYouTubeAudioSlice(ytVideoId, seg.startSec, segDur, signal);
+          if (partPath && fs.existsSync(partPath)) {
+            partPaths.push(partPath);
+          }
+        }
+        if (partPaths.length === 1) {
+          muxedYtAudioPath = partPaths[0];
+        } else if (partPaths.length > 1) {
+          const concatOut = path.join(MEDIA_DIR, `yt-multi-audio-${id}-${Date.now()}.m4a`);
+          const concatArgs: string[] = [];
+          const labels: string[] = [];
+          partPaths.forEach((p, idx) => {
+            concatArgs.push('-i', p);
+            labels.push(`[${idx}:a]`);
+          });
+          concatArgs.push(
+            '-filter_complex',
+            `${labels.join('')}concat=n=${partPaths.length}:v=0:a=1[aout]`,
+            '-map',
+            '[aout]',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '128k',
+            '-ar',
+            '44100',
+            '-y',
+            concatOut
+          );
+          try {
+            await execFileAsync('ffmpeg', concatArgs, {
+              timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+              signal,
+            });
+            if (fs.existsSync(concatOut) && fs.statSync(concatOut).size > 256) {
+              muxedYtAudioPath = concatOut;
+            }
+          } catch {
+            muxedYtAudioPath = partPaths[0] ?? null;
+          }
+        }
+      } else {
+        const probedRawDur =
+          probedFormatDuration || (await probeDuration(rawPath, ytSpanDur > 0 ? ytSpanDur : 0));
+        const targetAudioDur = Math.min(240, Math.max(probedRawDur, ytSpanDur, 15) + 2);
+        muxedYtAudioPath = await extractYouTubeAudioSlice(ytVideoId, ytStartSec, targetAudioDur, signal);
+      }
     }
 
     // Browsers frequently render black frames if H.264 uses 10-bit, yuv422p/yuv444p, HDR transfers, or missing faststart moov atom.
@@ -4420,7 +4486,7 @@ async function startServer() {
       }
       safeUnlinkQuiet(finalPath);
       throw new Error(
-        'Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.'
+        'The selected file does not contain a recognizable video stream. Please try another video file.'
       );
     } finally {
       // Cached YouTube audio slices in ytAudioCache are preserved briefly for export reuse;
@@ -4441,7 +4507,7 @@ async function startServer() {
 
     if (!fs.existsSync(finalPath) || fs.statSync(finalPath).size < 256) {
       throw new Error(
-        'Odabrani fajl ne sadrži prepoznatljiv video zapis. Pokušajte drugi video fajl.'
+        'The selected file does not contain a recognizable video stream. Please try another video file.'
       );
     }
 

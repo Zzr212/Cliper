@@ -60,18 +60,35 @@ export interface VideoEditSettings {
   volume: number; // 0 to 100 (%)
 }
 
+export type TextOverlayFillStyle =
+  | 'solid'
+  | 'hollow-outline'
+  | 'frosted-glass'
+  | 'multi-gradient'
+  | 'multi-letter'
+  | 'neon-hollow'
+  | 'chrome-metal'
+  | 'extrude-3d';
+
 export type TextOverlayAnimation =
   | 'none'
+  | 'typewriter'
+  | 'letter-wave'
+  | 'letter-drop'
+  | 'letter-pop'
+  | 'split-reveal'
+  | 'kinetic-tracking'
   | 'fade'
   | 'pop'
   | 'slide-up'
   | 'slide-down'
   | 'zoom-in'
   | 'bounce'
-  | 'typewriter'
   | 'blur-reveal'
   | 'glitch'
-  | 'glow';
+  | 'glow'
+  | 'swing-3d'
+  | 'karaoke-sweep';
 
 export interface TextOverlayItem {
   id: string;
@@ -86,6 +103,8 @@ export interface TextOverlayItem {
   fontWeight: number;
   fontSize: number; // base px on 1080px reference width (e.g. 54)
   color: string;
+  fillStyle?: TextOverlayFillStyle;
+  gradientColors?: string[];
   bgColor: string;
   bgOpacity: number; // 0 to 1
   strokeColor: string;
@@ -274,6 +293,8 @@ export interface VideoBlurRegion {
   keyframes?: VideoBlurKeyframe[]; // tracked trajectory across start..end
 }
 
+export type VoiceOverEngineMode = 'gemini' | 'neural-hd';
+
 export interface VoiceOverPreset {
   id: string;
   name: string;
@@ -288,6 +309,11 @@ export interface VoiceOverPreset {
   breathiness: number; // 0..1
   defaultSpeed: number; // 0.8..1.3
   speechLangCode: string;
+  geminiVoiceName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+  geminiStylePrompt: string;
+  edgeVoiceName: string;
+  defaultPitchHz: number;
+  previewSampleText: string;
 }
 
 export interface VideoTimelineClip {

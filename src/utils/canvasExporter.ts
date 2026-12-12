@@ -43,6 +43,7 @@ import {
   type ExportAudioPlan,
 } from './exportAudio';
 import { OUTRO_DURATION_SEC, drawOutroFrameOnCanvas } from './outroRenderer';
+import { computeTextMotionFrame, getTextFillVisualSpec } from './textMotionEngine';
 import { createOutroAudioBuffer } from './outroSound';
 import { computeOverlayPixelRect } from './overlayMediaLayout';
 import {
@@ -806,137 +807,217 @@ export function drawTextOverlaysOnCanvas(
 
   for (const item of items) {
     if (timelineTime < item.start - 0.02 || timelineTime > item.end + 0.02) continue;
-    const rawText = item.uppercase ? item.text.toUpperCase() : item.text;
     const elapsed = Math.max(0, timelineTime - item.start);
-    const animDur = Math.max(0.5, Math.min(3.5, item.animationDuration ?? 1.2));
-    const continuousLoop = item.animationLoop ?? true;
+    const motion = computeTextMotionFrame(item, elapsed, scaleFactor);
+    if (!motion.displayText) continue;
 
-    let text = rawText;
-    if (item.animation === 'typewriter') {
-      const revealDur = Math.max(animDur, Math.min(2.8, (item.end - item.start) * 0.65));
-      const chars = Math.max(1, Math.ceil((elapsed / revealDur) * rawText.length));
-      text = rawText.slice(0, chars);
-    }
-    if (!text) continue;
-
-    let animAlpha = 1;
-    let animScale = 1;
-    let animDy = 0;
-    let animDx = 0;
-    const easeOut = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
-
-    if (item.animation === 'fade') {
-      if (elapsed < animDur) {
-        const t = easeOut(elapsed / animDur);
-        animAlpha = t;
-        animScale = 0.96 + 0.04 * t;
-      } else if (continuousLoop) {
-        animAlpha = 0.88 + 0.12 * Math.cos((elapsed - animDur) * 2.1);
-      }
-    } else if (item.animation === 'pop') {
-      if (elapsed < animDur) {
-        const t = elapsed / animDur;
-        animScale =
-          t < 0.55
-            ? 0.55 + (t / 0.55) * 0.55
-            : t < 0.82
-            ? 1.1 - ((t - 0.55) / 0.27) * 0.13
-            : 0.97 + ((t - 0.82) / 0.18) * 0.03;
-        animAlpha = Math.min(1, t * 2.2);
-      } else if (continuousLoop) {
-        animScale = 1 + Math.sin((elapsed - animDur) * 2.4) * 0.025;
-      }
-    } else if (item.animation === 'slide-up') {
-      if (elapsed < animDur) {
-        const t = easeOut(elapsed / animDur);
-        animDy = (1 - t) * 42 * scaleFactor;
-        animAlpha = Math.min(1, (elapsed / animDur) * 1.4);
-      } else if (continuousLoop) {
-        animDy = Math.sin((elapsed - animDur) * 2.1) * 5 * scaleFactor;
-      }
-    } else if (item.animation === 'slide-down') {
-      if (elapsed < animDur) {
-        const t = easeOut(elapsed / animDur);
-        animDy = -(1 - t) * 42 * scaleFactor;
-        animAlpha = Math.min(1, (elapsed / animDur) * 1.4);
-      } else if (continuousLoop) {
-        animDy = Math.sin((elapsed - animDur) * 2.1) * 5 * scaleFactor;
-      }
-    } else if (item.animation === 'zoom-in') {
-      if (elapsed < animDur) {
-        const t = easeOut(elapsed / animDur);
-        animScale = 0.65 + 0.35 * t;
-        animAlpha = Math.min(1, (elapsed / animDur) * 1.5);
-      } else if (continuousLoop) {
-        animScale = 1 + Math.sin((elapsed - animDur) * 1.9) * 0.03;
-      }
-    } else if (item.animation === 'bounce') {
-      if (elapsed < animDur) {
-        const t = elapsed / animDur;
-        animDy = -Math.abs(Math.sin(t * Math.PI * 2.5)) * 28 * scaleFactor * (1 - t * 0.75);
-        animAlpha = Math.min(1, t * 2.4);
-      } else if (continuousLoop) {
-        animDy = -Math.abs(Math.sin((elapsed - animDur) * 2.4)) * 7 * scaleFactor;
-      }
-    } else if (item.animation === 'glitch') {
-      if (elapsed < animDur) {
-        const phase = (elapsed / animDur) * 5;
-        animDx = Math.sin(phase * Math.PI * 2) * 8 * scaleFactor * (1 - elapsed / animDur);
-        animAlpha = Math.sin(phase * 9) > -0.4 ? 1 : 0.55;
-      } else if (continuousLoop) {
-        const cycle = (elapsed - animDur) % 3.2;
-        if (cycle > 2.95) {
-          animDx = (cycle > 3.07 ? -4 : 4) * scaleFactor;
-        }
-      }
-    }
+    const fillSpec = getTextFillVisualSpec(item);
+    const { fillStyle, palette, effectiveStrokeWidth, effectiveStrokeColor } = fillSpec;
+    const isHollow = fillStyle === 'hollow-outline' || fillStyle === 'neon-hollow';
+    const isFrosted = fillStyle === 'frosted-glass';
+    const isGradientFill = fillStyle === 'multi-gradient' || fillStyle === 'chrome-metal';
+    const isMultiLetter = fillStyle === 'multi-letter';
+    const isExtrude3d = fillStyle === 'extrude-3d';
 
     const fontSize = Math.round(item.fontSize * scaleFactor);
     ctx.save();
-    ctx.globalAlpha = Math.max(0, Math.min(1, item.opacity * animAlpha));
-    const cx = (item.x / 100) * width + animDx;
-    const cy = (item.y / 100) * height + animDy;
+    ctx.globalAlpha = Math.max(0, Math.min(1, item.opacity * motion.alpha));
+    const cx = (item.x / 100) * width + motion.dxPx;
+    const cy = (item.y / 100) * height + motion.dyPx;
     ctx.translate(cx, cy);
     if (item.rotation !== 0) ctx.rotate((item.rotation * Math.PI) / 180);
-    ctx.scale(item.scale * animScale, item.scale * animScale);
+    if (motion.skewXDeg !== 0) {
+      ctx.transform(1, 0, Math.tan((motion.skewXDeg * Math.PI) / 180), 1, 0, 0);
+    }
+    ctx.scale(item.scale * motion.scaleX, item.scale * motion.scaleY);
 
     ctx.font = `${item.fontWeight} ${fontSize}px ${item.fontFamily}`;
     ctx.textBaseline = 'middle';
     ctx.textAlign = item.align;
 
-    const lines = text.split('\n');
+    const lines = motion.displayText.split('\n');
     const lineH = fontSize * 1.18;
     const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width), fontSize);
-    const padX = item.bgOpacity > 0.01 ? 18 * scaleFactor : 6 * scaleFactor;
-    const padY = item.bgOpacity > 0.01 ? 10 * scaleFactor : 4 * scaleFactor;
+    const padX = item.bgOpacity > 0.01 || isFrosted ? 18 * scaleFactor : 6 * scaleFactor;
+    const padY = item.bgOpacity > 0.01 || isFrosted ? 10 * scaleFactor : 4 * scaleFactor;
     const boxW = maxW + padX * 2;
     const boxH = lines.length * lineH + padY * 2;
     const boxRadius = (item.borderRadius ?? 12) * scaleFactor;
     const shadowStrength = item.shadowIntensity ?? 1;
 
+    // Split-reveal clipping window
+    if (item.animation === 'split-reveal' && motion.clipRevealPct < 100) {
+      const revealW = (boxW + 60 * scaleFactor) * (motion.clipRevealPct / 100);
+      ctx.beginPath();
+      ctx.rect(-revealW / 2, -boxH / 2 - 40 * scaleFactor, revealW, boxH + 80 * scaleFactor);
+      ctx.clip();
+    }
+
+    if (motion.blurPx > 0.25 && 'filter' in ctx) {
+      ctx.filter = `blur(${motion.blurPx.toFixed(1)}px)`;
+    }
+
     if (item.bgOpacity > 0.01) {
       ctx.fillStyle = hexToRgba(item.bgColor, item.bgOpacity);
       roundRectPath(ctx, -boxW / 2, -boxH / 2, boxW, boxH, boxRadius);
       ctx.fill();
+    } else if (isFrosted) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.09)';
+      roundRectPath(ctx, -boxW / 2, -boxH / 2, boxW, boxH, boxRadius);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.26)';
+      ctx.lineWidth = Math.max(1, 1.4 * scaleFactor);
+      ctx.stroke();
     }
 
     const textX = item.align === 'left' ? -maxW / 2 : item.align === 'right' ? maxW / 2 : 0;
 
+    // Build shared gradient brush when using gradient or chrome fill
+    const buildGradientBrush = (lineW: number, ly: number) => {
+      if (fillStyle === 'chrome-metal') {
+        const g = ctx.createLinearGradient(0, ly - fontSize * 0.55, 0, ly + fontSize * 0.55);
+        g.addColorStop(0, '#FFFFFF');
+        g.addColorStop(0.28, '#CBD5E1');
+        g.addColorStop(0.52, '#475569');
+        g.addColorStop(0.76, '#F8FAFC');
+        g.addColorStop(1, '#94A3B8');
+        return g;
+      }
+      const g = ctx.createLinearGradient(-lineW / 2, ly, lineW / 2, ly);
+      const stops = palette.length >= 2 ? palette : ['#38BDF8', '#F472B6'];
+      stops.forEach((col, i) => g.addColorStop(i / Math.max(1, stops.length - 1), col));
+      return g;
+    };
+
+    const needsPerCharDraw = motion.usesPerLetterMotion || isMultiLetter;
+    let globalLetterIdx = 0;
+    let colorIdx = 0;
+
     lines.forEach((line, idx) => {
       const ly = -((lines.length - 1) * lineH) / 2 + idx * lineH;
-      if (shadowStrength > 0.05) {
+      const lineW = ctx.measureText(line).width;
+
+      if (needsPerCharDraw) {
+        const startX =
+          item.align === 'left' ? -maxW / 2 : item.align === 'right' ? maxW / 2 - lineW : -lineW / 2;
+        let cursorX = startX;
+        const lineChars = Array.from(line);
+        for (const ch of lineChars) {
+          const chW = ctx.measureText(ch).width;
+          const letterMotion = motion.usesPerLetterMotion
+            ? motion.letters[globalLetterIdx]
+            : undefined;
+          globalLetterIdx++;
+
+          ctx.save();
+          ctx.translate(cursorX + chW / 2, ly + (letterMotion?.dyPx ?? 0));
+          if (letterMotion?.rotateDeg) {
+            ctx.rotate((letterMotion.rotateDeg * Math.PI) / 180);
+          }
+          if (letterMotion && letterMotion.scale !== 1) {
+            ctx.scale(letterMotion.scale, letterMotion.scale);
+          }
+          if (letterMotion) {
+            ctx.globalAlpha *= letterMotion.alpha;
+          }
+          ctx.textAlign = 'center';
+
+          const chColor = isMultiLetter
+            ? ch === ' '
+              ? item.color
+              : palette[colorIdx++ % palette.length]
+            : item.animation === 'karaoke-sweep' && letterMotion?.highlighted
+            ? '#FFE600'
+            : item.color;
+
+          if (shadowStrength > 0.05 && !isHollow) {
+            ctx.shadowColor = `rgba(0,0,0,${Math.min(0.85, 0.72 * shadowStrength)})`;
+            ctx.shadowBlur = 12 * shadowStrength * scaleFactor;
+            ctx.shadowOffsetY = 2.5 * shadowStrength * scaleFactor;
+          }
+          if (effectiveStrokeWidth > 0) {
+            ctx.strokeStyle = effectiveStrokeColor;
+            ctx.lineWidth = effectiveStrokeWidth * scaleFactor * 1.4;
+            ctx.lineJoin = 'round';
+            ctx.strokeText(ch, 0, 0);
+          }
+          if (!isHollow) {
+            ctx.fillStyle = isFrosted ? hexToRgba(chColor, 0.28) : chColor;
+            ctx.fillText(ch, 0, 0);
+          }
+          ctx.restore();
+          cursorX += chW;
+        }
+        // Account for newline character index if present
+        globalLetterIdx++;
+        return;
+      }
+
+      // Frosted blurred inner letter underlay
+      if (isFrosted) {
+        ctx.save();
+        if ('filter' in ctx) ctx.filter = `blur(${Math.max(2.5, 5.5 * scaleFactor).toFixed(1)}px)`;
+        ctx.fillStyle = hexToRgba(item.color || '#FFFFFF', 0.62);
+        ctx.fillText(line, textX, ly);
+        ctx.restore();
+      }
+
+      // 3D Extrude depth stack
+      if (isExtrude3d) {
+        const depthSteps = Math.max(4, Math.min(8, Math.round(7 * scaleFactor)));
+        const extColor = item.strokeColor && item.strokeColor !== '#000000' ? item.strokeColor : '#0F172A';
+        ctx.save();
+        ctx.fillStyle = extColor;
+        for (let d = depthSteps; d >= 1; d--) {
+          ctx.fillText(line, textX + d, ly + d);
+        }
+        ctx.restore();
+      }
+
+      // Glow / Neon / Drop Shadow
+      if (fillStyle === 'neon-hollow' || motion.glowStrength > 0.05) {
+        ctx.shadowColor = fillStyle === 'neon-hollow' ? effectiveStrokeColor : item.color;
+        ctx.shadowBlur =
+          (fillStyle === 'neon-hollow' ? 20 : 18 * motion.glowStrength + 4) * scaleFactor;
+        ctx.shadowOffsetY = 0;
+      } else if (shadowStrength > 0.05) {
         ctx.shadowColor = `rgba(0,0,0,${Math.min(0.85, 0.72 * shadowStrength)})`;
         ctx.shadowBlur = 12 * shadowStrength * scaleFactor;
         ctx.shadowOffsetY = 2.5 * shadowStrength * scaleFactor;
       }
-      if (item.strokeWidth > 0) {
-        ctx.strokeStyle = item.strokeColor;
-        ctx.lineWidth = item.strokeWidth * scaleFactor * 1.4;
+
+      if (effectiveStrokeWidth > 0) {
+        ctx.strokeStyle = effectiveStrokeColor;
+        ctx.lineWidth = effectiveStrokeWidth * scaleFactor * 1.4;
         ctx.lineJoin = 'round';
         ctx.strokeText(line, textX, ly);
       }
-      ctx.fillStyle = item.color;
-      ctx.fillText(line, textX, ly);
+
+      if (!isHollow) {
+        ctx.fillStyle = isGradientFill
+          ? buildGradientBrush(Math.max(fontSize, lineW), ly)
+          : isFrosted
+          ? hexToRgba(item.color || '#FFFFFF', 0.24)
+          : item.color;
+        ctx.fillText(line, textX, ly);
+      }
+
+      // Blinking cursor on last line for Typewriter
+      if (item.animation === 'typewriter' && motion.showCursor && idx === lines.length - 1) {
+        const cursorW = Math.max(2, Math.round(fontSize * 0.08));
+        const cursorH = fontSize * 0.88;
+        const endX =
+          item.align === 'left'
+            ? textX + lineW
+            : item.align === 'right'
+            ? textX
+            : textX + lineW / 2;
+        ctx.save();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = isHollow || isGradientFill ? effectiveStrokeColor : item.color;
+        ctx.fillRect(endX + cursorW * 0.6, ly - cursorH / 2, cursorW, cursorH);
+        ctx.restore();
+      }
     });
 
     ctx.restore();

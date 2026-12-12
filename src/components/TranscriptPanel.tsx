@@ -299,14 +299,14 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   return (
     <div className="flex flex-col gap-3" data-testid="captions-panel">
       {/* Caption Engine Controls */}
-      <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="rounded-2xl border border-black/[0.08] bg-white p-3 sm:p-3.5">
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
           {/* Engine Mode Switcher */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div
               role="tablist"
               aria-label="Transcription engine"
-              className="inline-flex items-center rounded-xl border border-black/[0.08] bg-[#F5F5F7] p-0.5"
+              className="grid w-full grid-cols-2 items-center rounded-xl border border-black/[0.08] bg-[#F5F5F7] p-0.5 sm:inline-flex sm:w-auto"
             >
               <button
                 type="button"
@@ -319,14 +319,14 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                     onOpenGroqKeyModal?.();
                   }
                 }}
-                className={`inline-flex h-7 items-center gap-1 rounded-[10px] px-2.5 text-[11px] font-semibold transition-all cursor-pointer ${
+                className={`inline-flex h-8 sm:h-7 items-center justify-center gap-1 rounded-[10px] px-2.5 text-[11px] font-semibold transition-all cursor-pointer ${
                   engine === 'ai'
                     ? 'bg-white text-[#1D1D1F] shadow-sm'
                     : 'text-[#6E6E73] hover:text-[#1D1D1F]'
                 }`}
               >
-                <Sparkles className="h-3 w-3 text-[#0071E3]" />
-                <span>AI (Groq)</span>
+                <Sparkles className="h-3 w-3 shrink-0 text-[#0071E3]" />
+                <span className="truncate">AI (Groq)</span>
               </button>
               <button
                 type="button"
@@ -334,14 +334,14 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                 aria-selected={engine === 'local'}
                 data-testid="caption-engine-local-btn"
                 onClick={() => setEngineSafe('local')}
-                className={`inline-flex h-7 items-center gap-1 rounded-[10px] px-2.5 text-[11px] font-semibold transition-all cursor-pointer ${
+                className={`inline-flex h-8 sm:h-7 items-center justify-center gap-1 rounded-[10px] px-2.5 text-[11px] font-semibold transition-all cursor-pointer ${
                   engine === 'local'
                     ? 'bg-white text-[#1D1D1F] shadow-sm'
                     : 'text-[#6E6E73] hover:text-[#1D1D1F]'
                 }`}
               >
-                <Cpu className="h-3 w-3 text-emerald-600" />
-                <span>Local (No API)</span>
+                <Cpu className="h-3 w-3 shrink-0 text-emerald-600" />
+                <span className="truncate">Local (No API)</span>
               </button>
             </div>
 
@@ -356,7 +356,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                     : 'border-[#0071E3]/30 bg-[#0071E3]/10 text-[#0071E3] hover:bg-[#0071E3]/15'
                 }`}
               >
-                <KeyRound className="h-3 w-3" />
+                <KeyRound className="h-3 w-3 shrink-0" />
                 <span>
                   {!hasGroqKeyConfigured
                     ? 'Add Groq Key'
@@ -368,13 +368,13 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center">
             <select
               aria-label="Speech language"
               data-testid="caption-language-select"
               value={speechLang}
               onChange={(e) => setSpeechLang(e.target.value)}
-              className="h-8 rounded-lg border border-black/[0.08] bg-[#F5F5F7] px-2 text-[11px] font-medium text-[#1D1D1F] focus:border-[#0071E3] focus:outline-none"
+              className="h-8 min-w-0 rounded-lg border border-black/[0.08] bg-[#F5F5F7] px-2 text-[11px] font-medium text-[#1D1D1F] focus:border-[#0071E3] focus:outline-none"
             >
               {SPEECH_LANGUAGES.map((l) => (
                 <option key={l.code} value={l.code}>
@@ -387,7 +387,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
               aria-label="Caption line pacing"
               value={pace}
               onChange={(e) => setPace(e.target.value as 'short' | 'medium' | 'sentence')}
-              className="h-8 rounded-lg border border-black/[0.08] bg-[#F5F5F7] px-2 text-[11px] font-medium text-[#1D1D1F] focus:border-[#0071E3] focus:outline-none"
+              className="h-8 min-w-0 rounded-lg border border-black/[0.08] bg-[#F5F5F7] px-2 text-[11px] font-medium text-[#1D1D1F] focus:border-[#0071E3] focus:outline-none"
             >
               <option value="short">Short (2–4 words)</option>
               <option value="medium">Medium (4–6 words)</option>
@@ -397,7 +397,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
         </div>
 
         {/* Primary Transcription Actions */}
-        <div className="mt-3 flex flex-wrap gap-2">
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
           <button
             type="button"
             disabled={generating}
@@ -410,7 +410,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                 engine,
               })
             }
-            className="inline-flex h-10 flex-1 min-w-[155px] items-center justify-center gap-2 rounded-xl bg-[#0071E3] px-3.5 text-xs font-semibold text-white transition-all hover:bg-[#0077ED] active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+            className="inline-flex h-10 w-full sm:w-auto sm:flex-1 sm:min-w-[160px] items-center justify-center gap-2 rounded-xl bg-[#0071E3] px-3.5 text-xs font-semibold text-white transition-all hover:bg-[#0077ED] active:scale-[0.98] disabled:opacity-60 cursor-pointer"
           >
             {generating ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -430,72 +430,74 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             </span>
           </button>
 
-          {listening ? (
+          <div className="grid grid-cols-2 gap-1.5 sm:contents">
+            {listening ? (
+              <button
+                type="button"
+                data-testid="stop-live-speech-btn"
+                onClick={stopLiveSpeech}
+                className="inline-flex h-9 sm:h-10 items-center justify-center gap-1.5 rounded-xl bg-[#FF3B30] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#E02D22] cursor-pointer"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                <span>Stop listening</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="start-live-speech-btn"
+                disabled={!hasBrowserSpeech}
+                onClick={startLiveSpeech}
+                title={
+                  hasBrowserSpeech
+                    ? 'Listen via browser speech recognition (zero API)'
+                    : 'Web Speech API not supported in this browser'
+                }
+                className="inline-flex h-9 sm:h-10 items-center justify-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] disabled:opacity-45 cursor-pointer"
+              >
+                <Mic className="h-3.5 w-3.5 shrink-0 text-[#0071E3]" />
+                <span>Live listen</span>
+              </button>
+            )}
+
             <button
               type="button"
-              data-testid="stop-live-speech-btn"
-              onClick={stopLiveSpeech}
-              className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-[#FF3B30] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#E02D22] cursor-pointer"
+              onClick={() => setShowScriptBox((v) => !v)}
+              className={`inline-flex h-9 sm:h-10 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                showScriptBox
+                  ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
+                  : 'border-black/[0.1] bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
+              }`}
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
-              <span>Stop listening</span>
+              <Type className="h-3.5 w-3.5 shrink-0" />
+              <span>Script</span>
             </button>
-          ) : (
+
             <button
               type="button"
-              data-testid="start-live-speech-btn"
-              disabled={!hasBrowserSpeech}
-              onClick={startLiveSpeech}
-              title={
-                hasBrowserSpeech
-                  ? 'Listen via browser speech recognition (zero API)'
-                  : 'Web Speech API not supported in this browser'
-              }
-              className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3.5 text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] disabled:opacity-45 cursor-pointer"
+              onClick={() => srtInputRef.current?.click()}
+              className="inline-flex h-9 sm:h-10 items-center justify-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
             >
-              <Mic className="h-3.5 w-3.5 text-[#0071E3]" />
-              <span>Live listen</span>
+              <FileUp className="h-3.5 w-3.5 shrink-0" />
+              <span>Import SRT</span>
             </button>
-          )}
+            <input
+              ref={srtInputRef}
+              type="file"
+              accept=".srt,.vtt,text/plain"
+              onChange={(e) => void handleImportSrt(e)}
+              aria-label="Import SRT or VTT subtitle file"
+              className="hidden"
+            />
 
-          <button
-            type="button"
-            onClick={() => setShowScriptBox((v) => !v)}
-            className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
-              showScriptBox
-                ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
-                : 'border-black/[0.1] bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]'
-            }`}
-          >
-            <Type className="h-3.5 w-3.5" />
-            <span>Script</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => srtInputRef.current?.click()}
-            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
-          >
-            <FileUp className="h-3.5 w-3.5" />
-            <span>Import SRT</span>
-          </button>
-          <input
-            ref={srtInputRef}
-            type="file"
-            accept=".srt,.vtt,text/plain"
-            onChange={(e) => void handleImportSrt(e)}
-            aria-label="Import SRT or VTT subtitle file"
-            className="hidden"
-          />
-
-          <button
-            type="button"
-            onClick={handleAddManualSegment}
-            className="inline-flex h-10 items-center justify-center gap-1 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add line</span>
-          </button>
+            <button
+              type="button"
+              onClick={handleAddManualSegment}
+              className="inline-flex h-9 sm:h-10 items-center justify-center gap-1 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5 shrink-0" />
+              <span>Add line</span>
+            </button>
+          </div>
         </div>
 
         {showScriptBox && (

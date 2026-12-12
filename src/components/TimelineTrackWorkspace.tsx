@@ -509,7 +509,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
             <div className="w-full space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-[#1D1D1F]">
-                  Pro Video Transitions (Clip #{activeClipIndex + 1} · 16 Prelaza):
+                  Pro Video Transitions (Clip #{activeClipIndex + 1} · 16 Transitions):
                 </span>
                 <span className="text-[10px] text-[#6E6E73]">
                   Smooth · Kinetic Whip · Stylized Flash & Iris

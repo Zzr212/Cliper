@@ -605,6 +605,24 @@
 .text-anim-glitch { animation: textGlitchSmooth var(--text-anim-dur, 1200ms) ease-out both; }
 .text-anim-glow { animation: textGlowSmooth var(--text-anim-dur, 1200ms) ease-out both; }
 
+@keyframes textWavePreview {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  25% { transform: translateY(-4px) rotate(-2deg); }
+  75% { transform: translateY(3px) rotate(2deg); }
+}
+@keyframes textSplitPreview {
+  0% { clip-path: inset(0 50% 0 50%); opacity: 0.4; }
+  45%, 85% { clip-path: inset(0 0 0 0); opacity: 1; }
+  100% { clip-path: inset(0 50% 0 50%); opacity: 0.4; }
+}
+@keyframes textSwing3DPreview {
+  0%, 100% { transform: perspective(300px) rotateY(-22deg); }
+  50% { transform: perspective(300px) rotateY(22deg); }
+}
+.text-anim-wave { animation: textWavePreview 1.5s ease-in-out infinite; }
+.text-anim-split { animation: textSplitPreview 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.text-anim-swing3d { animation: textSwing3DPreview 2.0s ease-in-out infinite; }
+
 .text-anim-loop-float { animation: textLoopFloat calc(var(--text-anim-dur, 1200ms) * 1.9) ease-in-out var(--text-anim-dur, 1200ms) infinite; }
 .text-anim-loop-pulse { animation: textLoopPulse calc(var(--text-anim-dur, 1200ms) * 1.7) ease-in-out var(--text-anim-dur, 1200ms) infinite; }
 .text-anim-loop-glow { animation: textLoopGlow calc(var(--text-anim-dur, 1200ms) * 1.8) ease-in-out var(--text-anim-dur, 1200ms) infinite; }
