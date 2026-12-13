@@ -12,6 +12,7 @@ interface RightMenuDrawerProps {
   onOpenSupport?: () => void;
   onOpenAdmin?: () => void;
   onCreateClip?: () => void;
+  onOpenMyClips?: () => void;
   onOpenTerms?: () => void;
   onMarkMessagesRead?: () => void;
   variant?: 'home' | 'landing';
@@ -75,6 +76,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
   onOpenSupport,
   onOpenAdmin,
   onCreateClip,
+  onOpenMyClips,
   onOpenTerms,
   onMarkMessagesRead,
   variant = 'home',
@@ -171,6 +173,33 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
               </button>
             )}
 
+            {onOpenMyClips && (
+              <button
+                type="button"
+                data-testid="drawer-my-clips-btn"
+                onClick={() => {
+                  onClose();
+                  onOpenMyClips();
+                }}
+                className="group flex w-full items-center justify-between py-4 text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-baseline gap-3.5">
+                  <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
+                    02
+                  </span>
+                  <div>
+                    <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
+                      My Clips
+                    </span>
+                    <p className="mt-0.5 text-[11.5px] text-[#86868B]">
+                      VPS auto-clips &amp; ready exports
+                    </p>
+                  </div>
+                </div>
+                <ArrowUpRight className="h-4 w-4 text-[#86868B] transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#0071E3]" />
+              </button>
+            )}
+
             {onOpenSupport && (
               <button
                 type="button"
@@ -183,7 +212,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
               >
                 <div className="flex items-baseline gap-3.5">
                   <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
-                    02
+                    03
                   </span>
                   <div>
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
@@ -207,7 +236,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
                 >
                   <div className="flex items-baseline gap-3.5">
                     <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
-                      03
+                      04
                     </span>
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
                       Resolutions &amp; Tools
@@ -223,7 +252,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
                 >
                   <div className="flex items-baseline gap-3.5">
                     <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
-                      04
+                      05
                     </span>
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
                       Workflow &amp; FAQ
@@ -246,7 +275,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
               >
                 <div className="flex items-baseline gap-3.5">
                   <span className="font-mono-tabular text-[11px] font-semibold text-[#0071E3]">
-                    05
+                    06
                   </span>
                   <div className="flex items-center gap-2">
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#0071E3]">

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import dns from 'dns';
 import express from 'express';
 import fs from 'fs';
@@ -65,6 +66,12 @@ import {
   type YouTubeAuthStatusSummary,
 } from './src/utils/youtubeAuth';
 import type {
+  AutoClipAspect,
+  AutoClipBatchJob,
+  AutoClipFitMode,
+  AutoClipItem,
+  AutoClipManualSegmentInput,
+  AutoClipSelectionMode,
   CaptionSegment,
   ExportFormat,
   ExportPlatform,
@@ -73,6 +80,15 @@ import type {
   SupportTicketStatus,
   VideoSource,
 } from './src/types/studio';
+import {
+  AUTO_CLIP_RETENTION_MS,
+  AutoClipStore,
+  buildAutoClipFfmpegFilter,
+  pickAutoClipSegments,
+  type SimpleTranscriptLine,
+  type YouTubeChapterMarker,
+  type YouTubeHeatmapPoint,
+} from './src/utils/autoClipper';
 import { extractYouTubeId } from './src/utils/youtube';
 import { computeExportDimensions, distributeWordTimings } from './src/utils/captionTiming';
 import { getOutroStingerWavBytes } from './src/utils/outroSound';
@@ -325,6 +341,9 @@ const analyticsStore = new EncryptedAnalyticsStore({
   workDir: WORK_DIR,
   secretKey: process.env.KLIPSTUDIO_DB_KEY,
 });
+const autoClipStore = new AutoClipStore(path.join(WORK_DIR, 'autoclips-store.json'));
+const autoClipQueue = new AsyncTaskQueue(1);
+const activeAutoClipControllers = new Map<string, AbortController>();
 const authRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
 const supportRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
 
@@ -1540,9 +1559,12 @@ async function startServer() {
         exportJobs.delete(jid);
       }
     }
+    autoClipStore.pruneExpired(now, MEDIA_DIR);
     for (const dir of [MEDIA_DIR, EXPORT_DIR]) {
       try {
         for (const name of fs.readdirSync(dir)) {
+          // Auto-Clipper files follow their own 48-hour retention policy in autoClipStore
+          if (name.startsWith('autoclip-')) continue;
           const full = path.join(dir, name);
           try {
             const st = fs.statSync(full);
@@ -7360,6 +7382,882 @@ ${lines}
         res.status(isServerAbortError(err) ? 499 : 500).json({ error: extractCleanErrorMessage(err) });
       }
     }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Zero-Cost ($0) VPS YouTube Auto-Clipper & "My Clips" Background Queue
+  // ══════════════════════════════════════════════════════════════════════════
+
+  // Re-register any existing ready auto-clips from disk on startup
+  for (const job of autoClipStore.listAllJobs()) {
+    for (const clip of job.clips) {
+      if (clip.fileName) {
+        const full = path.join(MEDIA_DIR, clip.fileName);
+        if (fs.existsSync(full)) {
+          mediaFileRegistry.set(clip.fileName, full);
+          mediaFileRegistry.set(clip.id, full);
+        }
+      }
+    }
+  }
+
+  function resolveAutoClipOwnerId(req: express.Request): string | null {
+    const token = extractBearerToken(req);
+    const authUser = userStore.verifySession(token);
+    if (authUser?.id) return authUser.id;
+    const guestHeader = String(req.header('x-clipstudio-guest') ?? '').trim();
+    if (/^guest-[a-zA-Z0-9_-]{6,48}$/.test(guestHeader)) {
+      return guestHeader;
+    }
+    return null;
+  }
+
+  function getAutoClipYtDlpCandidates(): string[] {
+    const localYtDlp = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+    return [...(fs.existsSync(localYtDlp) ? [localYtDlp] : []), 'yt-dlp'];
+  }
+
+  function buildAutoClipYtDlpCookieArgs(): string[] {
+    const args: string[] = [];
+    const envCookie = process.env.YOUTUBE_COOKIES?.trim();
+    if (fs.existsSync(YT_COOKIE_FILE)) {
+      try {
+        const body = fs.readFileSync(YT_COOKIE_FILE, 'utf8');
+        if (/^#\s*Netscape/i.test(body) || /\.youtube\.com\t/i.test(body)) {
+          args.push('--cookies', YT_COOKIE_FILE);
+        } else if (body.trim()) {
+          args.push('--add-header', `Cookie:${body.trim()}`);
+        }
+      } catch {
+        // ignore unreadable cookie file
+      }
+    } else if (envCookie) {
+      args.push('--add-header', `Cookie:${envCookie}`);
+    }
+    const proxyUrl = process.env.YOUTUBE_PROXY_URL?.trim();
+    if (proxyUrl) {
+      args.push('--proxy', proxyUrl);
+    }
+    return args;
+  }
+
+  async function probeYouTubeAutoClipMetadata(
+    videoId: string,
+    signal?: AbortSignal
+  ): Promise<{
+    title: string;
+    author: string;
+    thumbnailUrl: string;
+    durationSec: number;
+    heatmap: YouTubeHeatmapPoint[];
+    chapters: YouTubeChapterMarker[];
+    transcript: SimpleTranscriptLine[];
+  }> {
+    let title = `YouTube Video (${videoId})`;
+    let author = 'YouTube';
+    let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    let durationSec = 0;
+    let heatmap: YouTubeHeatmapPoint[] = [];
+    let chapters: YouTubeChapterMarker[] = [];
+
+    // 1. Fast oEmbed fallback metadata
+    try {
+      const oembedRes = await resilientServerFetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+        { signal: signal ?? AbortSignal.timeout(5500) }
+      );
+      if (oembedRes.ok) {
+        const data = (await oembedRes.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (data.title) title = data.title;
+        if (data.author_name) author = data.author_name;
+        if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+      }
+    } catch {
+      // Keep fallback
+    }
+
+    // 2. yt-dlp single JSON metadata (gives exact duration + Most Replayed Heatmap + Chapters for $0!)
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const cookieArgs = buildAutoClipYtDlpCookieArgs();
+    const metaArgs = [
+      '--js-runtimes',
+      'node',
+      '--force-ipv4',
+      '--no-playlist',
+      '--no-warnings',
+      '--skip-download',
+      '--cache-dir',
+      YT_CACHE_DIR,
+      ...cookieArgs,
+      '--dump-single-json',
+      watchUrl,
+    ];
+
+    for (const bin of getAutoClipYtDlpCandidates()) {
+      if (signal?.aborted) break;
+      const res = await execYtDlpCommand(bin, metaArgs, 20_000, signal);
+      if (!res?.stdout) continue;
+      try {
+        const jsonStart = res.stdout.indexOf('{');
+        if (jsonStart < 0) continue;
+        const parsed = JSON.parse(res.stdout.slice(jsonStart)) as {
+          title?: string;
+          uploader?: string;
+          channel?: string;
+          duration?: number;
+          thumbnail?: string;
+          heatmap?: Array<{ start_time?: number; end_time?: number; value?: number }>;
+          chapters?: Array<{ start_time?: number; end_time?: number; title?: string }>;
+        };
+        if (parsed.title) title = parsed.title;
+        if (parsed.uploader || parsed.channel) author = parsed.uploader || parsed.channel || author;
+        if (parsed.thumbnail) thumbnailUrl = parsed.thumbnail;
+        if (typeof parsed.duration === 'number' && parsed.duration > 5) {
+          durationSec = parsed.duration;
+        }
+        if (Array.isArray(parsed.heatmap)) {
+          heatmap = parsed.heatmap
+            .filter(
+              (h) =>
+                typeof h.start_time === 'number' &&
+                typeof h.end_time === 'number' &&
+                typeof h.value === 'number'
+            )
+            .map((h) => ({
+              start_time: Number(h.start_time),
+              end_time: Number(h.end_time),
+              value: Number(h.value),
+            }));
+        }
+        if (Array.isArray(parsed.chapters)) {
+          chapters = parsed.chapters
+            .filter((c) => typeof c.start_time === 'number')
+            .map((c) => ({
+              start_time: Number(c.start_time),
+              end_time: typeof c.end_time === 'number' ? Number(c.end_time) : Number(c.start_time) + 60,
+              title: typeof c.title === 'string' ? c.title : undefined,
+            }));
+        }
+        break;
+      } catch {
+        // Try next candidate
+      }
+    }
+
+    // 3. Innertube metadata + full transcript for zero-cost speech hook scoring & sentence snapping
+    let transcript: SimpleTranscriptLine[] = [];
+    try {
+      const scanCap = durationSec > 0 ? Math.min(durationSec, 7200) : 3600;
+      const hintSegments = await extractYouTubeTranscriptHint(videoId, 0, scanCap);
+      transcript = hintSegments.map((s) => ({ start: s.start, end: s.end, text: s.text }));
+      if (durationSec <= 0 && transcript.length > 0) {
+        durationSec = Math.max(60, transcript[transcript.length - 1].end + 5);
+      }
+    } catch {
+      // Transcript optional
+    }
+
+    // Fallback duration if YouTube metadata was restricted
+    if (durationSec <= 0) {
+      try {
+        const { ClientType, Log } = await import('youtubei.js');
+        Log.setLevel(Log.Level.NONE);
+        const yt = await Innertube.create({
+          client_type: ClientType.WEB,
+          retrieve_player: false,
+          enable_session_cache: false,
+        });
+        const info = await yt.getInfo(videoId);
+        if (info.basic_info?.title) title = info.basic_info.title;
+        if (info.basic_info?.author) author = info.basic_info.author;
+        if (info.basic_info?.duration && info.basic_info.duration > 5) {
+          durationSec = info.basic_info.duration;
+        }
+      } catch {
+        // Keep fallback
+      }
+    }
+
+    if (durationSec <= 0) durationSec = 300;
+    return { title, author, thumbnailUrl, durationSec, heatmap, chapters, transcript };
+  }
+
+  async function downloadYouTubeClipRawSlice(
+    videoId: string,
+    startSec: number,
+    endSec: number,
+    clipId: string,
+    signal?: AbortSignal
+  ): Promise<{ rawPath: string | null; videoOnly: boolean; lastError?: string }> {
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const cookieArgs = buildAutoClipYtDlpCookieArgs();
+    const sectionExpr = `*${Math.max(0, startSec).toFixed(2)}-${Math.max(startSec + 4, endSec).toFixed(2)}`;
+    const prefixBase = `autoclip-raw-${clipId}-${Date.now()}`;
+    const outTemplate = path.join(WORK_DIR, `${prefixBase}.%(ext)s`);
+    let lastError = 'YouTube blocked direct stream download on this VPS IP.';
+
+    const cleanupPrefix = () => {
+      try {
+        for (const name of fs.readdirSync(WORK_DIR)) {
+          if (name.startsWith(`${prefixBase}.`)) {
+            safeUnlinkQuiet(path.join(WORK_DIR, name));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const findDownloaded = (): string | null => {
+      try {
+        const match = fs
+          .readdirSync(WORK_DIR)
+          .find((name) => name.startsWith(`${prefixBase}.`) && !name.endsWith('.part'));
+        if (!match) return null;
+        const full = path.join(WORK_DIR, match);
+        if (fs.existsSync(full) && fs.statSync(full).size > 20_000) return full;
+      } catch {
+        // ignore
+      }
+      return null;
+    };
+
+    const formatTries: Array<{ format: string; videoOnly: boolean }> = [
+      {
+        format: 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
+        videoOnly: false,
+      },
+      {
+        format: 'bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]',
+        videoOnly: true,
+      },
+    ];
+
+    for (const attempt of formatTries) {
+      if (signal?.aborted) return { rawPath: null, videoOnly: false, lastError: 'Cancelled' };
+      for (const bin of getAutoClipYtDlpCandidates()) {
+        if (signal?.aborted) return { rawPath: null, videoOnly: false, lastError: 'Cancelled' };
+        cleanupPrefix();
+        const args = [
+          '--js-runtimes',
+          'node',
+          '--force-ipv4',
+          '--no-playlist',
+          '--no-warnings',
+          '--no-part',
+          '--cache-dir',
+          YT_CACHE_DIR,
+          '--ffmpeg-location',
+          FFMPEG_BIN,
+          '--merge-output-format',
+          'mp4',
+          ...cookieArgs,
+          '-f',
+          attempt.format,
+          '--download-sections',
+          sectionExpr,
+          '-o',
+          outTemplate,
+          watchUrl,
+        ];
+        const res = await execYtDlpCommand(bin, args, 120_000, signal);
+        const found = findDownloaded();
+        if (found) {
+          return { rawPath: found, videoOnly: attempt.videoOnly };
+        }
+        if (res?.stderr) {
+          const reason = classifyPlayerFailureReason({ stderr: res.stderr });
+          if (reason) lastError = reason;
+        }
+      }
+    }
+
+    // Fallback: Innertube direct progressive format + FFmpeg HTTP seek slice
+    try {
+      const { ClientType, Log } = await import('youtubei.js');
+      Log.setLevel(Log.Level.NONE);
+      for (const clientType of [ClientType.IOS, ClientType.ANDROID, ClientType.WEB, ClientType.MWEB]) {
+        if (signal?.aborted) break;
+        try {
+          const yt = await Innertube.create({
+            client_type: clientType,
+            retrieve_player: clientType === ClientType.WEB || clientType === ClientType.MWEB,
+            enable_session_cache: false,
+          });
+          const info = await yt.getInfo(videoId);
+          const fmts = [
+            ...(info.streaming_data?.formats ?? []),
+            ...(info.streaming_data?.adaptive_formats ?? []),
+          ];
+          const bestProgressive = fmts.find((f) => f.has_video && f.has_audio && f.url);
+          let directUrl = bestProgressive?.url;
+          if (!directUrl && bestProgressive && yt.session.player) {
+            directUrl = await bestProgressive.decipher(yt.session.player);
+          }
+          if (directUrl) {
+            const directOut = path.join(WORK_DIR, `${prefixBase}.mp4`);
+            await execFileAsync(
+              'ffmpeg',
+              [
+                '-y',
+                '-threads',
+                String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+                '-ss',
+                Math.max(0, startSec).toFixed(2),
+                '-t',
+                Math.max(4, endSec - startSec).toFixed(2),
+                '-i',
+                directUrl,
+                '-c',
+                'copy',
+                '-movflags',
+                '+faststart',
+                directOut,
+              ],
+              { timeout: 90_000, signal }
+            );
+            if (fs.existsSync(directOut) && fs.statSync(directOut).size > 20_000) {
+              return { rawPath: directOut, videoOnly: false };
+            }
+          }
+        } catch {
+          // Try next client
+        }
+      }
+    } catch {
+      // Ignore fallback failure
+    }
+
+    return { rawPath: null, videoOnly: false, lastError };
+  }
+
+  async function remuxYouTubeAudioIntoAutoClip(
+    clip: AutoClipItem,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; error?: string; clip?: AutoClipItem }> {
+    if (!clip.fileName) {
+      return { ok: false, error: 'Clip video file is not available yet.' };
+    }
+    const videoPath = path.join(MEDIA_DIR, clip.fileName);
+    if (!fs.existsSync(videoPath)) {
+      return { ok: false, error: 'Clip video file expired or was removed.' };
+    }
+
+    const dur = Math.max(4, clip.endSec - clip.startSec);
+    const ytAudioPath = await extractYouTubeAudioSlice(clip.youtubeId, clip.startSec, dur, signal);
+    if (!ytAudioPath || !fs.existsSync(ytAudioPath)) {
+      const msg =
+        'YouTube blocked audio extraction on this VPS IP. Connect YouTube Cookies/OAuth in Audio Sync settings and click Sync Audio again.';
+      autoClipStore.updateClip(clip.id, { audioSyncError: msg });
+      return { ok: false, error: msg };
+    }
+
+    const tempMuxPath = path.join(MEDIA_DIR, `autoclip-mux-${clip.id}-${Date.now()}.mp4`);
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+          '-i',
+          videoPath,
+          '-i',
+          ytAudioPath,
+          '-map',
+          '0:v:0',
+          '-map',
+          '1:a:0',
+          '-c:v',
+          'copy',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-shortest',
+          '-movflags',
+          '+faststart',
+          tempMuxPath,
+        ],
+        { timeout: 60_000, signal }
+      );
+      if (!fs.existsSync(tempMuxPath) || fs.statSync(tempMuxPath).size < 10_000) {
+        safeUnlinkQuiet(tempMuxPath);
+        return { ok: false, error: 'FFmpeg could not remux YouTube audio into clip.' };
+      }
+      fs.renameSync(tempMuxPath, videoPath);
+      mediaFileRegistry.set(clip.fileName, videoPath);
+      mediaFileRegistry.set(clip.id, videoPath);
+      const st = fs.statSync(videoPath);
+      const updated = autoClipStore.updateClip(clip.id, {
+        hasAudio: true,
+        audioSyncError: undefined,
+        fileSizeBytes: st.size,
+      });
+      return { ok: true, clip: updated ?? clip };
+    } catch (err) {
+      safeUnlinkQuiet(tempMuxPath);
+      const msg = extractCleanErrorMessage(err);
+      autoClipStore.updateClip(clip.id, { audioSyncError: msg });
+      return { ok: false, error: msg };
+    }
+  }
+
+  async function processAutoClipBatchJob(jobId: string): Promise<void> {
+    const job = autoClipStore.getJob(jobId);
+    if (!job || job.status === 'cancelled') return;
+
+    const controller = new AbortController();
+    activeAutoClipControllers.set(jobId, controller);
+    const { signal } = controller;
+
+    try {
+      autoClipStore.updateJob(jobId, {
+        status: 'analyzing',
+        statusMessage: 'Scanning YouTube heatmap, chapters, and speech hooks ($0)...',
+      });
+
+      const meta = await probeYouTubeAutoClipMetadata(job.youtubeId, signal);
+      if (signal.aborted) {
+        autoClipStore.updateJob(jobId, { status: 'cancelled', statusMessage: 'Cancelled by user.' });
+        return;
+      }
+
+      const { segments, detectionSummary } = pickAutoClipSegments({
+        totalDurationSec: meta.durationSec,
+        clipCount: job.clipCount,
+        targetDurationSec: job.targetClipDurationSec,
+        selectionMode: job.selectionMode,
+        manualSegments: job.manualSegments,
+        heatmap: meta.heatmap,
+        chapters: meta.chapters,
+        transcript: meta.transcript,
+        sourceTitle: meta.title,
+      });
+
+      const now = Date.now();
+      const plannedClips: AutoClipItem[] = segments.map((seg, idx) => ({
+        id: `ac-${crypto.randomBytes(5).toString('hex')}`,
+        jobId,
+        userId: job.userId,
+        index: idx + 1,
+        title: seg.title,
+        youtubeId: job.youtubeId,
+        sourceUrl: job.youtubeUrl || job.sourceUrl || `https://www.youtube.com/watch?v=${job.youtubeId}`,
+        sourceTitle: meta.title,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        durationSec: seg.durationSec,
+        aspect: job.aspect,
+        fitMode: job.fitMode,
+        signal: seg.signal,
+        signalLabel: seg.signalLabel,
+        score: seg.score,
+        status: 'queued',
+        progressPct: 0,
+        hasAudio: false,
+        thumbnailUrl: meta.thumbnailUrl,
+        createdAt: now,
+        expiresAt: now + AUTO_CLIP_RETENTION_MS,
+      }));
+
+      autoClipStore.updateJob(jobId, {
+        sourceTitle: meta.title,
+        sourceAuthor: meta.author,
+        sourceThumbnailUrl: meta.thumbnailUrl,
+        thumbnailUrl: meta.thumbnailUrl,
+        sourceDurationSec: meta.durationSec,
+        detectionSummary,
+        status: 'processing',
+        completedClips: 0,
+        failedClips: 0,
+        clips: plannedClips,
+        statusMessage: `Found ${plannedClips.length} highlights. Rendering clip 1 of ${plannedClips.length} on VPS...`,
+      });
+
+      let completedCount = 0;
+      let failedCount = 0;
+
+      for (let i = 0; i < plannedClips.length; i += 1) {
+        if (signal.aborted) break;
+        const clip = plannedClips[i];
+        autoClipStore.updateClip(clip.id, { status: 'processing', error: undefined });
+        autoClipStore.updateJob(jobId, {
+          statusMessage: `Rendering clip ${i + 1} of ${plannedClips.length} (${clip.title})...`,
+        });
+
+        let rawPath: string | null = null;
+        try {
+          const dl = await downloadYouTubeClipRawSlice(
+            job.youtubeId,
+            clip.startSec,
+            clip.endSec,
+            clip.id,
+            signal
+          );
+          rawPath = dl.rawPath;
+
+          if (!rawPath) {
+            failedCount += 1;
+            autoClipStore.updateClip(clip.id, {
+              status: 'failed',
+              error:
+                dl.lastError ||
+                'YouTube blocked direct VPS stream download. Add YouTube Cookies/Proxy in Audio Sync settings and retry.',
+            });
+            autoClipStore.updateJob(jobId, { failedClips: failedCount });
+            continue;
+          }
+
+          // If downloaded video-only, attempt immediate YouTube audio slice so clip has sound out of the box
+          let extraAudioPath: string | null = null;
+          let rawHasAudio = !dl.videoOnly && (await probeHasAudio(rawPath));
+          if (!rawHasAudio && !signal.aborted) {
+            try {
+              extraAudioPath = await extractYouTubeAudioSlice(
+                job.youtubeId,
+                clip.startSec,
+                Math.max(4, clip.endSec - clip.startSec),
+                signal
+              );
+            } catch {
+              extraAudioPath = null;
+            }
+          }
+
+          const outFileName = `autoclip-${clip.id}.mp4`;
+          const outMp4Path = path.join(MEDIA_DIR, outFileName);
+          const filterSpec = buildAutoClipFfmpegFilter(clip.aspect, clip.fitMode);
+          const clipDur = Math.max(4, clip.endSec - clip.startSec);
+
+          const ffmpegArgs: string[] = [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-i',
+            rawPath,
+          ];
+          if (extraAudioPath && fs.existsSync(extraAudioPath)) {
+            ffmpegArgs.push('-i', extraAudioPath);
+          }
+          ffmpegArgs.push(
+            '-t',
+            clipDur.toFixed(2),
+            '-filter_complex',
+            filterSpec.filterComplex,
+            '-map',
+            filterSpec.outputMap
+          );
+          if (extraAudioPath && fs.existsSync(extraAudioPath)) {
+            ffmpegArgs.push('-map', '1:a:0', '-c:a', 'aac', '-b:a', '128k', '-shortest');
+          } else {
+            ffmpegArgs.push('-map', '0:a?', '-c:a', 'aac', '-b:a', '128k');
+          }
+          ffmpegArgs.push(
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '23',
+            '-pix_fmt',
+            'yuv420p',
+            '-movflags',
+            '+faststart',
+            outMp4Path
+          );
+
+          await execFileAsync('ffmpeg', ffmpegArgs, { timeout: 150_000, signal });
+
+          if (!fs.existsSync(outMp4Path) || fs.statSync(outMp4Path).size < 10_000) {
+            throw new Error('Rendered clip file was empty.');
+          }
+
+          mediaFileRegistry.set(outFileName, outMp4Path);
+          mediaFileRegistry.set(clip.id, outMp4Path);
+
+          const hasAudio = await probeHasAudio(outMp4Path);
+          const actualDur = await probeDuration(outMp4Path, clip.durationSec);
+          const posterUrl = (await generatePosterFrame(outMp4Path, `autoclip-${clip.id}`)) || meta.thumbnailUrl;
+          const fileSizeBytes = fs.statSync(outMp4Path).size;
+
+          completedCount += 1;
+          autoClipStore.updateClip(clip.id, {
+            status: 'ready',
+            fileName: outFileName,
+            streamUrl: `/api/media/${outFileName}`,
+            thumbnailUrl: posterUrl,
+            durationSec: Math.round(actualDur * 10) / 10,
+            hasAudio,
+            audioSyncError: hasAudio
+              ? undefined
+              : 'Audio stream was restricted during batch render. Click Sync Audio to attach YouTube sound.',
+            fileSizeBytes,
+          });
+          autoClipStore.updateJob(jobId, { completedClips: completedCount });
+        } catch (err) {
+          if (signal.aborted) break;
+          failedCount += 1;
+          autoClipStore.updateClip(clip.id, {
+            status: 'failed',
+            error: extractCleanErrorMessage(err),
+          });
+          autoClipStore.updateJob(jobId, { failedClips: failedCount });
+        } finally {
+          if (rawPath) safeUnlinkQuiet(rawPath);
+        }
+      }
+
+      if (signal.aborted) {
+        for (const c of autoClipStore.getJob(jobId)?.clips ?? []) {
+          if (c.status === 'queued' || c.status === 'processing') {
+            autoClipStore.updateClip(c.id, { status: 'failed', error: 'Cancelled by user.' });
+          }
+        }
+        autoClipStore.updateJob(jobId, {
+          status: completedCount > 0 ? 'partial' : 'cancelled',
+          statusMessage:
+            completedCount > 0
+              ? `Cancelled after finishing ${completedCount} clip${completedCount === 1 ? '' : 's'}.`
+              : 'Cancelled by user.',
+        });
+      } else if (completedCount === plannedClips.length) {
+        autoClipStore.updateJob(jobId, {
+          status: 'completed',
+          statusMessage: `All ${completedCount} clips exported and ready in My Clips.`,
+        });
+      } else if (completedCount > 0) {
+        autoClipStore.updateJob(jobId, {
+          status: 'partial',
+          statusMessage: `${completedCount} of ${plannedClips.length} clips ready (${failedCount} failed).`,
+        });
+      } else {
+        autoClipStore.updateJob(jobId, {
+          status: 'failed',
+          statusMessage:
+            'YouTube blocked automated VPS download for this video. Connect YouTube Cookies/Proxy or use Manual Record.',
+          error: 'All clips failed to download from YouTube on this VPS.',
+        });
+      }
+    } catch (err) {
+      autoClipStore.updateJob(jobId, {
+        status: 'failed',
+        statusMessage: 'Auto-clipper batch encountered an error.',
+        error: extractCleanErrorMessage(err),
+      });
+    } finally {
+      activeAutoClipControllers.delete(jobId);
+    }
+  }
+
+  app.get('/api/autoclips', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.json({
+        jobs: [],
+        clips: [],
+        summary: { total: 0, ready: 0, processing: 0, needsAudioSync: 0 },
+        authStatus: getYouTubeAuthStatus(),
+      });
+      return;
+    }
+
+    autoClipStore.pruneExpired(Date.now(), MEDIA_DIR);
+    const jobs = autoClipStore.listJobsForUser(ownerId);
+    const clips = autoClipStore.listClipsForUser(ownerId);
+    const ready = clips.filter((c) => c.status === 'ready').length;
+    const processing = clips.filter((c) => c.status === 'queued' || c.status === 'processing').length;
+    const needsAudioSync = clips.filter((c) => c.status === 'ready' && !c.hasAudio).length;
+
+    res.json({
+      jobs,
+      clips,
+      summary: { total: clips.length, ready, processing, needsAudioSync },
+      authStatus: getYouTubeAuthStatus(),
+    });
+  });
+
+  app.post('/api/autoclips/jobs', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Sign in to start a VPS Auto-Clipper batch.' });
+      return;
+    }
+
+    const rawUrl = String(req.body?.youtubeUrl ?? req.body?.url ?? '').trim();
+    const youtubeId = extractYouTubeId(rawUrl);
+    if (!youtubeId) {
+      res.status(400).json({ error: 'Enter a valid YouTube link (youtube.com/watch?v=... or youtu.be/...).' });
+      return;
+    }
+
+    const rawCount = Number(req.body?.clipCount ?? 5);
+    const clipCount = Math.max(1, Math.min(10, Number.isFinite(rawCount) ? Math.round(rawCount) : 5));
+
+    const rawDur = Number(req.body?.targetClipDurationSec ?? 35);
+    const targetClipDurationSec = Math.max(15, Math.min(90, Number.isFinite(rawDur) ? Math.round(rawDur) : 35));
+
+    const allowedAspects: AutoClipAspect[] = ['9:16', '4:5', '1:1', '16:9'];
+    const aspect: AutoClipAspect = allowedAspects.includes(req.body?.aspect) ? req.body.aspect : '9:16';
+
+    const fitMode: AutoClipFitMode =
+      req.body?.fitMode === 'crop' || req.body?.fitMode === 'cover' ? 'crop' : 'blur';
+    const selectionMode: AutoClipSelectionMode = req.body?.selectionMode === 'manual' ? 'manual' : 'auto';
+
+    let manualSegments: AutoClipManualSegmentInput[] | undefined;
+    if (selectionMode === 'manual' && Array.isArray(req.body?.manualSegments)) {
+      const parsedSegments: AutoClipManualSegmentInput[] = req.body.manualSegments
+        .slice(0, 10)
+        .map((m: Record<string, unknown>, idx: number) => ({
+          startSec: Math.max(0, Number(m?.startSec) || 0),
+          endSec: Math.max(5, Number(m?.endSec) || 35),
+          label: typeof m?.label === 'string' && m.label.trim() ? m.label.trim().slice(0, 64) : `Clip #${idx + 1}`,
+        }))
+        .filter((m: AutoClipManualSegmentInput) => m.endSec > m.startSec + 2);
+      if (parsedSegments.length === 0) {
+        res.status(400).json({ error: 'Add at least one valid timestamp range (End must be greater than Start).' });
+        return;
+      }
+      manualSegments = parsedSegments;
+    }
+
+    // Prevent one user from flooding VPS with > 2 concurrent active batches
+    const userActiveJobs = autoClipStore
+      .listJobsForUser(ownerId)
+      .filter((j) => j.status === 'queued' || j.status === 'analyzing' || j.status === 'processing');
+    if (userActiveJobs.length >= 2) {
+      res.status(429).json({
+        error: 'You already have 2 active Auto-Clipper batches running. Wait for one to finish or cancel it first.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const jobId = `acjob-${crypto.randomBytes(6).toString('hex')}`;
+    const thumb = `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`;
+    const resolvedCount = selectionMode === 'manual' && manualSegments ? manualSegments.length : clipCount;
+    const newJob: AutoClipBatchJob = {
+      id: jobId,
+      userId: ownerId,
+      youtubeId,
+      youtubeUrl: rawUrl,
+      sourceUrl: rawUrl,
+      sourceTitle: `YouTube Video (${youtubeId})`,
+      sourceThumbnailUrl: thumb,
+      thumbnailUrl: thumb,
+      clipCount: resolvedCount,
+      requestedCount: resolvedCount,
+      targetClipDurationSec,
+      aspect,
+      fitMode,
+      selectionMode,
+      manualSegments,
+      status: 'queued',
+      progressPct: 0,
+      statusMessage: 'Queued on VPS worker (0% AI cost)...',
+      completedClips: 0,
+      failedClips: 0,
+      clips: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    autoClipStore.createJob(newJob);
+
+    void autoClipQueue
+      .enqueueWithId(jobId, () => processAutoClipBatchJob(jobId), {
+        onAbort: () => {
+          activeAutoClipControllers.get(jobId)?.abort();
+        },
+      })
+      .catch((err: unknown) => {
+        console.error('[AutoClipper] Queue error:', err);
+      });
+
+    res.status(201).json({ job: newJob });
+  });
+
+  app.post('/api/autoclips/jobs/:jobId/cancel', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    const job = autoClipStore.getJob(req.params.jobId);
+    if (!ownerId || !job || job.userId !== ownerId) {
+      res.status(404).json({ error: 'Batch job not found.' });
+      return;
+    }
+    const controller = activeAutoClipControllers.get(job.id);
+    if (controller) {
+      controller.abort();
+    } else if (job.status === 'queued') {
+      autoClipStore.updateJob(job.id, { status: 'cancelled', statusMessage: 'Cancelled before processing.' });
+    }
+    res.json({ ok: true, job: autoClipStore.getJob(job.id) });
+  });
+
+  app.delete('/api/autoclips/jobs/:jobId', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const controller = activeAutoClipControllers.get(req.params.jobId);
+    if (controller) controller.abort();
+    const removed = autoClipStore.deleteJob(req.params.jobId, ownerId, MEDIA_DIR);
+    if (!removed) {
+      res.status(404).json({ error: 'Batch job not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/autoclips/clips/:clipId', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const removed = autoClipStore.deleteClip(req.params.clipId, ownerId, MEDIA_DIR);
+    if (!removed) {
+      res.status(404).json({ error: 'Clip not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/autoclips/clips/:clipId/sync-audio', async (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    const found = autoClipStore.findClip(req.params.clipId);
+    if (!ownerId || !found || found.job.userId !== ownerId) {
+      res.status(404).json({ error: 'Clip not found.' });
+      return;
+    }
+    const result = await remuxYouTubeAudioIntoAutoClip(found.clip);
+    if (!result.ok) {
+      res.status(502).json({ error: result.error || 'Could not sync YouTube audio.' });
+      return;
+    }
+    res.json({ ok: true, clip: result.clip });
+  });
+
+  app.post('/api/autoclips/jobs/:jobId/sync-all-audio', async (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    const job = autoClipStore.getJob(req.params.jobId);
+    if (!ownerId || !job || job.userId !== ownerId) {
+      res.status(404).json({ error: 'Batch job not found.' });
+      return;
+    }
+    const targets = job.clips.filter((c) => c.status === 'ready' && !c.hasAudio);
+    let synced = 0;
+    let failed = 0;
+    for (const clip of targets) {
+      const r = await remuxYouTubeAudioIntoAutoClip(clip);
+      if (r.ok) synced += 1;
+      else failed += 1;
+    }
+    res.json({ ok: true, synced, failed, job: autoClipStore.getJob(job.id) });
   });
 
   if (process.env.NODE_ENV === 'production') {

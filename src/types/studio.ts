@@ -726,4 +726,113 @@ export interface AdminOverviewData {
   recentVisitors: AdminVisitorEntry[];
 }
 
+// ============================================================================
+// VPS Zero-Cost YouTube Auto-Clipper & "My Clips" Library
+// ============================================================================
 
+export type AutoClipAspect = '9:16' | '4:5' | '1:1' | '16:9';
+export type AutoClipFitMode = 'blur' | 'crop' | 'cover';
+export type AutoClipSelectionMode = 'auto' | 'manual';
+export type AutoClipHighlightSignal =
+  | 'heatmap'
+  | 'transcript'
+  | 'chapters'
+  | 'audio-energy'
+  | 'manual'
+  | 'distributed';
+
+export type AutoClipItemStatus =
+  | 'queued'
+  | 'processing'
+  | 'ready'
+  | 'failed';
+
+export interface AutoClipManualSegmentInput {
+  startSec: number;
+  endSec: number;
+  label?: string;
+}
+
+export interface AutoClipItem {
+  id: string;
+  jobId: string;
+  userId: string;
+  index: number; // 1-based clip number inside batch
+  title: string;
+  sourceTitle: string;
+  youtubeId: string;
+  sourceUrl?: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  aspect: AutoClipAspect;
+  fitMode: AutoClipFitMode;
+  signal: AutoClipHighlightSignal;
+  signalLabel: string;
+  score?: number;
+  status: AutoClipItemStatus;
+  progressPct?: number;
+  error?: string | null;
+  fileName?: string | null;
+  streamUrl?: string | null;
+  thumbnailUrl?: string | null;
+  fileSizeBytes?: number;
+  hasAudio: boolean;
+  audioSyncError?: string | null;
+  syncingAudio?: boolean;
+  createdAt: number;
+  completedAt?: number | null;
+  expiresAt: number;
+}
+
+export type AutoClipBatchStatus =
+  | 'queued'
+  | 'analyzing'
+  | 'processing'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export interface AutoClipBatchJob {
+  id: string;
+  userId: string;
+  youtubeId: string;
+  youtubeUrl?: string;
+  sourceUrl?: string;
+  sourceTitle: string;
+  sourceAuthor?: string;
+  sourceDurationSec?: number;
+  sourceThumbnailUrl?: string;
+  thumbnailUrl?: string;
+  selectionMode: AutoClipSelectionMode;
+  manualSegments?: AutoClipManualSegmentInput[];
+  detectionSummary?: string;
+  clipCount: number;
+  requestedCount?: number;
+  completedClips: number;
+  failedClips: number;
+  targetClipDurationSec: number;
+  aspect: AutoClipAspect;
+  fitMode: AutoClipFitMode;
+  status: AutoClipBatchStatus;
+  progressPct?: number;
+  statusMessage: string;
+  error?: string | null;
+  createdAt: number;
+  updatedAt: number;
+  clips: AutoClipItem[];
+}
+
+export interface AutoClipCreateRequest {
+  youtubeUrl: string;
+  url?: string;
+  clipCount: number; // 1..10
+  targetClipDurationSec: number; // 15..90
+  aspect: AutoClipAspect;
+  fitMode: AutoClipFitMode;
+  selectionMode: AutoClipSelectionMode;
+  manualSegments?: AutoClipManualSegmentInput[];
+}
+
+export type DesktopEditorLayoutMode = 'pro-split' | 'classic-stack';

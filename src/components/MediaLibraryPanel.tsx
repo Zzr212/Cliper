@@ -1,5 +1,6 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
+  ExternalLink,
   Film,
   Image as ImageIcon,
   Layers,
@@ -8,14 +9,16 @@ import {
   Maximize2,
   PictureInPicture2,
   Plus,
+  RefreshCw,
   RotateCcw,
+  Scissors,
   Trash2,
   Unlock,
   Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { OverlayMediaClip, ProjectMediaAsset } from '../types/studio';
+import type { AutoClipItem, OverlayMediaClip, ProjectMediaAsset } from '../types/studio';
 import {
   computeInitialOverlayBox,
   formatAspectRatioLabel,
@@ -41,6 +44,13 @@ interface MediaLibraryPanelProps {
   onUpdateOverlay: (id: string, patch: Partial<OverlayMediaClip>) => void;
   onDeleteOverlay: (id: string) => void;
   onRemoveAsset: (assetId: string) => void;
+  autoClips?: AutoClipItem[];
+  autoClipsLoading?: boolean;
+  onRefreshAutoClips?: () => void;
+  onInsertAutoClipAsBroll?: (clip: AutoClipItem) => void;
+  onOpenAutoClipAsMain?: (clip: AutoClipItem) => void;
+  onSyncAutoClipAudio?: (clipId: string) => Promise<{ ok: boolean; error?: string }>;
+  onOpenMyClipsPage?: () => void;
 }
 
 const ACCEPTED_MEDIA =
@@ -60,8 +70,18 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
   onUpdateOverlay,
   onDeleteOverlay,
   onRemoveAsset,
+  autoClips = [],
+  autoClipsLoading = false,
+  onRefreshAutoClips,
+  onInsertAutoClipAsBroll,
+  onOpenAutoClipAsMain,
+  onSyncAutoClipAudio,
+  onOpenMyClipsPage,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [activeSubTab, setActiveSubTab] = useState<'project' | 'my-clips'>('project');
+  const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
+  const readyAutoClips = autoClips.filter((c) => c.status === 'ready' && Boolean(c.streamUrl));
   const activeOverlay =
     overlayClips.find((c) => c.id === selectedOverlayId) ?? overlayClips[0] ?? null;
   const activeHeightPct = activeOverlay ? resolveOverlayHeightPct(activeOverlay, stageRatio) : 30;
@@ -78,8 +98,196 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
     }
   };
 
+  const handleSyncClick = async (clipId: string) => {
+    if (!onSyncAutoClipAudio) return;
+    setSyncingIds((prev) => ({ ...prev, [clipId]: true }));
+    try {
+      await onSyncAutoClipAudio(clipId);
+    } finally {
+      setSyncingIds((prev) => ({ ...prev, [clipId]: false }));
+    }
+  };
+
   return (
     <div data-testid="media-library-panel" className="flex flex-col gap-3">
+      {/* Sub-Tab Switcher: Project Media vs My Clips */}
+      <div className="grid grid-cols-2 gap-1 rounded-xl bg-black/[0.05] p-1">
+        <button
+          type="button"
+          data-testid="media-subtab-project"
+          onClick={() => setActiveSubTab('project')}
+          className={`h-8 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+            activeSubTab === 'project'
+              ? 'bg-white text-[#1D1D1F] shadow-xs'
+              : 'text-[#6E6E73] hover:text-[#1D1D1F]'
+          }`}
+        >
+          Project Media ({assets.length})
+        </button>
+        <button
+          type="button"
+          data-testid="media-subtab-myclips"
+          onClick={() => {
+            setActiveSubTab('my-clips');
+            onRefreshAutoClips?.();
+          }}
+          className={`h-8 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+            activeSubTab === 'my-clips'
+              ? 'bg-white text-[#1D1D1F] shadow-xs'
+              : 'text-[#6E6E73] hover:text-[#1D1D1F]'
+          }`}
+        >
+          My Clips {readyAutoClips.length > 0 ? `(${readyAutoClips.length})` : ''}
+        </button>
+      </div>
+
+      {activeSubTab === 'my-clips' && (
+        <div data-testid="media-myclips-view" className="flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2 rounded-2xl border border-black/[0.08] bg-white p-3">
+            <div className="min-w-0">
+              <h3 className="font-ui text-xs font-bold text-[#1D1D1F]">My Clips Library</h3>
+              <p className="text-[11px] text-[#6E6E73]">
+                VPS auto-generated clips ready to insert as B-roll or open in Studio.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onRefreshAutoClips && (
+                <button
+                  type="button"
+                  onClick={onRefreshAutoClips}
+                  disabled={autoClipsLoading}
+                  title="Refresh My Clips"
+                  className="h-8 w-8 rounded-lg border border-black/[0.08] bg-[#F5F5F7] hover:bg-black/[0.06] flex items-center justify-center text-[#1D1D1F] cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${autoClipsLoading ? 'animate-spin' : ''}`} />
+                </button>
+              )}
+              {onOpenMyClipsPage && (
+                <button
+                  type="button"
+                  onClick={onOpenMyClipsPage}
+                  data-testid="media-open-myclips-page-btn"
+                  className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#0071E3] px-2.5 text-[11px] font-semibold text-white hover:bg-[#0077ED] cursor-pointer"
+                >
+                  <span>Manage</span>
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {autoClips.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-black/[0.12] bg-white/70 px-4 py-8 text-center">
+              <Film className="mx-auto h-6 w-6 text-[#0071E3]/70 mb-2" />
+              <p className="text-xs font-semibold text-[#1D1D1F]">No VPS clips yet</p>
+              <p className="mt-1 text-[11px] text-[#6E6E73]">
+                Start a zero-cost YouTube Auto-Clipper batch to generate up to 10 clips automatically.
+              </p>
+              {onOpenMyClipsPage && (
+                <button
+                  type="button"
+                  onClick={onOpenMyClipsPage}
+                  className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#1D1D1F] px-3 text-[11px] font-semibold text-white hover:bg-black/85 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Open My Clips</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2">
+              {autoClips.map((clip) => {
+                const isReady = clip.status === 'ready' && Boolean(clip.streamUrl);
+                const isSyncing = Boolean(syncingIds[clip.id]);
+                return (
+                  <div
+                    key={clip.id}
+                    className="flex flex-col gap-2 rounded-2xl border border-black/[0.08] bg-white p-2.5"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <div className="relative h-12 w-16 shrink-0 overflow-hidden rounded-lg bg-[#111214] flex items-center justify-center">
+                        {clip.thumbnailUrl ? (
+                          <img
+                            src={clip.thumbnailUrl}
+                            alt={clip.title}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <Film className="h-4 w-4 text-white/60" />
+                        )}
+                        <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 text-[9px] font-mono-tabular text-white">
+                          {Math.round(clip.durationSec)}s
+                        </span>
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-semibold text-[#1D1D1F]">
+                          #{clip.index} · {clip.title}
+                        </p>
+                        <p className="text-[10.5px] text-[#6E6E73] font-mono-tabular">
+                          {formatTimecode(clip.startSec, false)}–{formatTimecode(clip.endSec, false)} ·{' '}
+                          {clip.aspect} · {clip.signalLabel}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isReady ? (
+                        <>
+                          {onInsertAutoClipAsBroll && (
+                            <button
+                              type="button"
+                              onClick={() => onInsertAutoClipAsBroll(clip)}
+                              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg bg-[#0071E3] px-2 text-[11px] font-semibold text-white hover:bg-[#0077ED] cursor-pointer"
+                            >
+                              <Plus className="h-3 w-3" />
+                              <span>Add as B-Roll</span>
+                            </button>
+                          )}
+                          {onOpenAutoClipAsMain && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenAutoClipAsMain(clip)}
+                              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-lg border border-black/[0.1] bg-[#F5F5F7] px-2 text-[11px] font-semibold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
+                            >
+                              <Scissors className="h-3 w-3" />
+                              <span>Open as Main</span>
+                            </button>
+                          )}
+                          {!clip.hasAudio && onSyncAutoClipAudio && (
+                            <button
+                              type="button"
+                              disabled={isSyncing}
+                              onClick={() => handleSyncClick(clip.id)}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-50 px-2 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
+                            >
+                              {isSyncing ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Volume2 className="h-3 w-3" />
+                              )}
+                              <span>Sync Audio</span>
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <span className="text-[11px] text-[#6E6E73]">
+                          {clip.status === 'processing' || clip.status === 'queued'
+                            ? 'Processing on VPS...'
+                            : clip.error || 'Clip unavailable'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeSubTab === 'project' && (
+        <>
       {/* Header + Upload CTA */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.08] bg-white p-3">
         <div>
@@ -492,6 +700,8 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
             )}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

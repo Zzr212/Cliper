@@ -111,12 +111,12 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
   return (
     <div data-testid="captions-hub-panel" className="flex flex-col gap-2.5 sm:gap-3">
       {/* Dedicated Secondary Sub-Navigation Bar for all Captions & Voice Over tools */}
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-2">
         <div
           role="tablist"
           aria-label="Caption settings navigation"
           data-testid="captions-subnav"
-          className="grid w-full grid-cols-5 items-center gap-0.5 rounded-2xl border border-black/[0.08] bg-white p-1 sm:flex sm:flex-1 sm:gap-1"
+          className="grid w-full grid-cols-5 items-center gap-1 rounded-2xl border border-black/[0.08] bg-white p-1"
         >
           {SUB_TABS.map(({ id, label, mobileLabel, Icon }) => {
             const active = subTab === id;
@@ -126,17 +126,17 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
+                title={label}
                 data-testid={`captions-subtab-${id}`}
                 onClick={() => onChangeSubTab(id)}
-                className={`flex h-8 min-w-0 sm:flex-1 items-center justify-center gap-1 sm:gap-1.5 rounded-xl px-1 sm:px-2.5 text-[10.5px] sm:text-[11.5px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                className={`flex h-8 min-w-0 items-center justify-center gap-1 rounded-xl px-1.5 text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
                   active
                     ? 'bg-[#1D1D1F] text-white shadow-xs'
                     : 'text-[#6E6E73] hover:bg-black/[0.04] hover:text-[#1D1D1F]'
                 }`}
               >
-                <Icon className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" />
-                <span className="truncate sm:hidden">{mobileLabel}</span>
-                <span className="hidden sm:inline">{label}</span>
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{mobileLabel}</span>
                 {id === 'transcript' && segments.length > 0 && (
                   <span
                     className={`font-mono-tabular text-[10px] ${

@@ -8,6 +8,7 @@ interface PlayerFramePickerProps {
   onSelectPlatform: (platform: ExportPlatform) => void;
   fitMode?: VideoFitMode;
   onChangeFitMode?: (fitMode: VideoFitMode) => void;
+  inline?: boolean;
 }
 
 /**
@@ -87,6 +88,7 @@ export const PlayerFramePicker: React.FC<PlayerFramePickerProps> = ({
   onSelectPlatform,
   fitMode = 'cover',
   onChangeFitMode,
+  inline = false,
 }) => {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -116,7 +118,11 @@ export const PlayerFramePicker: React.FC<PlayerFramePickerProps> = ({
   return (
     <div
       ref={rootRef}
-      className="absolute left-1/2 top-2 z-30 -translate-x-1/2 sm:top-3"
+      className={
+        inline
+          ? 'relative z-30 flex items-center'
+          : 'absolute left-1/2 top-2 z-30 -translate-x-1/2 sm:top-3'
+      }
     >
       <div className="relative flex items-center justify-center gap-1.5">
         <button

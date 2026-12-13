@@ -7,6 +7,7 @@ import type { AuthUser } from '../types/studio';
 
 interface HomeLandingPageProps {
   onCreateClip: () => void;
+  onOpenMyClips?: () => void;
   onOpenAuth: (mode: 'login' | 'register') => void;
   authUser: AuthUser | null;
   onSignOut: () => void;
@@ -40,6 +41,7 @@ const FAQ_ITEMS = [
 
 export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
   onCreateClip,
+  onOpenMyClips,
   onOpenAuth,
   authUser,
   onSignOut,
@@ -161,6 +163,16 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
             <a href="#workflow" className="hover:text-[#1D1D1F] transition-colors">
               Workflow
             </a>
+            {onOpenMyClips && (
+              <button
+                type="button"
+                onClick={onOpenMyClips}
+                data-testid="home-nav-my-clips-btn"
+                className="hover:text-[#1D1D1F] transition-colors cursor-pointer"
+              >
+                My Clips
+              </button>
+            )}
             <a href="#faq" className="hover:text-[#1D1D1F] transition-colors">
               FAQ
             </a>
@@ -185,6 +197,7 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
         onOpenSupport={onOpenSupport}
         onOpenAdmin={onOpenAdmin}
         onCreateClip={onCreateClip}
+        onOpenMyClips={onOpenMyClips}
         onOpenTerms={() => setShowTermsModal(true)}
         onMarkMessagesRead={onMarkMessagesRead}
         variant="home"

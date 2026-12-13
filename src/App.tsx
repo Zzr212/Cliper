@@ -1,5 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Columns2,
+  Download,
+  Film,
+  Keyboard,
+  Rows2,
+  Scissors,
+  Sparkles,
+  Undo2,
+  X,
+} from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import {
   AudioLibraryPanel,
@@ -15,6 +27,7 @@ import { HomeLandingPage } from './components/HomeLandingPage';
 import { IconDockBar, type DockTab } from './components/IconDockBar';
 import { LandingScreen, type PendingAuthAction } from './components/LandingScreen';
 import { MediaLibraryPanel } from './components/MediaLibraryPanel';
+import { MyClipsPage } from './components/MyClipsPage';
 import { PlayerFramePicker } from './components/PlayerFramePicker';
 import { PlayerStage } from './components/PlayerStage';
 import { SupportModal } from './components/SupportModal';
@@ -35,10 +48,14 @@ import { DEFAULT_VIDEO_EDIT, getVideoFilterById } from './data/videoFilters';
 import type {
   AudioLibraryItem,
   AuthUser,
+  AutoClipBatchJob,
+  AutoClipCreateRequest,
+  AutoClipItem,
   CaptionOverrides,
   CaptionPosition,
   CaptionSegment,
   CaptionStylePreset,
+  DesktopEditorLayoutMode,
   ExportSettings,
   OverlayMediaClip,
   PlayerHeightMode,
@@ -97,6 +114,7 @@ type StudioPhase =
   | 'home'
   | 'auth'
   | 'admin'
+  | 'my-clips'
   | 'landing'
   | 'yt-capture'
   | 'uploading'
@@ -104,12 +122,37 @@ type StudioPhase =
   | 'studio';
 
 const GROQ_KEY_STORAGE_KEY = 'klipstudio_groq_api_key';
+const DESKTOP_LAYOUT_STORAGE_KEY = 'clipstudio_desktop_layout_mode';
+const GUEST_OWNER_STORAGE_KEY = 'clipstudio_guest_owner_id';
 
 function readStoredGroqKey(): string {
   try {
     return typeof window !== 'undefined' ? window.localStorage.getItem(GROQ_KEY_STORAGE_KEY) ?? '' : '';
   } catch {
     return '';
+  }
+}
+
+function readStoredDesktopLayout(): DesktopEditorLayoutMode {
+  try {
+    const raw =
+      typeof window !== 'undefined' ? window.localStorage.getItem(DESKTOP_LAYOUT_STORAGE_KEY) : null;
+    return raw === 'classic-stack' ? 'classic-stack' : 'pro-split';
+  } catch {
+    return 'pro-split';
+  }
+}
+
+function getOrCreateGuestOwnerId(): string {
+  try {
+    if (typeof window === 'undefined') return 'guest-server001';
+    const existing = window.localStorage.getItem(GUEST_OWNER_STORAGE_KEY);
+    if (existing && /^guest-[a-zA-Z0-9_-]{6,48}$/.test(existing)) return existing;
+    const created = `guest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem(GUEST_OWNER_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return `guest-session-${Date.now().toString(36)}`;
   }
 }
 
@@ -156,6 +199,37 @@ export default function App() {
   const [pendingAuthAction, setPendingAuthAction] = useState<PendingAuthAction | null>(null);
   const [autoOpenFilePickerSignal, setAutoOpenFilePickerSignal] = useState(0);
   const [supportOpen, setSupportOpen] = useState(false);
+
+  // My Clips (VPS Auto-Clipper) & Studio Pro Layout State
+  const [myClipsJobs, setMyClipsJobs] = useState<AutoClipBatchJob[]>([]);
+  const [myClipsItems, setMyClipsItems] = useState<AutoClipItem[]>([]);
+  const [myClipsLoading, setMyClipsLoading] = useState(false);
+  const [myClipsReturnPhase, setMyClipsReturnPhase] = useState<'home' | 'landing' | 'studio'>('home');
+  const [desktopLayoutMode, setDesktopLayoutMode] = useState<DesktopEditorLayoutMode>(() =>
+    readStoredDesktopLayout()
+  );
+  const [desktopTimelineExpanded, setDesktopTimelineExpanded] = useState(true);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const sync = () => setIsDesktopViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DESKTOP_LAYOUT_STORAGE_KEY, desktopLayoutMode);
+    } catch {
+      // Ignore storage error
+    }
+  }, [desktopLayoutMode]);
 
   const [samples, setSamples] = useState<SampleClip[]>([]);
   const [source, setSource] = useState<VideoSource | null>(null);
@@ -1092,6 +1166,232 @@ export default function App() {
     [authUser, authToken]
   );
 
+  // ── My Clips (Zero-Cost VPS YouTube Auto-Clipper) API Helpers ──
+  const buildAutoClipHeaders = useCallback(
+    (overrideToken?: string | null): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'x-clipstudio-guest': getOrCreateGuestOwnerId(),
+      };
+      const tok = overrideToken ?? authToken;
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+      return headers;
+    },
+    [authToken]
+  );
+
+  const refreshMyClips = useCallback(
+    async (overrideToken?: string | null) => {
+      setMyClipsLoading(true);
+      try {
+        const res = await fetch('/api/autoclips', {
+          headers: buildAutoClipHeaders(overrideToken),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          jobs?: AutoClipBatchJob[];
+          clips?: AutoClipItem[];
+        };
+        if (Array.isArray(data.jobs)) setMyClipsJobs(data.jobs);
+        if (Array.isArray(data.clips)) setMyClipsItems(data.clips);
+      } catch {
+        // Ignore transient network errors
+      } finally {
+        setMyClipsLoading(false);
+      }
+    },
+    [buildAutoClipHeaders]
+  );
+
+  const handleOpenMyClips = useCallback(
+    (returnTo?: 'home' | 'landing' | 'studio') => {
+      const fallbackReturn: 'home' | 'landing' | 'studio' =
+        returnTo ??
+        (studioPhase === 'studio'
+          ? 'studio'
+          : studioPhase === 'landing'
+            ? 'landing'
+            : 'home');
+      setMyClipsReturnPhase(fallbackReturn);
+      setStudioPhase('my-clips');
+      void refreshMyClips();
+    },
+    [studioPhase, refreshMyClips]
+  );
+
+  const handleStartAutoClipBatch = useCallback(
+    async (
+      request: AutoClipCreateRequest,
+      overrideToken?: string | null
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/autoclips/jobs', {
+          method: 'POST',
+          headers: buildAutoClipHeaders(overrideToken),
+          body: JSON.stringify(request),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Could not start VPS Auto-Clipper batch.' };
+        }
+        await refreshMyClips(overrideToken);
+        setMyClipsReturnPhase(studioPhase === 'studio' ? 'studio' : 'landing');
+        setStudioPhase('my-clips');
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Network error starting Auto-Clipper batch.',
+        };
+      }
+    },
+    [buildAutoClipHeaders, refreshMyClips, studioPhase]
+  );
+
+  const handleCancelAutoClipJob = useCallback(
+    async (jobId: string) => {
+      try {
+        await fetch(`/api/autoclips/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: 'POST',
+          headers: buildAutoClipHeaders(),
+        });
+        await refreshMyClips();
+      } catch {
+        // Ignore
+      }
+    },
+    [buildAutoClipHeaders, refreshMyClips]
+  );
+
+  const handleDeleteAutoClipJob = useCallback(
+    async (jobId: string) => {
+      try {
+        await fetch(`/api/autoclips/jobs/${encodeURIComponent(jobId)}`, {
+          method: 'DELETE',
+          headers: buildAutoClipHeaders(),
+        });
+        await refreshMyClips();
+      } catch {
+        // Ignore
+      }
+    },
+    [buildAutoClipHeaders, refreshMyClips]
+  );
+
+  const handleDeleteAutoClip = useCallback(
+    async (clipId: string) => {
+      try {
+        await fetch(`/api/autoclips/clips/${encodeURIComponent(clipId)}`, {
+          method: 'DELETE',
+          headers: buildAutoClipHeaders(),
+        });
+        await refreshMyClips();
+      } catch {
+        // Ignore
+      }
+    },
+    [buildAutoClipHeaders, refreshMyClips]
+  );
+
+  const handleSyncAutoClipAudio = useCallback(
+    async (clipId: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(`/api/autoclips/clips/${encodeURIComponent(clipId)}/sync-audio`, {
+          method: 'POST',
+          headers: buildAutoClipHeaders(),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        await refreshMyClips();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Could not sync YouTube audio.' };
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Sync failed.' };
+      }
+    },
+    [buildAutoClipHeaders, refreshMyClips]
+  );
+
+  const handleSyncAllJobAudio = useCallback(
+    async (jobId: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(`/api/autoclips/jobs/${encodeURIComponent(jobId)}/sync-all-audio`, {
+          method: 'POST',
+          headers: buildAutoClipHeaders(),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        await refreshMyClips();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Batch audio sync failed.' };
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Batch sync failed.' };
+      }
+    },
+    [buildAutoClipHeaders, refreshMyClips]
+  );
+
+  const handleOpenAutoClipInStudio = useCallback(
+    (clip: AutoClipItem) => {
+      if (!clip.streamUrl) return;
+      const mappedPlatform =
+        clip.aspect === '16:9'
+          ? 'youtube-landscape'
+          : clip.aspect === '4:5'
+            ? 'instagram-post'
+            : clip.aspect === '1:1'
+              ? 'instagram-square'
+              : 'tiktok';
+      setExportSettings((prev) => ({
+        ...prev,
+        platform: mappedPlatform,
+        fitMode: clip.fitMode === 'blur' ? 'contain-blur' : 'cover',
+      }));
+      const nextSource: VideoSource = {
+        id: clip.id,
+        kind: 'upload',
+        title: `${clip.title} (${clip.sourceTitle})`,
+        author: clip.sourceTitle || 'YouTube Auto-Clip',
+        duration: Math.max(4, clip.durationSec),
+        streamUrl: clip.streamUrl,
+        thumbnailUrl: clip.thumbnailUrl ?? undefined,
+        youtubeId: clip.youtubeId,
+        clipStartOffset: clip.startSec,
+        hasAudio: clip.hasAudio,
+        embedOnly: false,
+      };
+      activateSource(nextSource);
+      setStudioPhase('studio');
+    },
+    [activateSource]
+  );
+
+  // Initial load + live polling every 2.5s while any VPS Auto-Clipper batch is active
+  useEffect(() => {
+    void refreshMyClips();
+  }, [authToken, refreshMyClips]);
+
+  const hasActiveAutoClipJob = useMemo(
+    () =>
+      myClipsJobs.some(
+        (j) => j.status === 'queued' || j.status === 'analyzing' || j.status === 'processing'
+      ),
+    [myClipsJobs]
+  );
+
+  useEffect(() => {
+    if (!hasActiveAutoClipJob) return;
+    if (studioPhase !== 'my-clips' && !(studioPhase === 'studio' && activeDockTab === 'media')) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshMyClips();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveAutoClipJob, studioPhase, activeDockTab, refreshMyClips]);
+
   const handleAuthSuccess = useCallback(
     (user: AuthUser, token: string) => {
       setAuthUser(user);
@@ -1108,12 +1408,17 @@ export default function App() {
         void handleUploadFile(pending.file);
       } else if (pending.kind === 'youtube-clip') {
         handleClipYouTube(pending.url, pending.startSec, pending.endSec);
+      } else if (pending.kind === 'youtube-autoclip') {
+        void handleStartAutoClipBatch(pending.request, token);
+      } else if (pending.kind === 'my-clips') {
+        setStudioPhase('my-clips');
+        void refreshMyClips(token);
       } else if (pending.kind === 'upload-click') {
         setStudioPhase('landing');
         setAutoOpenFilePickerSignal((s) => s + 1);
       }
     },
-    [pendingAuthAction, authReturnPhase, handleClipYouTube]
+    [pendingAuthAction, authReturnPhase, handleClipYouTube, handleStartAutoClipBatch, refreshMyClips]
   );
 
   // Probe local file's native pixel dimensions so overlays open with exact resolution aspect ratio
@@ -2287,11 +2592,119 @@ export default function App() {
   }, [studioPhase, source, readySource, syncYouTubeAudioForTarget]);
 
   // Phase 0: Modern Minimal Multi-Hero Home Page
+  // Insert a ready VPS Auto-Clip directly onto the Studio B-Roll overlay track at the playhead
+  const handleInsertAutoClipAsBroll = useCallback(
+    (clip: AutoClipItem) => {
+      if (!clip.streamUrl) return;
+      const asset: ProjectMediaAsset = {
+        id: `broll-${clip.id}`,
+        kind: 'video',
+        title: `#${clip.index} ${clip.title}`,
+        url: clip.streamUrl,
+        thumbnailUrl: clip.thumbnailUrl ?? undefined,
+        duration: Math.max(2, clip.durationSec),
+        naturalWidth: clip.aspect === '16:9' ? 1280 : 720,
+        naturalHeight:
+          clip.aspect === '9:16'
+            ? 1280
+            : clip.aspect === '4:5'
+              ? 900
+              : 720,
+        createdAt: clip.createdAt || Date.now(),
+      };
+      setProjectMedia((prev) => (prev.some((a) => a.id === asset.id) ? prev : [...prev, asset]));
+      handleAddAssetToOverlayTrack(asset, 'at-playhead');
+    },
+    [handleAddAssetToOverlayTrack]
+  );
+
+  // Desktop Pro Keyboard Shortcuts inside Studio
+  useEffect(() => {
+    if (studioPhase !== 'studio' || !source) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (timelineHistory.length > 0) handleUndoTimeline();
+        return;
+      }
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape' && shortcutsOpen) {
+        setShortcutsOpen(false);
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const step = e.shiftKey ? 2 : 0.5;
+        setSeekRequest({ time: Math.max(0, currentTime - step), seq: Date.now() });
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const step = e.shiftKey ? 2 : 0.5;
+        setSeekRequest({
+          time: Math.min(totalTimelineDuration, currentTime + step),
+          seq: Date.now(),
+        });
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedTextId) {
+          e.preventDefault();
+          handleDeleteTextOverlay(selectedTextId);
+        } else if (selectedOverlayMediaId) {
+          e.preventDefault();
+          handleDeleteOverlayMedia(selectedOverlayMediaId);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    studioPhase,
+    source,
+    timelineHistory.length,
+    handleUndoTimeline,
+    shortcutsOpen,
+    handleSplitAtPlayhead,
+    currentTime,
+    totalTimelineDuration,
+    selectedTextId,
+    handleDeleteTextOverlay,
+    selectedOverlayMediaId,
+    handleDeleteOverlayMedia,
+  ]);
+
+  const myClipsReadyCount = useMemo(
+    () => myClipsItems.filter((c) => c.status === 'ready').length,
+    [myClipsItems]
+  );
+
   if (studioPhase === 'home') {
     return (
       <>
         <HomeLandingPage
           onCreateClip={() => setStudioPhase('landing')}
+          onOpenMyClips={() => handleOpenMyClips('home')}
           onOpenAuth={(mode) => {
             setPendingAuthAction(null);
             setAuthMode(mode);
@@ -2319,6 +2732,38 @@ export default function App() {
     );
   }
 
+  // Dedicated "My Clips" VPS Auto-Clipper Library & Background Batch Queue
+  if (studioPhase === 'my-clips') {
+    return (
+      <MyClipsPage
+        currentUser={authUser}
+        jobs={myClipsJobs}
+        clips={myClipsItems}
+        loading={myClipsLoading}
+        onRefresh={() => void refreshMyClips()}
+        onStartBatch={(req) => handleStartAutoClipBatch(req)}
+        onCancelJob={handleCancelAutoClipJob}
+        onDeleteJob={handleDeleteAutoClipJob}
+        onDeleteClip={handleDeleteAutoClip}
+        onSyncClipAudio={handleSyncAutoClipAudio}
+        onSyncAllJobAudio={handleSyncAllJobAudio}
+        onEditClipInStudio={handleOpenAutoClipInStudio}
+        onBackHome={() =>
+          setStudioPhase(
+            myClipsReturnPhase === 'studio' && source ? 'studio' : myClipsReturnPhase === 'landing' ? 'landing' : 'home'
+          )
+        }
+        onOpenStudio={() => setStudioPhase(source ? 'studio' : 'landing')}
+        onOpenAuth={() => {
+          setPendingAuthAction({ kind: 'my-clips' });
+          setAuthMode('login');
+          setAuthReturnPhase('home');
+          setStudioPhase('auth');
+        }}
+      />
+    );
+  }
+
   // Phase 0a: Administrator Dashboard (strictly gated to role === 'admin')
   if (studioPhase === 'admin' && authUser?.role === 'admin' && authToken) {
     return (
@@ -2337,7 +2782,9 @@ export default function App() {
   // Phase 0b: Full-Screen Cardless Registration / Sign In Screen
   if (studioPhase === 'auth') {
     const contextReason =
-      pendingAuthAction?.kind === 'youtube-clip'
+      pendingAuthAction?.kind === 'youtube-autoclip'
+        ? 'Sign in or create your free ClipStudio account to run VPS Auto-Clipper batches and save clips to My Clips.'
+        : pendingAuthAction?.kind === 'youtube-clip'
         ? 'Sign in or create your free ClipStudio account to clip and edit this YouTube video.'
         : pendingAuthAction?.kind === 'upload-file' || pendingAuthAction?.kind === 'upload-click'
         ? 'Sign in or create your free ClipStudio account to upload and edit your video.'
@@ -2397,6 +2844,9 @@ export default function App() {
           error={sourceError}
           onUploadFile={handleUploadFile}
           onClipYouTube={handleClipYouTube}
+          onStartAutoClipBatch={(req) => handleStartAutoClipBatch(req)}
+          onOpenMyClips={() => handleOpenMyClips('landing')}
+          myClipsReadyCount={myClipsReadyCount}
           onEnterStudio={handleEnterStudio}
           onResetUpload={handleResetUpload}
           onCancelUpload={handleCancelUpload}
@@ -2434,412 +2884,765 @@ export default function App() {
     );
   }
 
-  const playerHeightClass =
-    playerHeightMode === 'full100'
-      ? 'h-[100dvh]'
-      : playerHeightMode === 'expanded70'
-      ? 'h-[70dvh]'
-      : 'h-[50dvh]';
+  // Shared Studio Sub-Renderers (Guarantees only ONE <PlayerStage /> is ever mounted!)
+  const useDesktopProSplit = isDesktopViewport && desktopLayoutMode === 'pro-split';
 
-  const dockWrapperClass =
-    playerHeightMode === 'full100'
-      ? 'max-h-0 opacity-0 pointer-events-none overflow-hidden'
-      : 'max-h-12 opacity-100';
+  const playerStageElement = (
+    <PlayerStage
+      source={source}
+      timeRange={timeRange}
+      timelineClips={timelineClips}
+      currentTime={currentTime}
+      onTimeUpdate={setCurrentTime}
+      segments={segments}
+      activeStyle={activeStyle}
+      position={position}
+      overrides={overrides}
+      platform={exportSettings.platform}
+      fitMode={exportSettings.fitMode}
+      showSafeZones={false}
+      seekRequest={seekRequest}
+      playFromStartSeq={playFromStartSeq}
+      playerHeightMode={playerHeightMode}
+      onChangePlayerHeightMode={setPlayerHeightMode}
+      videoEdit={videoEdit}
+      onChangeVideoEdit={setVideoEdit}
+      activeFilter={activeFilter}
+      filterIntensity={filterIntensity}
+      textOverlays={textOverlays}
+      selectedTextId={selectedTextId}
+      onSelectText={setSelectedTextId}
+      onUpdateText={handleUpdateTextOverlay}
+      onDeleteText={handleDeleteTextOverlay}
+      syncingYtAudio={syncingYtAudio}
+      onSyncYouTubeAudio={() => void handleRequestSyncYouTubeAudio()}
+      overlayMediaClips={overlayMediaClips}
+      selectedOverlayMediaId={selectedOverlayMediaId}
+      onSelectOverlayMedia={setSelectedOverlayMediaId}
+      onUpdateOverlayMedia={handleUpdateOverlayMedia}
+      onDeleteOverlayMedia={handleDeleteOverlayMedia}
+      watermark={watermark}
+      watermarkSelected={watermarkSelected}
+      onSelectWatermark={setWatermarkSelected}
+      onChangeWatermark={(patch) => setWatermark((prev) => ({ ...prev, ...patch }))}
+      onDeleteWatermark={() => {
+        setWatermark((prev) => ({ ...prev, enabled: false }));
+        setWatermarkSelected(false);
+      }}
+      captionSelected={captionSelected}
+      onSelectCaption={setCaptionSelected}
+      onChangeCaptionPosition={setPosition}
+      onChangeCaptionFontScale={(nextScale) =>
+        setOverrides((prev) => ({ ...prev, fontSizeScale: nextScale }))
+      }
+      audioClips={audioClips}
+      blurRegions={blurRegions}
+      selectedBlurId={selectedBlurId}
+      blurInteractiveEnabled={blurInteractiveEnabled || activeDockTab === 'blur'}
+      activeBlurMode={activeBlurMode}
+      onSelectBlurId={setSelectedBlurId}
+      onUpdateBlurRegion={(id, patch) =>
+        setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+      }
+      onDeleteBlurRegion={(id) =>
+        setBlurRegions((prev) => prev.filter((r) => r.id !== id))
+      }
+      onHoldDetectObjectAtPoint={handleHoldDetectObjectAtPoint}
+      onFinishLassoPoints={handleFinishLassoPoints}
+      onCreateFrameZoneBox={handleCreateFrameZoneBox}
+    />
+  );
 
-  const lowerHeightClass =
+  const timelineWorkspaceElement = (
+    <TimelineTrackWorkspace
+      source={source}
+      clips={timelineClips}
+      selectedClipId={selectedClip?.id ?? 'clip-1'}
+      onSelectClip={setSelectedClipId}
+      onSplitAtPlayhead={handleSplitAtPlayhead}
+      onMoveClip={(clipId, direction) => {
+        const idx = timelineClips.findIndex((c) => c.id === clipId);
+        if (idx >= 0) handleMoveClip(idx, idx + direction);
+      }}
+      onReorderClips={handleMoveClip}
+      onUpdateClip={handleUpdateClip}
+      onTrimClipEdge={handleTrimClipEdge}
+      onDuplicateClip={handleDuplicateClip}
+      onDeleteClip={handleDeleteClip}
+      canUndo={timelineHistory.length > 0}
+      onUndo={handleUndoTimeline}
+      currentTime={currentTime}
+      onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
+      segments={segments}
+      textOverlays={textOverlays}
+      selectedTextId={selectedTextId}
+      onSelectText={setSelectedTextId}
+      onAddText={handleAddTextOverlay}
+      onUpdateText={handleUpdateTextOverlay}
+      onOpenClipFilter={handleOpenClipFilter}
+      onJumpToTab={setActiveDockTab}
+      onQuickGenerateCaptions={() =>
+        void handleLocalDetectCaptions({
+          pace: 'short',
+          language: 'auto',
+          scriptText: '',
+          engine: captionEngine,
+        })
+      }
+      generatingCaptions={generatingCaptions}
+      overlayMediaClips={overlayMediaClips}
+      selectedOverlayMediaId={selectedOverlayMediaId}
+      onSelectOverlayMedia={setSelectedOverlayMediaId}
+      onUpdateOverlayMedia={handleUpdateOverlayMedia}
+      onDeleteOverlayMedia={handleDeleteOverlayMedia}
+      audioClips={audioClips}
+      selectedAudioClipId={selectedAudioClipId}
+      onSelectAudioClip={setSelectedAudioClipId}
+      onUpdateAudioClip={handleUpdateAudioClip}
+      onDeleteAudioClip={handleDeleteAudioClip}
+      onOpenAudioLibrary={() => setActiveDockTab('audio')}
+    />
+  );
+
+  const renderInspectorPanel = (tab: DockTab, forDesktopSplit: boolean) => {
+    const wrapClass = forDesktopSplit ? 'w-full' : 'mx-auto w-full max-w-4xl p-3 sm:p-4';
+
+    if (tab === 'timeline') {
+      if (!forDesktopSplit) {
+        return (
+          <>
+            {source.notice && (
+              <p className="mx-3 mt-2 rounded-xl bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-900">
+                {source.notice}
+              </p>
+            )}
+            {timelineWorkspaceElement}
+          </>
+        );
+      }
+
+      // Desktop Pro Split: Timeline is always visible below, so inspector offers instant Clip Actions & Overview
+      return (
+        <div className="flex flex-col gap-3">
+          {source.notice && (
+            <p className="rounded-xl bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-900">
+              {source.notice}
+            </p>
+          )}
+          <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5 space-y-3">
+            <div>
+              <h3 className="font-ui text-xs font-bold text-[#1D1D1F]">Clip Workspace</h3>
+              <p className="text-[11px] text-[#6E6E73] mt-0.5 truncate">
+                {source.title} · {timelineClips.length} clip{timelineClips.length === 1 ? '' : 's'} ·{' '}
+                {totalTimelineDuration.toFixed(1)}s
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handleSplitAtPlayhead}
+                className="flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#111214] text-xs font-semibold text-white hover:bg-black/85 cursor-pointer"
+              >
+                <Scissors className="h-3.5 w-3.5" />
+                <span>Split (S)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDockTab('captions')}
+                className="flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#0071E3] text-xs font-semibold text-white hover:bg-[#0077ED] cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Titles &amp; VO</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDockTab('media')}
+                className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
+              >
+                <Film className="h-3.5 w-3.5" />
+                <span>Media &amp; Clips</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDockTab('text')}
+                className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
+              >
+                <span>Add Text</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#6E6E73]">
+                Pro Shortcuts
+              </span>
+              <span className="text-[10.5px] text-[#86868B]">Timeline stays pinned below</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 text-[11px] text-[#1D1D1F]">
+              <div className="flex items-center justify-between rounded-lg bg-[#F5F5F7] px-2.5 py-1.5">
+                <span className="text-[#6E6E73]">Split clip</span>
+                <kbd className="font-mono-tabular font-semibold">S</kbd>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-[#F5F5F7] px-2.5 py-1.5">
+                <span className="text-[#6E6E73]">Undo</span>
+                <kbd className="font-mono-tabular font-semibold">Ctrl+Z</kbd>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-[#F5F5F7] px-2.5 py-1.5">
+                <span className="text-[#6E6E73]">Nudge 0.5s</span>
+                <kbd className="font-mono-tabular font-semibold">← / →</kbd>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-[#F5F5F7] px-2.5 py-1.5">
+                <span className="text-[#6E6E73]">Delete item</span>
+                <kbd className="font-mono-tabular font-semibold">Del</kbd>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (tab === 'media') {
+      return (
+        <div className={wrapClass}>
+          <MediaLibraryPanel
+            assets={projectMedia}
+            overlayClips={overlayMediaClips}
+            selectedOverlayId={selectedOverlayMediaId}
+            stageRatio={activeStageRatio}
+            uploading={mediaUploading}
+            uploadLabel={mediaUploadLabel}
+            uploadError={mediaUploadError}
+            onUploadMediaFile={handleUploadAdditionalMedia}
+            onAddAssetToTrack={handleAddAssetToOverlayTrack}
+            onSelectOverlay={setSelectedOverlayMediaId}
+            onUpdateOverlay={handleUpdateOverlayMedia}
+            onDeleteOverlay={handleDeleteOverlayMedia}
+            onRemoveAsset={handleRemoveProjectAsset}
+            autoClips={myClipsItems}
+            autoClipsLoading={myClipsLoading}
+            onRefreshAutoClips={() => void refreshMyClips()}
+            onInsertAutoClipAsBroll={handleInsertAutoClipAsBroll}
+            onOpenAutoClipAsMain={handleOpenAutoClipInStudio}
+            onSyncAutoClipAudio={handleSyncAutoClipAudio}
+            onOpenMyClipsPage={() => handleOpenMyClips('studio')}
+          />
+        </div>
+      );
+    }
+
+    if (tab === 'audio') {
+      return (
+        <div className={wrapClass}>
+          <AudioLibraryPanel
+            libraryItems={audioLibraryItems}
+            libraryLoading={audioLibraryLoading}
+            libraryError={audioLibraryError}
+            onRetryLoadLibrary={() => void loadAudioLibrary()}
+            customAudioAssets={customAudioAssets}
+            uploading={audioUploading}
+            uploadError={audioUploadError}
+            onUploadAudioFile={handleUploadCustomAudio}
+            audioClips={audioClips}
+            selectedAudioClipId={selectedAudioClipId}
+            totalDuration={totalTimelineDuration}
+            currentTime={currentTime}
+            onSelectAudioClip={setSelectedAudioClipId}
+            onAddLibraryTrack={(item, mode) =>
+              handleAddAudioSource(
+                {
+                  sourceId: `lib:${item.id}`,
+                  kind: item.kind,
+                  title: item.title,
+                  genre: item.genre,
+                  url: item.url,
+                  durationSec: item.durationSec,
+                  defaultVolume: item.defaultVolume,
+                },
+                mode
+              )
+            }
+            onAddCustomAudio={(asset, mode) =>
+              handleAddAudioSource(
+                {
+                  sourceId: asset.sourceId,
+                  kind: 'custom',
+                  title: asset.title,
+                  url: asset.url,
+                  durationSec: asset.duration,
+                  defaultVolume: 65,
+                },
+                mode
+              )
+            }
+            onUpdateAudioClip={handleUpdateAudioClip}
+            onDeleteAudioClip={handleDeleteAudioClip}
+          />
+        </div>
+      );
+    }
+
+    if (tab === 'captions') {
+      return (
+        <div className={wrapClass}>
+          <CaptionsHubPanel
+            subTab={captionsSubTab}
+            onChangeSubTab={setCaptionsSubTab}
+            segments={segments}
+            onUpdateSegments={setSegments}
+            currentTime={currentTime}
+            timeRange={{ start: 0, end: totalTimelineDuration }}
+            generating={generatingCaptions}
+            error={captionError}
+            engine={captionEngine}
+            onEngineChange={setCaptionEngine}
+            hasGroqKeyConfigured={hasGroqKeyConfigured}
+            hasUserGroqKey={userGroqKey.trim().length > 0}
+            onOpenGroqKeyModal={() => {
+              setGroqModalError(null);
+              setGroqModalOpen(true);
+            }}
+            hasAiCaptions={hasGroqKeyConfigured}
+            lastDetectedLanguage={lastDetectedLanguage}
+            onLocalDetect={handleLocalDetectCaptions}
+            onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
+            onRequestPlayFromStart={() => setPlayFromStartSeq((n) => n + 1)}
+            selectedStyleId={selectedStyleId}
+            onSelectStyle={handleSelectStyle}
+            stylePreset={activeStyle}
+            position={position}
+            onChangePosition={setPosition}
+            overrides={overrides}
+            onChangeOverrides={setOverrides}
+            onResetOverrides={() => {
+              setPosition(DEFAULT_POSITION);
+              setOverrides(makeDefaultOverrides(activeStyle));
+            }}
+            totalTimelineDuration={totalTimelineDuration}
+            onAddVoiceOverAudioClip={(clip) => {
+              setAudioClips((prev) => [...prev, clip]);
+              setSelectedAudioClipId(clip.id);
+            }}
+            onResyncTitlesToCuts={handleResyncTitlesToCuts}
+            autoResyncedNotice={autoResyncedNotice}
+          />
+        </div>
+      );
+    }
+
+    if (tab === 'text') {
+      return (
+        <div className={wrapClass}>
+          <TextOverlayPanel
+            items={textOverlays}
+            selectedId={selectedTextId}
+            totalDuration={totalTimelineDuration}
+            onSelect={setSelectedTextId}
+            onAdd={handleAddTextOverlay}
+            onUpdate={handleUpdateTextOverlay}
+            onDuplicate={handleDuplicateTextOverlay}
+            onDelete={handleDeleteTextOverlay}
+            onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
+            onOpenVoiceOverStudio={() => {
+              setCaptionsSubTab('voiceover');
+              setActiveDockTab('captions');
+            }}
+          />
+        </div>
+      );
+    }
+
+    if (tab === 'blur') {
+      return (
+        <div className={wrapClass}>
+          <VideoBlurPanel
+            blurRegions={blurRegions}
+            selectedBlurId={selectedBlurId}
+            activeBlurMode={activeBlurMode}
+            blurInteractiveEnabled={blurInteractiveEnabled || activeDockTab === 'blur'}
+            defaultDurationSec={blurDefaultDurationSec}
+            currentTime={currentTime}
+            totalTimelineDuration={totalTimelineDuration}
+            onSelectBlurId={setSelectedBlurId}
+            onChangeActiveBlurMode={setActiveBlurMode}
+            onToggleBlurInteractive={setBlurInteractiveEnabled}
+            onChangeDefaultDurationSec={setBlurDefaultDurationSec}
+            onAddBlurRegion={(region) => setBlurRegions((prev) => [...prev, region])}
+            onUpdateBlurRegion={(id, patch) =>
+              setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+            }
+            onDeleteBlurRegion={(id) =>
+              setBlurRegions((prev) => prev.filter((r) => r.id !== id))
+            }
+            onClearAllBlurRegions={() => {
+              setBlurRegions([]);
+              setSelectedBlurId(null);
+            }}
+            onTriggerAutoDetectAtCenter={() => handleHoldDetectObjectAtPoint(50, 52, null)}
+            onSeekTimeline={(t) => setSeekRequest({ time: t, seq: Date.now() })}
+          />
+        </div>
+      );
+    }
+
+    if (tab === 'video-edit') {
+      return (
+        <div className={wrapClass}>
+          <VideoEditPanel
+            edit={videoEdit}
+            onChangeEdit={setVideoEdit}
+            onResetEdit={() => setVideoEdit(DEFAULT_VIDEO_EDIT)}
+            fitMode={exportSettings.fitMode}
+            onChangeFitMode={(fitMode) =>
+              setExportSettings((prev) => ({ ...prev, fitMode }))
+            }
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div className={wrapClass}>
+        <VideoFiltersPanel
+          selectedFilterId={displayedFilterId}
+          intensity={displayedFilterIntensity}
+          thumbnailUrl={source.thumbnailUrl}
+          onSelectFilter={handleSelectVideoFilter}
+          onChangeIntensity={handleChangeFilterIntensity}
+          clipCount={timelineClips.length}
+          selectedClipIndex={selectedClipIndex}
+          filterScope={filterScope}
+          onChangeFilterScope={(scope) => {
+            setFilterScope(scope);
+            if (scope === 'clip' && selectedClip) {
+              seekIntoClipIfOutside(selectedClip.id);
+            }
+          }}
+        />
+      </div>
+    );
+  };
+
+  const mobilePlayerHeightClass =
     playerHeightMode === 'full100'
-      ? 'h-0 opacity-0 pointer-events-none overflow-hidden'
+      ? 'h-[calc(100dvh-2.75rem)]'
       : playerHeightMode === 'expanded70'
-      ? 'h-[calc(30dvh-3rem)] opacity-100'
-      : 'h-[calc(50dvh-3rem)] opacity-100';
+        ? 'h-[62dvh]'
+        : 'h-[40dvh]';
+
+  const classicPlayerHeightClass =
+    playerHeightMode === 'full100'
+      ? 'h-[calc(100dvh-3rem)]'
+      : playerHeightMode === 'expanded70'
+        ? 'h-[66dvh]'
+        : 'h-[48dvh]';
 
   return (
     <div
       data-testid="clipstudio-workspace"
       data-player-height={playerHeightMode}
+      data-editor-layout={useDesktopProSplit ? 'pro-split' : isDesktopViewport ? 'classic-stack' : 'mobile'}
       className="flex h-dvh w-full flex-col overflow-hidden bg-[#F5F5F7] text-[#1D1D1F]"
     >
-      {/* Upper Player Container with Fluid Spring Height Expansion (50% -> 70% -> 100%) */}
-      <div
-        className={`relative w-full shrink-0 transition-[height] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${playerHeightClass}`}
+      {/* Unified Compact Dark Studio Top Bar (h-11 Mobile / h-12 Desktop) */}
+      <header
+        data-testid="studio-top-bar"
+        className="flex h-11 lg:h-12 w-full shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#111214] px-2.5 lg:px-3.5 text-white z-40"
       >
-        {/* Top-left floating intro: Clean transparent background */}
-        <button
-          key={`brand-${source.id}`}
-          type="button"
-          data-testid="studio-brand-intro"
-          onClick={handleResetUpload}
-          aria-label="ClipStudio — Back to upload"
-          title="Back to upload a new video"
-          className="absolute left-2.5 top-2 z-30 flex h-8 items-center bg-transparent px-1 text-white drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)] transition-opacity hover:opacity-85 sm:left-3.5 sm:top-3 sm:h-9 cursor-pointer"
-        >
-          <span className="studio-intro-logo flex items-center justify-center">
+        {/* Left: Brand/Back + Clip Name on Desktop */}
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            key={`brand-${source.id}`}
+            type="button"
+            data-testid="studio-brand-intro"
+            onClick={handleResetUpload}
+            aria-label="ClipStudio — Back to upload"
+            title="Back to upload a new video"
+            className="flex h-8 items-center gap-1.5 rounded-lg px-1 text-white transition-opacity hover:opacity-85 cursor-pointer shrink-0"
+          >
             <ClipStudioLogo size={20} />
+            <span className="hidden sm:inline font-ui text-xs font-bold tracking-tight lg:text-sm">
+              ClipStudio
+            </span>
+          </button>
+
+          <span className="hidden xl:inline text-white/20">|</span>
+          <span className="hidden xl:inline max-w-[180px] truncate text-xs text-white/65">
+            {source.title}
           </span>
-          <span className="studio-intro-text font-ui text-xs font-bold tracking-tight sm:text-sm">
-            ClipStudio
-          </span>
-        </button>
+        </div>
 
-        {/* Top-center CSS Icon Frame Picker + Background Blur Toggle */}
-        <PlayerFramePicker
-          platform={exportSettings.platform}
-          onSelectPlatform={(platform) =>
-            setExportSettings((prev) => ({ ...prev, platform }))
-          }
-          fitMode={exportSettings.fitMode}
-          onChangeFitMode={(fitMode) =>
-            setExportSettings((prev) => ({ ...prev, fitMode }))
-          }
-        />
+        {/* Center: Frame Aspect & Blur BG Picker (+ Quick Undo/Split on Desktop) */}
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={timelineHistory.length === 0}
+            onClick={handleUndoTimeline}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
+            className="hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05] text-white/80 hover:bg-white/[0.12] disabled:opacity-30 cursor-pointer"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleSplitAtPlayhead}
+            title="Split clip at playhead (S)"
+            aria-label="Split clip"
+            className="hidden lg:inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 text-[11px] font-medium text-white/85 hover:bg-white/[0.12] cursor-pointer"
+          >
+            <Scissors className="h-3.5 w-3.5" />
+            <span>Split</span>
+          </button>
 
-        {/* Top-right CSS Export Button */}
-        <button
-          type="button"
-          data-testid="top-export-button"
-          onClick={() => setExportModalOpen(true)}
-          className="absolute right-2 top-2 z-30 inline-flex h-8 items-center gap-1 rounded-full bg-gradient-to-b from-[#0A84FF] to-[#0066CC] px-3 text-[11px] font-semibold text-white shadow-[0_2px_12px_rgba(0,113,227,0.45),inset_0_1px_0_rgba(255,255,255,0.28)] transition-all hover:brightness-110 active:scale-[0.97] sm:right-3 sm:top-3 sm:h-9 sm:gap-1.5 sm:px-4 sm:text-xs cursor-pointer"
-        >
-          <Download className="h-3.5 w-3.5" />
-          <span>Export</span>
-        </button>
-
-        <PlayerStage
-          source={source}
-          timeRange={timeRange}
-          timelineClips={timelineClips}
-          currentTime={currentTime}
-          onTimeUpdate={setCurrentTime}
-          segments={segments}
-          activeStyle={activeStyle}
-          position={position}
-          overrides={overrides}
-          platform={exportSettings.platform}
-          fitMode={exportSettings.fitMode}
-          showSafeZones={false}
-          seekRequest={seekRequest}
-          playFromStartSeq={playFromStartSeq}
-          playerHeightMode={playerHeightMode}
-          onChangePlayerHeightMode={setPlayerHeightMode}
-          videoEdit={videoEdit}
-          onChangeVideoEdit={setVideoEdit}
-          activeFilter={activeFilter}
-          filterIntensity={filterIntensity}
-          textOverlays={textOverlays}
-          selectedTextId={selectedTextId}
-          onSelectText={setSelectedTextId}
-          onUpdateText={handleUpdateTextOverlay}
-          onDeleteText={handleDeleteTextOverlay}
-          syncingYtAudio={syncingYtAudio}
-          onSyncYouTubeAudio={() => void handleRequestSyncYouTubeAudio()}
-          overlayMediaClips={overlayMediaClips}
-          selectedOverlayMediaId={selectedOverlayMediaId}
-          onSelectOverlayMedia={setSelectedOverlayMediaId}
-          onUpdateOverlayMedia={handleUpdateOverlayMedia}
-          onDeleteOverlayMedia={handleDeleteOverlayMedia}
-          watermark={watermark}
-          watermarkSelected={watermarkSelected}
-          onSelectWatermark={setWatermarkSelected}
-          onChangeWatermark={(patch) => setWatermark((prev) => ({ ...prev, ...patch }))}
-          onDeleteWatermark={() => {
-            setWatermark((prev) => ({ ...prev, enabled: false }));
-            setWatermarkSelected(false);
-          }}
-          captionSelected={captionSelected}
-          onSelectCaption={setCaptionSelected}
-          onChangeCaptionPosition={setPosition}
-          onChangeCaptionFontScale={(nextScale) =>
-            setOverrides((prev) => ({ ...prev, fontSizeScale: nextScale }))
-          }
-          audioClips={audioClips}
-          blurRegions={blurRegions}
-          selectedBlurId={selectedBlurId}
-          blurInteractiveEnabled={blurInteractiveEnabled || activeDockTab === 'blur'}
-          activeBlurMode={activeBlurMode}
-          onSelectBlurId={setSelectedBlurId}
-          onUpdateBlurRegion={(id, patch) =>
-            setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
-          }
-          onDeleteBlurRegion={(id) =>
-            setBlurRegions((prev) => prev.filter((r) => r.id !== id))
-          }
-          onHoldDetectObjectAtPoint={handleHoldDetectObjectAtPoint}
-          onFinishLassoPoints={handleFinishLassoPoints}
-          onCreateFrameZoneBox={handleCreateFrameZoneBox}
-        />
-      </div>
-
-      {/* Horizontal Icon-Only Navigation Dock */}
-      <div
-        className={`shrink-0 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${dockWrapperClass}`}
-      >
-        <IconDockBar activeTab={activeDockTab} onSelectTab={setActiveDockTab} />
-      </div>
-
-      {/* Lower Workspace: Edge-to-edge Timeline & Contextual Panels */}
-      <section
-        aria-label="Timeline and tools"
-        data-testid="lower-workspace"
-        className={`shrink-0 overflow-y-auto apple-scroll bg-[#F5F5F7] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${lowerHeightClass}`}
-      >
-        {source.notice && activeDockTab === 'timeline' && (
-          <p className="mx-3 mt-2 rounded-xl bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-900">
-            {source.notice}
-          </p>
-        )}
-
-        {activeDockTab === 'timeline' && (
-          <TimelineTrackWorkspace
-            source={source}
-            clips={timelineClips}
-            selectedClipId={selectedClip?.id ?? 'clip-1'}
-            onSelectClip={setSelectedClipId}
-            onSplitAtPlayhead={handleSplitAtPlayhead}
-            onMoveClip={(clipId, direction) => {
-              const idx = timelineClips.findIndex((c) => c.id === clipId);
-              if (idx >= 0) handleMoveClip(idx, idx + direction);
-            }}
-            onReorderClips={handleMoveClip}
-            onUpdateClip={handleUpdateClip}
-            onTrimClipEdge={handleTrimClipEdge}
-            onDuplicateClip={handleDuplicateClip}
-            onDeleteClip={handleDeleteClip}
-            canUndo={timelineHistory.length > 0}
-            onUndo={handleUndoTimeline}
-            currentTime={currentTime}
-            onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
-            segments={segments}
-            textOverlays={textOverlays}
-            selectedTextId={selectedTextId}
-            onSelectText={setSelectedTextId}
-            onAddText={handleAddTextOverlay}
-            onUpdateText={handleUpdateTextOverlay}
-            onOpenClipFilter={handleOpenClipFilter}
-            onJumpToTab={setActiveDockTab}
-            onQuickGenerateCaptions={() =>
-              void handleLocalDetectCaptions({
-                pace: 'short',
-                language: 'auto',
-                scriptText: '',
-                engine: captionEngine,
-              })
+          <PlayerFramePicker
+            inline
+            platform={exportSettings.platform}
+            onSelectPlatform={(platform) =>
+              setExportSettings((prev) => ({ ...prev, platform }))
             }
-            generatingCaptions={generatingCaptions}
-            overlayMediaClips={overlayMediaClips}
-            selectedOverlayMediaId={selectedOverlayMediaId}
-            onSelectOverlayMedia={setSelectedOverlayMediaId}
-            onUpdateOverlayMedia={handleUpdateOverlayMedia}
-            onDeleteOverlayMedia={handleDeleteOverlayMedia}
-            audioClips={audioClips}
-            selectedAudioClipId={selectedAudioClipId}
-            onSelectAudioClip={setSelectedAudioClipId}
-            onUpdateAudioClip={handleUpdateAudioClip}
-            onDeleteAudioClip={handleDeleteAudioClip}
-            onOpenAudioLibrary={() => setActiveDockTab('audio')}
+            fitMode={exportSettings.fitMode}
+            onChangeFitMode={(fitMode) =>
+              setExportSettings((prev) => ({ ...prev, fitMode }))
+            }
           />
-        )}
+        </div>
 
-        {activeDockTab === 'media' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <MediaLibraryPanel
-              assets={projectMedia}
-              overlayClips={overlayMediaClips}
-              selectedOverlayId={selectedOverlayMediaId}
-              stageRatio={activeStageRatio}
-              uploading={mediaUploading}
-              uploadLabel={mediaUploadLabel}
-              uploadError={mediaUploadError}
-              onUploadMediaFile={handleUploadAdditionalMedia}
-              onAddAssetToTrack={handleAddAssetToOverlayTrack}
-              onSelectOverlay={setSelectedOverlayMediaId}
-              onUpdateOverlay={handleUpdateOverlayMedia}
-              onDeleteOverlay={handleDeleteOverlayMedia}
-              onRemoveAsset={handleRemoveProjectAsset}
-            />
-          </div>
-        )}
+        {/* Right: My Clips, Layout Switcher (Desktop), Shortcuts (Desktop), Export */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => handleOpenMyClips('studio')}
+            data-testid="studio-my-clips-btn"
+            title="Open My Clips"
+            className="hidden md:inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.06] px-2.5 text-[11px] font-medium text-white/85 hover:bg-white/[0.12] cursor-pointer"
+          >
+            <Film className="h-3.5 w-3.5 text-[#409CFF]" />
+            <span>My Clips</span>
+            {myClipsReadyCount > 0 && (
+              <span className="font-mono-tabular text-[10px] text-[#409CFF]">
+                ({myClipsReadyCount})
+              </span>
+            )}
+          </button>
 
-        {activeDockTab === 'audio' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <AudioLibraryPanel
-              libraryItems={audioLibraryItems}
-              libraryLoading={audioLibraryLoading}
-              libraryError={audioLibraryError}
-              onRetryLoadLibrary={() => void loadAudioLibrary()}
-              customAudioAssets={customAudioAssets}
-              uploading={audioUploading}
-              uploadError={audioUploadError}
-              onUploadAudioFile={handleUploadCustomAudio}
-              audioClips={audioClips}
-              selectedAudioClipId={selectedAudioClipId}
-              totalDuration={totalTimelineDuration}
-              currentTime={currentTime}
-              onSelectAudioClip={setSelectedAudioClipId}
-              onAddLibraryTrack={(item, mode) =>
-                handleAddAudioSource(
-                  {
-                    sourceId: `lib:${item.id}`,
-                    kind: item.kind,
-                    title: item.title,
-                    genre: item.genre,
-                    url: item.url,
-                    durationSec: item.durationSec,
-                    defaultVolume: item.defaultVolume,
-                  },
-                  mode
-                )
+          {isDesktopViewport && (
+            <button
+              type="button"
+              data-testid="studio-layout-toggle-btn"
+              onClick={() =>
+                setDesktopLayoutMode((m) => (m === 'pro-split' ? 'classic-stack' : 'pro-split'))
               }
-              onAddCustomAudio={(asset, mode) =>
-                handleAddAudioSource(
-                  {
-                    sourceId: asset.sourceId,
-                    kind: 'custom',
-                    title: asset.title,
-                    url: asset.url,
-                    durationSec: asset.duration,
-                    defaultVolume: 65,
-                  },
-                  mode
-                )
+              title={
+                desktopLayoutMode === 'pro-split'
+                  ? 'Switch to Classic Stacked Layout'
+                  : 'Switch to Pro Split Workspace'
               }
-              onUpdateAudioClip={handleUpdateAudioClip}
-              onDeleteAudioClip={handleDeleteAudioClip}
-            />
-          </div>
-        )}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.06] px-2 text-[11px] font-medium text-white/80 hover:bg-white/[0.12] cursor-pointer"
+            >
+              {desktopLayoutMode === 'pro-split' ? (
+                <>
+                  <Rows2 className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">Classic</span>
+                </>
+              ) : (
+                <>
+                  <Columns2 className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">Pro Split</span>
+                </>
+              )}
+            </button>
+          )}
 
-        {activeDockTab === 'captions' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <CaptionsHubPanel
-              subTab={captionsSubTab}
-              onChangeSubTab={setCaptionsSubTab}
-              segments={segments}
-              onUpdateSegments={setSegments}
-              currentTime={currentTime}
-              timeRange={{ start: 0, end: totalTimelineDuration }}
-              generating={generatingCaptions}
-              error={captionError}
-              engine={captionEngine}
-              onEngineChange={setCaptionEngine}
-              hasGroqKeyConfigured={hasGroqKeyConfigured}
-              hasUserGroqKey={userGroqKey.trim().length > 0}
-              onOpenGroqKeyModal={() => {
-                setGroqModalError(null);
-                setGroqModalOpen(true);
-              }}
-              hasAiCaptions={hasGroqKeyConfigured}
-              lastDetectedLanguage={lastDetectedLanguage}
-              onLocalDetect={handleLocalDetectCaptions}
-              onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
-              onRequestPlayFromStart={() => setPlayFromStartSeq((n) => n + 1)}
-              selectedStyleId={selectedStyleId}
-              onSelectStyle={handleSelectStyle}
-              stylePreset={activeStyle}
-              position={position}
-              onChangePosition={setPosition}
-              overrides={overrides}
-              onChangeOverrides={setOverrides}
-              onResetOverrides={() => {
-                setPosition(DEFAULT_POSITION);
-                setOverrides(makeDefaultOverrides(activeStyle));
-              }}
-              totalTimelineDuration={totalTimelineDuration}
-              onAddVoiceOverAudioClip={(clip) => {
-                setAudioClips((prev) => [...prev, clip]);
-                setSelectedAudioClipId(clip.id);
-              }}
-              onResyncTitlesToCuts={handleResyncTitlesToCuts}
-              autoResyncedNotice={autoResyncedNotice}
-            />
-          </div>
-        )}
+          {isDesktopViewport && (
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen((v) => !v)}
+              title="Keyboard shortcuts (?)"
+              aria-label="Keyboard shortcuts"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.06] text-white/75 hover:bg-white/[0.12] cursor-pointer"
+            >
+              <Keyboard className="h-3.5 w-3.5" />
+            </button>
+          )}
 
-        {activeDockTab === 'text' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <TextOverlayPanel
-              items={textOverlays}
-              selectedId={selectedTextId}
-              totalDuration={totalTimelineDuration}
-              onSelect={setSelectedTextId}
-              onAdd={handleAddTextOverlay}
-              onUpdate={handleUpdateTextOverlay}
-              onDuplicate={handleDuplicateTextOverlay}
-              onDelete={handleDeleteTextOverlay}
-              onSeekTo={(t) => setSeekRequest({ time: t, seq: Date.now() })}
-              onOpenVoiceOverStudio={() => {
-                setCaptionsSubTab('voiceover');
-                setActiveDockTab('captions');
-              }}
-            />
-          </div>
-        )}
+          <button
+            type="button"
+            data-testid="top-export-button"
+            onClick={() => setExportModalOpen(true)}
+            className="inline-flex h-8 items-center gap-1 rounded-full bg-gradient-to-b from-[#0A84FF] to-[#0066CC] px-3 text-[11px] font-semibold text-white shadow-[0_2px_10px_rgba(0,113,227,0.45)] transition-all hover:brightness-110 active:scale-[0.97] sm:px-3.5 sm:text-xs cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Export</span>
+          </button>
+        </div>
+      </header>
 
-        {activeDockTab === 'blur' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <VideoBlurPanel
-              blurRegions={blurRegions}
-              selectedBlurId={selectedBlurId}
-              activeBlurMode={activeBlurMode}
-              blurInteractiveEnabled={blurInteractiveEnabled || activeDockTab === 'blur'}
-              defaultDurationSec={blurDefaultDurationSec}
-              currentTime={currentTime}
-              totalTimelineDuration={totalTimelineDuration}
-              onSelectBlurId={setSelectedBlurId}
-              onChangeActiveBlurMode={setActiveBlurMode}
-              onToggleBlurInteractive={setBlurInteractiveEnabled}
-              onChangeDefaultDurationSec={setBlurDefaultDurationSec}
-              onAddBlurRegion={(region) => setBlurRegions((prev) => [...prev, region])}
-              onUpdateBlurRegion={(id, patch) =>
-                setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
-              }
-              onDeleteBlurRegion={(id) =>
-                setBlurRegions((prev) => prev.filter((r) => r.id !== id))
-              }
-              onClearAllBlurRegions={() => {
-                setBlurRegions([]);
-                setSelectedBlurId(null);
-              }}
-              onTriggerAutoDetectAtCenter={() => handleHoldDetectObjectAtPoint(50, 52, null)}
-              onSeekTimeline={(t) => setSeekRequest({ time: t, seq: Date.now() })}
-            />
-          </div>
-        )}
+      {/* BODY LAYOUT A: Desktop Pro Split Workspace (Left Rail + Inspector Sidebar | Right Live Video Stage + Always-Visible Bottom Multi-Track Timeline) */}
+      {useDesktopProSplit ? (
+        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          {/* Upper Split: Tool Rail + Inspector + Live Player Stage */}
+          <div className="flex flex-1 min-h-0 overflow-hidden">
+            {playerHeightMode !== 'full100' && (
+              <IconDockBar
+                orientation="desktop-rail"
+                activeTab={activeDockTab}
+                onSelectTab={setActiveDockTab}
+              />
+            )}
 
-        {activeDockTab === 'video-edit' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <VideoEditPanel
-              edit={videoEdit}
-              onChangeEdit={setVideoEdit}
-              onResetEdit={() => setVideoEdit(DEFAULT_VIDEO_EDIT)}
-              fitMode={exportSettings.fitMode}
-              onChangeFitMode={(fitMode) =>
-                setExportSettings((prev) => ({ ...prev, fitMode }))
-              }
-            />
-          </div>
-        )}
+            {playerHeightMode !== 'full100' && (
+              <aside
+                aria-label="Tool inspector"
+                data-testid="studio-desktop-inspector"
+                className="w-[390px] xl:w-[440px] shrink-0 overflow-y-auto apple-scroll border-r border-black/[0.08] bg-[#F5F5F7] p-3"
+              >
+                {renderInspectorPanel(activeDockTab, true)}
+              </aside>
+            )}
 
-        {activeDockTab === 'filters' && (
-          <div className="mx-auto w-full max-w-4xl p-3 sm:p-4">
-            <VideoFiltersPanel
-              selectedFilterId={displayedFilterId}
-              intensity={displayedFilterIntensity}
-              thumbnailUrl={source.thumbnailUrl}
-              onSelectFilter={handleSelectVideoFilter}
-              onChangeIntensity={handleChangeFilterIntensity}
-              clipCount={timelineClips.length}
-              selectedClipIndex={selectedClipIndex}
-              filterScope={filterScope}
-              onChangeFilterScope={(scope) => {
-                setFilterScope(scope);
-                if (scope === 'clip' && selectedClip) {
-                  seekIntoClipIfOutside(selectedClip.id);
-                }
-              }}
-            />
+            <main className="relative flex-1 min-w-0 bg-[#0B0C0E] overflow-hidden">
+              {playerStageElement}
+            </main>
           </div>
-        )}
-      </section>
+
+          {/* Bottom Always-Visible Collapsible Multi-Track Timeline */}
+          {playerHeightMode !== 'full100' && (
+            <section
+              aria-label="Multi-track timeline"
+              data-testid="studio-desktop-timeline"
+              className="shrink-0 border-t border-black/[0.1] bg-[#F5F5F7] flex flex-col"
+            >
+              <div className="flex h-8 shrink-0 items-center justify-between border-b border-black/[0.06] bg-white px-3 text-[11px]">
+                <div className="flex items-center gap-2 text-[#1D1D1F] font-semibold">
+                  <span>Multi-Track Timeline</span>
+                  <span className="font-mono-tabular font-normal text-[#6E6E73]">
+                    · {timelineClips.length} clip{timelineClips.length === 1 ? '' : 's'} ·{' '}
+                    {totalTimelineDuration.toFixed(1)}s
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDesktopTimelineExpanded((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[#6E6E73] hover:bg-black/[0.05] hover:text-[#1D1D1F] cursor-pointer"
+                >
+                  {desktopTimelineExpanded ? (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>Collapse</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>Expand Timeline</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {desktopTimelineExpanded && (
+                <div className="h-[214px] overflow-y-auto apple-scroll">
+                  {timelineWorkspaceElement}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      ) : isDesktopViewport ? (
+        /* BODY LAYOUT B: Desktop Classic Stacked Mode (Opt-in Toggle) */
+        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          <div
+            className={`relative w-full shrink-0 transition-[height] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${classicPlayerHeightClass}`}
+          >
+            {playerStageElement}
+          </div>
+          {playerHeightMode !== 'full100' && (
+            <IconDockBar
+              orientation="classic-bar"
+              activeTab={activeDockTab}
+              onSelectTab={setActiveDockTab}
+            />
+          )}
+          {playerHeightMode !== 'full100' && (
+            <section
+              aria-label="Timeline and tools"
+              data-testid="lower-workspace"
+              className="flex-1 min-h-0 overflow-y-auto apple-scroll bg-[#F5F5F7]"
+            >
+              {renderInspectorPanel(activeDockTab, false)}
+            </section>
+          )}
+        </div>
+      ) : (
+        /* BODY LAYOUT C: Mobile Touch-First Ergonomics (Compact Top Bar + Video + Scrollable Tool Panel + Bottom Thumb-Zone Dock <= 15% sticky height) */
+        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          <div
+            className={`relative w-full shrink-0 transition-[height] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${mobilePlayerHeightClass}`}
+          >
+            {playerStageElement}
+          </div>
+
+          {playerHeightMode !== 'full100' && (
+            <section
+              aria-label="Timeline and tools"
+              data-testid="lower-workspace"
+              className="flex-1 min-h-0 overflow-y-auto apple-scroll bg-[#F5F5F7]"
+            >
+              {renderInspectorPanel(activeDockTab, false)}
+            </section>
+          )}
+
+          {playerHeightMode !== 'full100' && (
+            <IconDockBar
+              orientation="mobile-bottom"
+              activeTab={activeDockTab}
+              onSelectTab={setActiveDockTab}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Desktop Keyboard Shortcuts Overlay */}
+      {shortcutsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => setShortcutsOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-black/[0.1] bg-white p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-black/[0.08]">
+              <h3 className="font-ui text-sm font-bold text-[#1D1D1F]">Keyboard Shortcuts</h3>
+              <button
+                type="button"
+                onClick={() => setShortcutsOpen(false)}
+                className="h-7 w-7 rounded-full hover:bg-black/5 flex items-center justify-center text-[#6E6E73] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 space-y-2 text-xs">
+              {[
+                ['Split clip at playhead', 'S'],
+                ['Undo last timeline change', 'Ctrl / Cmd + Z'],
+                ['Step playhead ±0.5s', '← / →'],
+                ['Jump playhead ±2.0s', 'Shift + ← / →'],
+                ['Delete selected Text or B-Roll', 'Delete / Backspace'],
+                ['Toggle shortcuts menu', '?'],
+              ].map(([label, key]) => (
+                <div key={label} className="flex items-center justify-between py-1">
+                  <span className="text-[#6E6E73]">{label}</span>
+                  <kbd className="rounded-md border border-black/[0.1] bg-[#F5F5F7] px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-[#1D1D1F]">
+                    {key}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Fullscreen Export Overlay */}
       <FullscreenExportModal
