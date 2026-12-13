@@ -405,7 +405,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                       VPS Auto-Clipper
                     </span>
                     <span className="mt-0.5 text-[10px] text-[#6E6E73]">
-                      Up to 10 clips · $0 auto
+                      Up to 10 clips · Auto highlights
                     </span>
                   </button>
 
@@ -424,10 +424,10 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                   >
                     <span className="flex items-center gap-1.5 text-[11px] font-semibold">
                       <Scissors className="h-3.5 w-3.5 text-[#1D1D1F]" />
-                      Manual Record
+                      Manual Clip
                     </span>
                     <span className="mt-0.5 text-[10px] text-[#6E6E73]">
-                      Live Take clip tool
+                      Pick &amp; record on VPS
                     </span>
                   </button>
                 </div>
@@ -451,7 +451,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                                 : 'text-[#6E6E73]'
                             }`}
                           >
-                            Auto ($0)
+                            Auto
                           </button>
                           <button
                             type="button"
@@ -596,12 +596,12 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                     )}
 
                     <p className="text-[11px] leading-relaxed text-[#6E6E73]">
-                      Background VPS worker scans YouTube Most Replayed peaks &amp; speech hooks ($0 AI cost) and exports ready clips into <strong className="text-[#1D1D1F]">My Clips</strong>.
+                      Background VPS worker scans YouTube Most Replayed peaks &amp; speech hooks and exports ready clips into <strong className="text-[#1D1D1F]">My Clips</strong>.
                     </p>
                   </div>
                 ) : (
                   <p className="text-[11px] leading-relaxed text-[#6E6E73]">
-                    Paste a YouTube video link — you&apos;ll select one or multiple exact windows (up to 3 min total) on the live Take clip recorder next.
+                    Paste a YouTube video link — select one or multiple exact windows (up to 3 min total) and the VPS will record and stitch them straight into Studio.
                   </p>
                 )}
 
@@ -621,7 +621,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                   <span>
                     {ytMode === 'autoclip'
                       ? `Start VPS Auto-Clipper (${autoClipSelectionMode === 'manual' ? manualRanges.length : autoClipCount} clips)`
-                      : 'Open Take clip tool'}
+                      : 'Open VPS clip selector'}
                   </span>
                 </button>
               </form>

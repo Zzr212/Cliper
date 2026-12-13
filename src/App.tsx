@@ -2824,13 +2824,13 @@ export default function App() {
     );
   }
 
-  // Phase 1b: Local YouTube "Take clip" Frame-Record Tool before ClipStudio
+  // Phase 1b: VPS-Side YouTube Clip Selector before ClipStudio
   if (studioPhase === 'yt-capture' && ytCaptureTarget) {
     return (
       <YouTubeCaptureScreen
         target={ytCaptureTarget}
         onCancel={handleResetUpload}
-        onClipRecorded={(file, displayTitle, recordedFrame, audioMeta) => {
+        onVpsClipReady={(loadedSource, recordedFrame) => {
           const mappedPlatform =
             recordedFrame === '16:9'
               ? 'youtube-landscape'
@@ -2840,7 +2840,10 @@ export default function App() {
               ? 'instagram-square'
               : 'tiktok';
           setExportSettings((prev) => ({ ...prev, platform: mappedPlatform }));
-          return handleUploadFile(file, displayTitle, audioMeta);
+          setReadySource(loadedSource);
+          setYtCaptureTarget(null);
+          activateSource(loadedSource);
+          setStudioPhase('studio');
         }}
       />
     );

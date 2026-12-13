@@ -46,7 +46,11 @@ import {
 import { PLATFORM_SPECS } from '../utils/captionTiming';
 import { nextPlayerHeightMode } from '../utils/localCaptions';
 import { drawOutroFrameOnCanvas } from '../utils/outroRenderer';
-import { createOutroAudioBuffer, getOutroStingerPcm } from '../utils/outroSound';
+import {
+  createOutroAudioBuffer,
+  getOutroPreviewWavUrl,
+  getOutroStingerPcm,
+} from '../utils/outroSound';
 import {
   computeInitialOverlayBox,
   resizeOverlayHeight,
@@ -357,12 +361,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const blurScratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const blurProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const outroCanvasRef = useRef<HTMLCanvasElement>(null);
+  const outroAudioElRef = useRef<HTMLAudioElement>(null);
   const outroAudioCtxRef = useRef<AudioContext | null>(null);
   const outroAudioBufRef = useRef<AudioBuffer | null>(null);
   const outroAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const outroAudioGainRef = useRef<GainNode | null>(null);
   const outroWallClockRef = useRef<{ startedAtMs: number; localOffset: number } | null>(null);
   const outroAudioUnlockedRef = useRef<boolean>(false);
+  const outroHtmlAudioUnlockedRef = useRef<boolean>(false);
+  const outroAudioActiveRef = useRef<boolean>(false);
+  const outroAudioPlaySeqRef = useRef<number>(0);
+  const outroWavUrl = useMemo(() => getOutroPreviewWavUrl(), []);
   const activeCropRef = useRef<NormalizedCropRect>(FULL_CROP);
   const lastCropProbeMsRef = useRef<number>(0);
   const stageViewportRef = useRef<HTMLDivElement>(null);
@@ -426,58 +435,129 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
 
-  // Pre-warm End Scene PCM synthesis off the critical playback transition path
+  // Pre-warm End Scene PCM & WAV Blob URL off the critical playback transition path
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
         getOutroStingerPcm();
+        getOutroPreviewWavUrl();
       } catch {
         // Ignore pre-warm errors
       }
-    }, 500);
+    }, 300);
     return () => window.clearTimeout(timer);
   }, []);
 
-  /** Synchronously creates & unlocks Web Audio inside user gestures so mobile Safari/Chrome never stutters or blocks End Scene audio */
-  const unlockOutroAudioContext = useCallback((fromUserGesture = false): AudioContext | null => {
-    if (typeof window === 'undefined') return null;
-    const AudioCtxCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtxCtor) return null;
-    try {
-      if (!outroAudioCtxRef.current || outroAudioCtxRef.current.state === 'closed') {
-        outroAudioCtxRef.current = new AudioCtxCtor();
-        outroAudioBufRef.current = null;
-        outroAudioUnlockedRef.current = false;
+  /** Synchronously creates & unlocks HTMLAudio + Web Audio inside user gestures so iOS/Android/Desktop always play End Scene sound (even with iPhone silent switch ON). */
+  const unlockOutroAudioContext = useCallback(
+    (fromUserGesture = false, skipHtmlPrime = false): AudioContext | null => {
+      if (typeof window === 'undefined') return null;
+
+      // Request iOS 17+ Safari media playback audio session so audio ignores the hardware silent switch
+      try {
+        const navWithSession = navigator as Navigator & {
+          audioSession?: { type?: string };
+        };
+        if (navWithSession.audioSession && navWithSession.audioSession.type !== 'playback') {
+          navWithSession.audioSession.type = 'playback';
+        }
+      } catch {
+        // Ignore unsupported audioSession API
       }
-      const ctx = outroAudioCtxRef.current;
-      if (!outroAudioBufRef.current) {
-        outroAudioBufRef.current = createOutroAudioBuffer(ctx);
-      }
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
-      }
-      // Play a 1-sample silent tick once inside a user gesture to permanently unlock iOS WebKit audio output
-      if (fromUserGesture && !outroAudioUnlockedRef.current) {
+
+      // Prime the mounted <audio> element inside user tap gesture so later RAF transitions into End Scene are never blocked by autoplay policy
+      const audioEl = outroAudioElRef.current;
+      if (
+        fromUserGesture &&
+        !skipHtmlPrime &&
+        audioEl &&
+        !outroHtmlAudioUnlockedRef.current &&
+        !outroAudioActiveRef.current
+      ) {
         try {
-          const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
-          const tick = ctx.createBufferSource();
-          tick.buffer = silent;
-          tick.connect(ctx.destination);
-          tick.start(0);
-          outroAudioUnlockedRef.current = true;
+          audioEl.muted = true;
+          audioEl.volume = 0;
+          audioEl.currentTime = 0;
+          const primePromise = audioEl.play();
+          if (primePromise && typeof primePromise.then === 'function') {
+            void primePromise
+              .then(() => {
+                outroHtmlAudioUnlockedRef.current = true;
+                if (!outroAudioActiveRef.current) {
+                  audioEl.pause();
+                  audioEl.currentTime = 0;
+                  audioEl.muted = false;
+                }
+              })
+              .catch(() => {
+                // Will retry on next gesture or fall back to Web Audio
+              });
+          } else {
+            outroHtmlAudioUnlockedRef.current = true;
+            if (!outroAudioActiveRef.current) {
+              audioEl.pause();
+              audioEl.currentTime = 0;
+              audioEl.muted = false;
+            }
+          }
         } catch {
-          // Ignore unlock tick errors
+          // Ignore HTMLAudio prime errors
         }
       }
-      return ctx;
-    } catch {
-      return null;
-    }
-  }, []);
+
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtxCtor) return null;
+      try {
+        if (!outroAudioCtxRef.current || outroAudioCtxRef.current.state === 'closed') {
+          outroAudioCtxRef.current = new AudioCtxCtor();
+          outroAudioBufRef.current = null;
+          outroAudioUnlockedRef.current = false;
+        }
+        const ctx = outroAudioCtxRef.current;
+        if (!outroAudioBufRef.current) {
+          outroAudioBufRef.current = createOutroAudioBuffer(ctx);
+        }
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        // Play a 1-sample silent tick once inside a user gesture to permanently unlock WebKit Web Audio fallback
+        if (fromUserGesture && !outroAudioUnlockedRef.current) {
+          try {
+            const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+            const tick = ctx.createBufferSource();
+            tick.buffer = silent;
+            tick.connect(ctx.destination);
+            tick.start(0);
+            outroAudioUnlockedRef.current = true;
+          } catch {
+            // Ignore unlock tick errors
+          }
+        }
+        return ctx;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
 
   const stopOutroAudio = useCallback(() => {
+    outroAudioPlaySeqRef.current += 1;
+    outroAudioActiveRef.current = false;
+
+    const audioEl = outroAudioElRef.current;
+    if (audioEl) {
+      try {
+        if (!audioEl.paused) {
+          audioEl.pause();
+        }
+      } catch {
+        // Ignore pause errors
+      }
+    }
+
     const src = outroAudioSourceRef.current;
     const gain = outroAudioGainRef.current;
     const ctx = outroAudioCtxRef.current;
@@ -500,50 +580,127 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     }
   }, []);
 
-  const startOutroAudioAt = useCallback(
-    (localSec: number, fromUserGesture = false) => {
-      stopOutroAudio();
-      const ctx = unlockOutroAudioContext(fromUserGesture);
+  const startOutroWebAudioFallback = useCallback(
+    (localSec: number, playSeq: number, fromUserGesture: boolean) => {
+      const ctx = unlockOutroAudioContext(fromUserGesture, true);
       const buf = outroAudioBufRef.current;
       if (!ctx || !buf) return;
       const safeOffset = Math.max(0, Math.min(Math.max(0, buf.duration - 0.05), localSec));
+
+      const launchBuffer = () => {
+        if (outroAudioPlaySeqRef.current !== playSeq || !outroAudioActiveRef.current) return;
+        const targetVol = isMutedRef.current
+          ? 0
+          : Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
+        try {
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          const gain = ctx.createGain();
+          const now = ctx.currentTime;
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.linearRampToValueAtTime(Math.max(0.0001, targetVol), now + 0.008);
+          if (targetVol <= 0.0001) {
+            gain.gain.setValueAtTime(0, now);
+          }
+          src.connect(gain);
+          gain.connect(ctx.destination);
+          src.start(now, safeOffset);
+          outroAudioSourceRef.current = src;
+          outroAudioGainRef.current = gain;
+          src.onended = () => {
+            if (outroAudioSourceRef.current === src) {
+              outroAudioSourceRef.current = null;
+              outroAudioGainRef.current = null;
+            }
+          };
+        } catch {
+          // Best-effort fallback
+        }
+      };
+
+      if (ctx.state === 'running') {
+        launchBuffer();
+      } else {
+        void ctx
+          .resume()
+          .then(() => {
+            if (ctx.state === 'running') launchBuffer();
+          })
+          .catch(() => {});
+      }
+    },
+    [unlockOutroAudioContext]
+  );
+
+  const startOutroAudioAt = useCallback(
+    (localSec: number, fromUserGesture = false) => {
+      stopOutroAudio();
+      const playSeq = outroAudioPlaySeqRef.current;
+      outroAudioActiveRef.current = true;
+
       const targetVol = isMutedRef.current
         ? 0
         : Math.max(0, Math.min(1, (videoEditRef.current.volume ?? 100) / 100));
+      const audioEl = outroAudioElRef.current;
 
-      try {
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        const gain = ctx.createGain();
-        const now = ctx.currentTime;
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(Math.max(0.0001, targetVol), now + 0.008);
-        if (targetVol <= 0.0001) {
-          gain.gain.setValueAtTime(0, now);
-        }
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        src.start(now, safeOffset);
-        outroAudioSourceRef.current = src;
-        outroAudioGainRef.current = gain;
-        src.onended = () => {
-          if (outroAudioSourceRef.current === src) {
-            outroAudioSourceRef.current = null;
-            outroAudioGainRef.current = null;
+      // Primary path: HTMLAudioElement (WAV Blob URL) — plays cleanly through iOS Media Session even with hardware mute switch ON!
+      if (audioEl && outroWavUrl) {
+        try {
+          const clipDur =
+            Number.isFinite(audioEl.duration) && audioEl.duration > 0.2 ? audioEl.duration : 3.0;
+          const safeOffset = Math.max(0, Math.min(Math.max(0, clipDur - 0.05), localSec));
+          audioEl.playbackRate = 1;
+          audioEl.muted = isMutedRef.current;
+          audioEl.volume = targetVol;
+          if (Math.abs((audioEl.currentTime || 0) - safeOffset) > 0.04) {
+            try {
+              audioEl.currentTime = safeOffset;
+            } catch {
+              // Ignore seek before metadata ready
+            }
           }
-        };
-      } catch {
-        // Audio playback is best-effort; visual wall-clock never blocks on audio
+          const playPromise = audioEl.play();
+          if (playPromise && typeof playPromise.then === 'function') {
+            void playPromise
+              .then(() => {
+                outroHtmlAudioUnlockedRef.current = true;
+                if (outroAudioPlaySeqRef.current !== playSeq || !outroAudioActiveRef.current) {
+                  audioEl.pause();
+                }
+              })
+              .catch(() => {
+                // HTMLAudio blocked or unavailable — seamlessly fall back to Web Audio
+                if (outroAudioPlaySeqRef.current === playSeq && outroAudioActiveRef.current) {
+                  startOutroWebAudioFallback(localSec, playSeq, fromUserGesture);
+                }
+              });
+          } else {
+            outroHtmlAudioUnlockedRef.current = true;
+          }
+          return;
+        } catch {
+          // Fall through to Web Audio fallback
+        }
       }
+
+      startOutroWebAudioFallback(localSec, playSeq, fromUserGesture);
     },
-    [stopOutroAudio, unlockOutroAudioContext]
+    [stopOutroAudio, outroWavUrl, startOutroWebAudioFallback]
   );
 
-  // Clean up Web Audio, video decoders, and offscreen canvases on unmount
+  // Clean up HTMLAudio, Web Audio, video decoders, and offscreen canvases on unmount
   useEffect(() => {
     return () => {
       outroWallClockRef.current = null;
       stopOutroAudio();
+      const audioEl = outroAudioElRef.current;
+      if (audioEl) {
+        try {
+          audioEl.pause();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
       if (outroAudioCtxRef.current && outroAudioCtxRef.current.state !== 'closed') {
         void outroAudioCtxRef.current.close().catch(() => {});
         outroAudioCtxRef.current = null;
@@ -647,10 +804,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         v.muted = shouldMute;
       }
     }
+    const outroVol = isMuted ? 0 : Math.max(0, Math.min(1, (videoEdit.volume ?? 100) / 100));
+    const audioEl = outroAudioElRef.current;
+    if (audioEl && outroAudioActiveRef.current) {
+      audioEl.muted = isMuted;
+      if (Math.abs(audioEl.volume - outroVol) > 0.01) {
+        audioEl.volume = outroVol;
+      }
+    }
     const g = outroAudioGainRef.current;
     const ctx = outroAudioCtxRef.current;
     if (g && ctx && ctx.state === 'running') {
-      const outroVol = isMuted ? 0 : Math.max(0, Math.min(1, (videoEdit.volume ?? 100) / 100));
       g.gain.setTargetAtTime(outroVol, ctx.currentTime, 0.015);
     }
   }, [
@@ -823,6 +987,16 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     paintOutroCanvas(activeMapping?.clipLocalTime ?? 0);
   }, [activeIsOutro, isPlaying, activeMapping?.clipLocalTime, paintOutroCanvas]);
 
+  // Stable refs for playback callbacks/settings so resizing or muting NEVER tears down the active playback loop or cuts End Scene audio
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  onTimeUpdateRef.current = onTimeUpdate;
+  const paintBlurBackdropRef = useRef(paintBlurBackdrop);
+  paintBlurBackdropRef.current = paintBlurBackdrop;
+  const paintOutroCanvasRef = useRef(paintOutroCanvas);
+  paintOutroCanvasRef.current = paintOutroCanvas;
+  const fitModeRef = useRef(fitMode);
+  fitModeRef.current = fitMode;
+
   // Master hardware-clock playback loop (with seamless monotonic 60fps wall-clock handoff for End Scene outro clip)
   useEffect(() => {
     if (!isPlaying) return;
@@ -841,7 +1015,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
 
       if (!source.embedOnly && vid && clips.length > 0 && isOutroClip(activeSegNow)) {
         // Playing the ClipStudio End Scene outro clip: drive visuals from a rock-solid monotonic wall clock
-        // so animation NEVER stalls or freezes even if mobile Web Audio suspends or steps coarsely.
+        // so animation NEVER stalls or freezes even if mobile audio steps coarsely.
         if (!vid.paused) vid.pause();
         const spans = getClipTimelineSpans(clips);
         const span = spans[activeIdx];
@@ -854,7 +1028,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           );
           wallClock = { startedAtMs: now, localOffset: initialLocal };
           outroWallClockRef.current = wallClock;
-          if (!outroAudioSourceRef.current && initialLocal < Math.max(0.2, span.duration - 0.15)) {
+          if (!outroAudioActiveRef.current && initialLocal < Math.max(0.2, span.duration - 0.15)) {
             startOutroAudioAt(initialLocal);
           }
         }
@@ -877,13 +1051,13 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             void vid.play().catch(() => {});
           }
           lastUiTimeEmitMsRef.current = now;
-          onTimeUpdate(nextSpan.timelineStart);
+          onTimeUpdateRef.current(nextSpan.timelineStart);
         } else {
           currentTimeRef.current = nextTime;
-          paintOutroCanvas(localSec);
+          paintOutroCanvasRef.current(localSec);
           if (now - lastUiTimeEmitMsRef.current >= 50) {
             lastUiTimeEmitMsRef.current = now;
-            onTimeUpdate(Math.round(nextTime * 100) / 100);
+            onTimeUpdateRef.current(Math.round(nextTime * 100) / 100);
           }
         }
       } else if (!source.embedOnly && vid && clips.length > 0) {
@@ -907,11 +1081,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           if (isOutroClip(activeSeg)) {
             if (!vid.paused) vid.pause();
             outroWallClockRef.current = { startedAtMs: now, localOffset: 0 };
-            paintOutroCanvas(0);
+            paintOutroCanvasRef.current(0);
             startOutroAudioAt(0);
           } else {
             outroWallClockRef.current = null;
-            if (outroAudioSourceRef.current) {
+            if (outroAudioActiveRef.current) {
               stopOutroAudio();
             }
             const targetSpeed = Math.max(
@@ -928,7 +1102,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             if (Math.abs(vid.volume - combinedVol) > 0.02) {
               vid.volume = combinedVol;
             }
-            const shouldMute = isMuted || activeSeg.muted;
+            const shouldMute = isMutedRef.current || activeSeg.muted;
             if (vid.muted !== shouldMute) {
               vid.muted = shouldMute;
             }
@@ -941,15 +1115,15 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
               }
             }
 
-            if (fitMode === 'contain-blur') {
-              paintBlurBackdrop(false);
+            if (fitModeRef.current === 'contain-blur') {
+              paintBlurBackdropRef.current(false);
             }
           }
 
           // Throttle React UI state updates to ~20Hz (50ms) to keep mobile playback silky-smooth
           if (step.crossedClipBoundary || now - lastUiTimeEmitMsRef.current >= 50) {
             lastUiTimeEmitMsRef.current = now;
-            onTimeUpdate(step.timelineTime);
+            onTimeUpdateRef.current(step.timelineTime);
           }
         }
       } else {
@@ -960,7 +1134,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         currentTimeRef.current = nextTime;
         if (now - lastUiTimeEmitMsRef.current >= 50) {
           lastUiTimeEmitMsRef.current = now;
-          onTimeUpdate(Math.round(nextTime * 100) / 100);
+          onTimeUpdateRef.current(Math.round(nextTime * 100) / 100);
         }
       }
 
@@ -976,17 +1150,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       }
       stopOutroAudio();
     };
-  }, [
-    isPlaying,
-    isMuted,
-    source.embedOnly,
-    fitMode,
-    onTimeUpdate,
-    paintBlurBackdrop,
-    paintOutroCanvas,
-    startOutroAudioAt,
-    stopOutroAudio,
-  ]);
+  }, [isPlaying, source.embedOnly, startOutroAudioAt, stopOutroAudio]);
 
   const togglePlay = () => {
     if (isPlaying) {
@@ -997,15 +1161,16 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       return;
     }
 
-    // Unlock Web Audio SYNCHRONOUSLY inside user tap gesture so transitioning into End Scene plays with 0ms stutter on iOS/Android
-    unlockOutroAudioContext(true);
-
     const mapped = mapTimelineTimeToClip(clipsRef.current, currentTimeRef.current);
+    const startingOnOutro = Boolean(mapped && isOutroClip(mapped.clip));
+    // Unlock HTMLAudio + Web Audio SYNCHRONOUSLY inside user tap gesture (skip silent prime when starting directly on End Scene)
+    unlockOutroAudioContext(true, startingOnOutro);
+
     if (mapped) {
       activePlayClipIndexRef.current = mapped.clipIndex;
     }
     if (videoRef.current && mapped && !source.embedOnly) {
-      if (isOutroClip(mapped.clip)) {
+      if (startingOnOutro && mapped) {
         videoRef.current.pause();
         outroWallClockRef.current = {
           startedAtMs: performance.now(),
@@ -1929,10 +2094,20 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                 ref={outroCanvasRef}
                 data-testid="player-outro-canvas"
                 data-outro-active={activeIsOutro ? 'true' : 'false'}
-                data-outro-sound-engine="webaudio"
+                data-outro-sound-engine="html-audio+webaudio"
                 style={{ display: activeIsOutro ? 'block' : 'none' }}
                 className="pointer-events-none absolute inset-0 z-[16] h-full w-full bg-white"
               />
+              {outroWavUrl && (
+                <audio
+                  ref={outroAudioElRef}
+                  src={outroWavUrl}
+                  preload="auto"
+                  playsInline
+                  data-testid="outro-preview-audio"
+                  className="hidden"
+                />
+              )}
 
               {videoError && !activeIsOutro && (
                 <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 p-4 text-center text-xs font-medium text-white">

@@ -179,9 +179,9 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
           {autoClips.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-black/[0.12] bg-white/70 px-4 py-8 text-center">
               <Film className="mx-auto h-6 w-6 text-[#0071E3]/70 mb-2" />
-              <p className="text-xs font-semibold text-[#1D1D1F]">No VPS clips yet</p>
+              <p className="text-xs font-semibold text-[#1D1D1F]">Generate more Clips</p>
               <p className="mt-1 text-[11px] text-[#6E6E73]">
-                Start a zero-cost YouTube Auto-Clipper batch to generate up to 10 clips automatically.
+                Start a YouTube Auto-Clipper batch to generate up to 10 clips automatically.
               </p>
               {onOpenMyClipsPage && (
                 <button

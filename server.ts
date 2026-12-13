@@ -8688,7 +8688,7 @@ ${lines}
       } else {
         autoClipStore.updateJob(jobId, {
           status: 'analyzing',
-          statusMessage: 'Scanning YouTube heatmap, chapters, and speech hooks ($0)...',
+          statusMessage: 'Scanning YouTube heatmap, chapters, and speech hooks...',
         });
 
         const meta = await probeYouTubeAutoClipMetadata(job.youtubeId, signal);
@@ -9269,6 +9269,494 @@ ${lines}
       else failed += 1;
     }
     res.json({ ok: true, synced, failed, job: autoClipStore.getJob(job.id) });
+  });
+
+  // ── VPS-Side Manual YouTube Clip Recorder (replaces client browser screen recording) ──
+  interface VpsManualClipJob {
+    id: string;
+    videoId: string;
+    title: string;
+    status: 'queued' | 'processing' | 'ready' | 'failed' | 'cancelled';
+    progressPct: number;
+    message: string;
+    createdAt: number;
+    updatedAt: number;
+    source?: {
+      id: string;
+      kind: 'upload';
+      title: string;
+      author: string;
+      duration: number;
+      streamUrl: string;
+      thumbnailUrl: string;
+      youtubeId: string;
+      clipStartOffset: number;
+      hasAudio: boolean;
+      embedOnly: false;
+    };
+    error?: string;
+  }
+
+  const vpsManualClipJobs = new Map<string, VpsManualClipJob>();
+  const vpsManualClipControllers = new Map<string, AbortController>();
+
+  function pruneOldVpsManualClipJobs() {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const [id, job] of vpsManualClipJobs.entries()) {
+      if (job.updatedAt < cutoff && job.status !== 'queued' && job.status !== 'processing') {
+        vpsManualClipJobs.delete(id);
+      }
+    }
+  }
+
+  async function runVpsManualClipJob(
+    jobId: string,
+    opts: {
+      videoId: string;
+      title: string;
+      frameMode: AutoClipAspect;
+      fitMode: AutoClipFitMode;
+      segments: Array<{ startSec: number; endSec: number }>;
+    }
+  ): Promise<void> {
+    const controller = new AbortController();
+    vpsManualClipControllers.set(jobId, controller);
+    const { signal } = controller;
+
+    const patchJob = (patch: Partial<VpsManualClipJob>) => {
+      const prev = vpsManualClipJobs.get(jobId);
+      if (!prev) return;
+      vpsManualClipJobs.set(jobId, { ...prev, ...patch, updatedAt: Date.now() });
+    };
+
+    const tempPaths: string[] = [];
+    try {
+      patchJob({
+        status: 'processing',
+        progressPct: 10,
+        message: 'Resolving YouTube stream on VPS...',
+      });
+
+      const resolved = await resolveYouTubeVideoSourceForBatch(opts.videoId, signal);
+
+      if (signal.aborted) {
+        patchJob({ status: 'cancelled', message: 'Cancelled by user.' });
+        return;
+      }
+
+      const renderedSegmentPaths: Array<{ path: string; hasAudio: boolean }> = [];
+      let skipExtraAudio = false;
+      const totalSegs = opts.segments.length;
+      const filterSpec = buildAutoClipFfmpegFilter(opts.frameMode, opts.fitMode);
+      const renderTimeoutMs = Math.max(180_000, SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs);
+
+      for (let i = 0; i < totalSegs; i += 1) {
+        if (signal.aborted) break;
+        const seg = opts.segments[i];
+        const segDur = Math.max(2, Math.round((seg.endSec - seg.startSec) * 10) / 10);
+        const segBasePct = 15 + Math.round((i / totalSegs) * 70);
+
+        patchJob({
+          progressPct: segBasePct,
+          message:
+            totalSegs > 1
+              ? `Capturing segment ${i + 1} of ${totalSegs} on VPS...`
+              : 'Capturing selected clip on VPS...',
+        });
+
+        let rawPath: string | null = null;
+        let separateAudioPath: string | null = null;
+        let videoOnly = false;
+
+        try {
+          if (resolved.source) {
+            const candidateRaw = path.join(MEDIA_DIR, `vps-raw-${jobId}-${i}.mp4`);
+            tempPaths.push(candidateRaw);
+            const sliceRes = await sliceAutoClipFromResolvedSource(
+              resolved.source,
+              seg.startSec,
+              seg.endSec,
+              candidateRaw,
+              signal,
+              { skipSeparateAudio: skipExtraAudio }
+            );
+            if (sliceRes.ok) {
+              rawPath = candidateRaw;
+              videoOnly = sliceRes.videoOnly;
+              separateAudioPath = sliceRes.separateAudioPath ?? null;
+              if (separateAudioPath) tempPaths.push(separateAudioPath);
+              if (sliceRes.audioFailed) skipExtraAudio = true;
+            } else if (!signal.aborted) {
+              // Refresh stream URLs once if CDN token expired mid-run
+              const refreshed = await resolveYouTubeVideoSourceForBatch(opts.videoId, signal);
+              if (refreshed.source) {
+                resolved.source = refreshed.source;
+                resolved.poToken = refreshed.poToken ?? resolved.poToken;
+                const retryRes = await sliceAutoClipFromResolvedSource(
+                  refreshed.source,
+                  seg.startSec,
+                  seg.endSec,
+                  candidateRaw,
+                  signal,
+                  { skipSeparateAudio: skipExtraAudio }
+                );
+                if (retryRes.ok) {
+                  rawPath = candidateRaw;
+                  videoOnly = retryRes.videoOnly;
+                  separateAudioPath = retryRes.separateAudioPath ?? null;
+                  if (separateAudioPath) tempPaths.push(separateAudioPath);
+                  if (retryRes.audioFailed) skipExtraAudio = true;
+                }
+              }
+            }
+          }
+
+          // Last-resort yt-dlp section download if stream resolver failed
+          if (!rawPath && !signal.aborted) {
+            const ytDlpFallback = await downloadYouTubeClipViaYtDlpSection(
+              opts.videoId,
+              seg.startSec,
+              seg.endSec,
+              `vps-${jobId}-${i}`,
+              resolved.poToken,
+              signal
+            );
+            rawPath = ytDlpFallback.rawPath;
+            videoOnly = ytDlpFallback.videoOnly;
+            if (rawPath) tempPaths.push(rawPath);
+            if (ytDlpFallback.reason) resolved.reasons.push(ytDlpFallback.reason);
+          }
+
+          if (!rawPath) {
+            throw new Error(formatAutoClipStreamFailureHint(resolved.reasons));
+          }
+
+          // Optional separate audio recovery (never blocks video export)
+          let extraAudioPath: string | null = separateAudioPath;
+          const rawHasAudio = !videoOnly && !extraAudioPath && (await probeHasAudio(rawPath));
+          if (!rawHasAudio && !extraAudioPath && !skipExtraAudio && !signal.aborted) {
+            try {
+              extraAudioPath = await extractYouTubeAudioSlice(
+                opts.videoId,
+                seg.startSec,
+                segDur,
+                signal
+              );
+              if (extraAudioPath) {
+                tempPaths.push(extraAudioPath);
+              } else {
+                skipExtraAudio = true;
+              }
+            } catch {
+              extraAudioPath = null;
+              skipExtraAudio = true;
+            }
+          }
+
+          patchJob({
+            progressPct: Math.min(88, segBasePct + Math.round(35 / totalSegs)),
+            message:
+              totalSegs > 1
+                ? `Encoding segment ${i + 1} of ${totalSegs} (${opts.frameMode})...`
+                : `Encoding ${opts.frameMode} clip on VPS...`,
+          });
+
+          const segOutPath = path.join(MEDIA_DIR, `vps-seg-${jobId}-${i}.mp4`);
+          if (totalSegs > 1) tempPaths.push(segOutPath);
+
+          const renderSegment = async (includeAudio: boolean): Promise<void> => {
+            safeUnlinkQuiet(segOutPath);
+            const useExtraAudio = includeAudio && Boolean(extraAudioPath && fs.existsSync(extraAudioPath));
+            const ffmpegArgs: string[] = [
+              '-y',
+              '-threads',
+              String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+              '-fflags',
+              '+genpts+discardcorrupt',
+              '-err_detect',
+              'ignore_err',
+              '-i',
+              rawPath!,
+            ];
+            if (useExtraAudio && extraAudioPath) {
+              ffmpegArgs.push('-i', extraAudioPath);
+            }
+            ffmpegArgs.push(
+              '-t',
+              segDur.toFixed(2),
+              '-filter_complex',
+              filterSpec.filterComplex,
+              '-map',
+              filterSpec.outputMap
+            );
+            if (useExtraAudio) {
+              ffmpegArgs.push('-map', '1:a:0', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k', '-shortest');
+            } else if (includeAudio) {
+              ffmpegArgs.push('-map', '0:a?', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k');
+            } else {
+              ffmpegArgs.push('-an');
+            }
+            ffmpegArgs.push(
+              '-c:v',
+              'libx264',
+              '-preset',
+              SERVER_RESOURCE_PROFILE.x264Preset,
+              '-crf',
+              SERVER_RESOURCE_PROFILE.isLowResource ? '24' : '23',
+              '-r',
+              '30',
+              '-pix_fmt',
+              'yuv420p',
+              ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+              '-max_muxing_queue_size',
+              '1024',
+              '-movflags',
+              '+faststart',
+              segOutPath
+            );
+            await ffmpegQueue.enqueue(
+              () => execFileAsync('ffmpeg', ffmpegArgs, { timeout: renderTimeoutMs, signal }),
+              { signal }
+            );
+          };
+
+          try {
+            await renderSegment(true);
+            if (!fs.existsSync(segOutPath) || fs.statSync(segOutPath).size < 10_000) {
+              throw new Error('Rendered clip segment was empty.');
+            }
+          } catch (renderErr) {
+            if (signal.aborted) throw renderErr;
+            await renderSegment(false);
+            if (!fs.existsSync(segOutPath) || fs.statSync(segOutPath).size < 10_000) {
+              throw renderErr;
+            }
+          }
+
+          const segHasAudio = await probeHasAudio(segOutPath);
+          renderedSegmentPaths.push({ path: segOutPath, hasAudio: segHasAudio });
+        } finally {
+          if (rawPath) safeUnlinkQuiet(rawPath);
+          if (separateAudioPath) safeUnlinkQuiet(separateAudioPath);
+        }
+      }
+
+      if (signal.aborted) {
+        patchJob({ status: 'cancelled', message: 'Cancelled by user.' });
+        return;
+      }
+
+      if (renderedSegmentPaths.length === 0) {
+        throw new Error(formatAutoClipStreamFailureHint(resolved.reasons));
+      }
+
+      const mediaId = `vpsclip-${jobId}`;
+      const finalFileName = `${mediaId}.mp4`;
+      const finalMp4Path = path.join(MEDIA_DIR, finalFileName);
+
+      if (renderedSegmentPaths.length === 1) {
+        fs.renameSync(renderedSegmentPaths[0].path, finalMp4Path);
+      } else {
+        patchJob({
+          progressPct: 90,
+          message: `Stitching ${renderedSegmentPaths.length} segments into one MP4...`,
+        });
+
+        const concatListPath = path.join(MEDIA_DIR, `vps-concat-${jobId}.txt`);
+        tempPaths.push(concatListPath);
+        const allHaveAudio = renderedSegmentPaths.every((s) => s.hasAudio);
+        const listLines = renderedSegmentPaths
+          .map((s) => `file '${s.path.replace(/'/g, "'\\''")}'`)
+          .join('\n');
+        fs.writeFileSync(concatListPath, listLines, 'utf-8');
+
+        const concatArgs = [
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatListPath,
+          '-map',
+          '0:v:0',
+          ...(allHaveAudio ? ['-map', '0:a:0', '-c', 'copy'] : ['-an', '-c:v', 'copy']),
+          '-movflags',
+          '+faststart',
+          finalMp4Path,
+        ];
+
+        await ffmpegQueue.enqueue(
+          () => execFileAsync('ffmpeg', concatArgs, { timeout: 120_000, signal }),
+          { signal }
+        );
+      }
+
+      if (!fs.existsSync(finalMp4Path) || fs.statSync(finalMp4Path).size < 10_000) {
+        throw new Error('Final VPS clip file could not be created.');
+      }
+
+      mediaFileRegistry.set(finalFileName, finalMp4Path);
+      mediaFileRegistry.set(mediaId, finalMp4Path);
+
+      const hasAudio = await probeHasAudio(finalMp4Path);
+      const fallbackDur = opts.segments.reduce((acc, s) => acc + Math.max(1, s.endSec - s.startSec), 0);
+      const actualDur = await probeDuration(finalMp4Path, fallbackDur);
+      const posterUrl =
+        (await generatePosterFrame(finalMp4Path, mediaId)) ||
+        `https://i.ytimg.com/vi/${opts.videoId}/hqdefault.jpg`;
+
+      patchJob({
+        status: 'ready',
+        progressPct: 100,
+        message: 'Clip ready — opening ClipStudio...',
+        source: {
+          id: mediaId,
+          kind: 'upload',
+          title: opts.title || 'YouTube Clip',
+          author: 'YouTube',
+          duration: Math.round(actualDur * 10) / 10,
+          streamUrl: `/api/media/${finalFileName}`,
+          thumbnailUrl: posterUrl,
+          youtubeId: opts.videoId,
+          clipStartOffset: opts.segments[0]?.startSec ?? 0,
+          hasAudio,
+          embedOnly: false,
+        },
+      });
+    } catch (err) {
+      if (signal.aborted) {
+        patchJob({ status: 'cancelled', message: 'Cancelled by user.' });
+      } else {
+        const msg = extractCleanErrorMessage(err);
+        patchJob({
+          status: 'failed',
+          message: msg,
+          error: msg,
+        });
+      }
+    } finally {
+      vpsManualClipControllers.delete(jobId);
+      for (const p of tempPaths) {
+        safeUnlinkQuiet(p);
+      }
+    }
+  }
+
+  app.post('/api/youtube/vps-clip', (req, res) => {
+    pruneOldVpsManualClipJobs();
+    const body = (req.body ?? {}) as {
+      url?: string;
+      videoId?: string;
+      title?: string;
+      frameMode?: string;
+      fitMode?: string;
+      segments?: Array<{ startSec?: number; endSec?: number }>;
+    };
+
+    const videoId = extractYouTubeId(String(body.url || body.videoId || '').trim());
+    if (!videoId) {
+      res.status(400).json({ error: 'Please provide a valid YouTube link or video ID.' });
+      return;
+    }
+
+    const rawSegs = Array.isArray(body.segments) ? body.segments : [];
+    const validSegments = rawSegs
+      .map((s) => ({
+        startSec: Math.max(0, Number(s?.startSec) || 0),
+        endSec: Math.max(0, Number(s?.endSec) || 0),
+      }))
+      .filter((s) => Number.isFinite(s.startSec) && Number.isFinite(s.endSec) && s.endSec > s.startSec + 1)
+      .slice(0, 10);
+
+    if (validSegments.length === 0) {
+      res.status(400).json({ error: 'Select at least one clip segment (minimum 2 seconds).' });
+      return;
+    }
+
+    const totalSec = validSegments.reduce((sum, s) => sum + (s.endSec - s.startSec), 0);
+    if (totalSec > 185) {
+      res.status(400).json({ error: 'Total selected duration cannot exceed 3 minutes.' });
+      return;
+    }
+
+    const frameMode: AutoClipAspect =
+      body.frameMode === '16:9' ||
+      body.frameMode === '9:16' ||
+      body.frameMode === '4:5' ||
+      body.frameMode === '1:1'
+        ? body.frameMode
+        : '9:16';
+
+    const fitMode: AutoClipFitMode = body.fitMode === 'crop' ? 'crop' : 'blur';
+    const cleanTitle =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : 'YouTube Clip';
+
+    const jobId = crypto.randomBytes(8).toString('hex');
+    const now = Date.now();
+    const job: VpsManualClipJob = {
+      id: jobId,
+      videoId,
+      title: cleanTitle,
+      status: 'queued',
+      progressPct: 5,
+      message: 'Queued on VPS...',
+      createdAt: now,
+      updatedAt: now,
+    };
+    vpsManualClipJobs.set(jobId, job);
+
+    void runVpsManualClipJob(jobId, {
+      videoId,
+      title: cleanTitle,
+      frameMode,
+      fitMode,
+      segments: validSegments,
+    });
+
+    res.json({
+      jobId,
+      status: job.status,
+      progressPct: job.progressPct,
+      message: job.message,
+    });
+  });
+
+  app.get('/api/youtube/vps-clip/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const job = vpsManualClipJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'VPS clip job not found.' });
+      return;
+    }
+    res.json({
+      id: job.id,
+      status: job.status,
+      progressPct: job.progressPct,
+      message: job.message,
+      source: job.source,
+      error: job.error,
+    });
+  });
+
+  app.post('/api/youtube/vps-clip/:jobId/cancel', (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const ctrl = vpsManualClipControllers.get(jobId);
+    if (ctrl) {
+      ctrl.abort();
+    }
+    const job = vpsManualClipJobs.get(jobId);
+    if (job && (job.status === 'queued' || job.status === 'processing')) {
+      vpsManualClipJobs.set(jobId, {
+        ...job,
+        status: 'cancelled',
+        message: 'Cancelled by user.',
+        updatedAt: Date.now(),
+      });
+    }
+    res.json({ ok: true });
   });
 
   if (process.env.NODE_ENV === 'production') {

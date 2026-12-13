@@ -418,7 +418,7 @@ export function pickAutoClipSegments(input: PickAutoClipSegmentsInput): {
         : seg.title,
   }));
 
-  const detectionSummary = `Zero-cost auto scan (${Array.from(usedSignals).join(' + ')})`;
+  const detectionSummary = `Auto scan (${Array.from(usedSignals).join(' + ')})`;
   return { segments: finalized, detectionSummary };
 }
 

@@ -64,13 +64,6 @@ function formatBytes(bytes?: number): string {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
-function formatRemainingHours(expiresAt: number): string {
-  const diffMs = expiresAt - Date.now();
-  if (diffMs <= 0) return 'Expiring soon';
-  const hrs = Math.ceil(diffMs / (60 * 60 * 1000));
-  return `${hrs}h left`;
-}
-
 function parseTimeToSec(raw: string): number {
   const clean = raw.trim();
   if (!clean) return 0;
@@ -244,9 +237,6 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
               My Clips
             </h1>
           </div>
-          <span className="hidden md:inline text-[12px] text-black/45 truncate">
-            · Zero-cost VPS Auto-Clipper · 48h storage
-          </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -255,6 +245,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
             onClick={onRefresh}
             disabled={loading}
             title="Refresh clips"
+            aria-label="Refresh clips"
             className="h-9 w-9 rounded-lg border border-black/[0.08] bg-white hover:bg-black/[0.03] flex items-center justify-center text-black/65 cursor-pointer transition-colors"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -271,10 +262,11 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
             type="button"
             onClick={() => setShowNewBatch((v) => !v)}
             data-testid="my-clips-new-batch-btn"
-            className="h-9 px-3.5 rounded-lg bg-[#0071E3] hover:bg-[#0064C9] text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+            aria-label="New Auto-Clip Batch"
+            title="New Auto-Clip Batch"
+            className="h-9 w-9 rounded-lg bg-[#0071E3] hover:bg-[#0064C9] text-white flex items-center justify-center cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4" />
-            <span>New Auto-Clip Batch</span>
           </button>
         </div>
       </header>
@@ -323,7 +315,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                   VPS YouTube Auto-Clipper
                 </h2>
                 <p className="text-[12px] text-black/55 mt-0.5">
-                  Automatically finds highlights using YouTube Most Replayed heatmap, chapters, and speech hooks ($0 AI cost), then renders up to 10 clips in the background.
+                  Automatically finds highlights using YouTube Most Replayed heatmap, chapters, and speech hooks, then renders up to 10 clips in the background.
                 </p>
               </div>
               <button
@@ -367,7 +359,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                           : 'text-black/55 hover:text-black'
                       }`}
                     >
-                      Auto ($0)
+                      Auto
                     </button>
                     <button
                       type="button"
@@ -564,12 +556,12 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
           <section className="space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-[13px] font-semibold uppercase tracking-wider text-black/55">
-                VPS Batch Queue ({jobs.length})
+                CLIPS ({jobs.length})
               </h2>
               {activeJobs.length > 0 && (
                 <span className="text-[12px] text-[#0071E3] font-medium flex items-center gap-1.5">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Live updating every 2.5s
+                  Working…
                 </span>
               )}
             </div>
@@ -726,9 +718,6 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                 </button>
               ))}
             </div>
-            <div className="text-[12px] text-black/45">
-              Clips auto-clean after 48h to protect VPS storage
-            </div>
           </div>
 
           {/* Clips Grid or Empty State */}
@@ -741,13 +730,13 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                 <Film className="w-6 h-6" />
               </div>
               <h3 className="text-[16px] font-semibold text-[#111214]">
-                {clips.length === 0 ? 'No auto-generated clips yet' : 'No clips match this filter'}
+                {clips.length === 0 ? 'Generate more Clips' : 'No clips match this filter'}
               </h3>
-              <p className="text-[13px] text-black/55 max-w-md">
-                {clips.length === 0
-                  ? 'Paste any YouTube link and let the VPS automatically cut, reframe, and export up to 10 clips at $0 AI cost. Your finished clips wait right here.'
-                  : 'Switch filter tabs or start a new YouTube Auto-Clipper batch.'}
-              </p>
+              {clips.length > 0 && (
+                <p className="text-[13px] text-black/55 max-w-md">
+                  Switch filter tabs or start a new YouTube Auto-Clipper batch.
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => setShowNewBatch(true)}
@@ -857,9 +846,6 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                               {clip.status}
                             </span>
                           )}
-                          <span className="text-black/40 font-mono-tabular">
-                            {formatRemainingHours(clip.expiresAt)}
-                          </span>
                         </div>
                       </div>
 
