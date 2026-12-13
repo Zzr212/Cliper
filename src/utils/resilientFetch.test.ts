@@ -285,3 +285,48 @@ test('downloadUrlToFileIpv4 downloads in bounded Range chunks and supports stopA
   }
 });
 
+test('createIpv4StreamProxy automatically retries transient 503 mid-stream chunk without dropping client', async () => {
+  const fullData = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  let failedChunk2Once = false;
+
+  const server = http.createServer((req, res) => {
+    const range = String(req.headers.range || '');
+    const m = range.match(/^bytes=(\d+)-(\d+)$/);
+    assert(m, `Expected bounded Range header, got ${range}`);
+    const start = Number(m[1]);
+    const end = Math.min(fullData.length - 1, Number(m[2]));
+    if (start === 10 && !failedChunk2Once) {
+      failedChunk2Once = true;
+      res.writeHead(503);
+      res.end('Transient CDN busy');
+      return;
+    }
+    const slice = fullData.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Type': 'video/mp4',
+      'Content-Range': `bytes ${start}-${end}/${fullData.length}`,
+      'Content-Length': String(slice.length),
+      'Accept-Ranges': 'bytes',
+    });
+    res.end(slice);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const proxy = await createIpv4StreamProxy(`http://127.0.0.1:${address.port}/video.mp4`, {
+    chunkBytes: 10,
+  });
+
+  try {
+    const r = await fetch(proxy.proxyUrl, { headers: { Range: 'bytes=0-' } });
+    assert.equal(r.status, 206);
+    assert.equal(await r.text(), fullData.toString());
+    assert.equal(failedChunk2Once, true);
+  } finally {
+    await proxy.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+

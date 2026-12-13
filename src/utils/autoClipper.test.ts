@@ -77,11 +77,12 @@ test('pickAutoClipSegments supports manual timestamp batch and clamps to 10 clip
   assert.equal(segments[0].title, 'Part 1');
 });
 
-test('buildAutoClipFfmpegFilter builds ambient blur-fill for 9:16 and center crop for cover', () => {
+test('buildAutoClipFfmpegFilter builds fast low-RAM ambient blur-fill for 9:16 and center crop for cover', () => {
   const blur916 = buildAutoClipFfmpegFilter('9:16', 'blur');
   assert.equal(blur916.width, 720);
   assert.equal(blur916.height, 1280);
-  assert.match(blur916.filterComplex, /gblur=sigma=24/);
+  assert.match(blur916.filterComplex, /scale=180:320/);
+  assert.match(blur916.filterComplex, /boxblur=6:2/);
 
   const cover11 = buildAutoClipFfmpegFilter('1:1', 'cover');
   assert.equal(cover11.width, 720);

@@ -940,11 +940,25 @@ function extractCleanErrorMessage(err: unknown): string {
   } catch {
     // Not raw JSON
   }
-  if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
+  const isGenuine503 =
+    /\b(?:http(?:\s+error)?\s*503|status(?:\s+code)?\s*[:=]?\s*503|503\s+service\s+unavailable|service\s+unavailable)\b/i.test(
+      raw
+    ) || /\bUNAVAILABLE\b/.test(raw);
+  if (isGenuine503) {
     return 'Service is temporarily busy. Please try again in a few seconds.';
   }
   if (raw.includes('Command failed: ffmpeg') || raw.includes('ffmpeg version')) {
-    return 'This video has no valid audio stream or uses an unsupported format. Try a video file with audio enabled.';
+    const stderrLines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('Command failed:'));
+    const meaningful = [...stderrLines]
+      .reverse()
+      .find((l) => /error|invalid|killed|timed out|no space|cannot|failed|403|404|503/i.test(l));
+    if (meaningful && meaningful.length <= 180) {
+      return `Video processing error: ${meaningful}`;
+    }
+    return 'Video processing failed on this clip. Click Retry Failed to try again.';
   }
   return raw;
 }
@@ -8276,8 +8290,9 @@ ${lines}
     startSec: number,
     endSec: number,
     outPath: string,
-    signal?: AbortSignal
-  ): Promise<{ ok: boolean; videoOnly: boolean }> {
+    signal?: AbortSignal,
+    options?: { skipSeparateAudio?: boolean }
+  ): Promise<{ ok: boolean; videoOnly: boolean; separateAudioPath?: string | null; audioFailed?: boolean }> {
     const safeStart = Math.max(0, startSec);
     const safeDur = Math.max(4, endSec - startSec);
     const cleanupOut = () => safeUnlinkQuiet(outPath);
@@ -8297,9 +8312,11 @@ ${lines}
           '-y',
           '-threads',
           String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+          '-fflags',
+          '+genpts+discardcorrupt',
           ...(hdrStr ? ['-headers', `${hdrStr}\r\n`] : []),
           '-rw_timeout',
-          '15000000',
+          '20000000',
           '-reconnect',
           '1',
           '-reconnect_streamed',
@@ -8313,12 +8330,16 @@ ${lines}
           '-i',
           source.videoUrl,
           ...(videoOnly ? ['-an', '-c:v', 'copy'] : ['-c', 'copy']),
+          '-avoid_negative_ts',
+          'make_zero',
+          '-max_muxing_queue_size',
+          '1024',
           '-movflags',
           '+faststart',
           outPath,
         ];
         try {
-          await execFileAsync('ffmpeg', args, { timeout: 95_000, signal });
+          await execFileAsync('ffmpeg', args, { timeout: 110_000, signal });
           return fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000;
         } catch {
           return false;
@@ -8331,82 +8352,17 @@ ${lines}
       return { ok: false, videoOnly: true };
     }
 
-    // Direct stream path via Local IPv4 Range Proxy (1.5 MB anti-throttling chunks!)
+    // Sequential Single-Connection IPv4 Range Proxy (4 MB chunks + auto-retry on transient 502/503/429):
+    // Always slice VIDEO first with 1 single connection so YouTube CDN never throttles or deadlocks!
     let videoProxy: Awaited<ReturnType<typeof createIpv4StreamProxy>> | null = null;
-    let audioProxy: Awaited<ReturnType<typeof createIpv4StreamProxy>> | null = null;
+    let videoSliced = false;
     try {
       videoProxy = await createIpv4StreamProxy(source.videoUrl, {
         headers: source.headers,
-        timeoutMs: 25_000,
+        timeoutMs: 28_000,
+        chunkBytes: 4 * 1024 * 1024,
       });
 
-      // Attempt 1: Video + Audio together (if audioUrl was resolved)
-      if (source.audioUrl && !signal?.aborted) {
-        try {
-          audioProxy = await createIpv4StreamProxy(source.audioUrl, {
-            headers: source.headers,
-            timeoutMs: 25_000,
-          });
-          cleanupOut();
-          await execFileAsync(
-            'ffmpeg',
-            [
-              '-y',
-              '-threads',
-              String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-              '-rw_timeout',
-              '15000000',
-              '-reconnect',
-              '1',
-              '-reconnect_streamed',
-              '1',
-              '-reconnect_delay_max',
-              '2',
-              '-ss',
-              safeStart.toFixed(2),
-              '-t',
-              safeDur.toFixed(2),
-              '-i',
-              videoProxy.proxyUrl,
-              '-ss',
-              safeStart.toFixed(2),
-              '-t',
-              safeDur.toFixed(2),
-              '-i',
-              audioProxy.proxyUrl,
-              '-map',
-              '0:v:0',
-              '-map',
-              '1:a:0',
-              '-c:v',
-              'copy',
-              '-c:a',
-              'aac',
-              '-b:a',
-              '128k',
-              '-shortest',
-              '-movflags',
-              '+faststart',
-              outPath,
-            ],
-            { timeout: 95_000, signal }
-          );
-          if (fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000) {
-            return { ok: true, videoOnly: false };
-          }
-        } catch {
-          // Fall straight through to Video-Only guarantee!
-        } finally {
-          if (audioProxy) {
-            await audioProxy.close().catch(() => {});
-            audioProxy = null;
-          }
-        }
-      }
-
-      if (signal?.aborted) return { ok: false, videoOnly: true };
-
-      // Attempt 2: Guaranteed Video-Only (or progressive) slice — never blocked by audio!
       for (const mode of ['copy', 'transcode'] as const) {
         if (signal?.aborted) break;
         cleanupOut();
@@ -8417,14 +8373,18 @@ ${lines}
               '-y',
               '-threads',
               String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+              '-fflags',
+              '+genpts+discardcorrupt',
+              '-err_detect',
+              'ignore_err',
               '-rw_timeout',
-              '15000000',
+              '20000000',
               '-reconnect',
               '1',
               '-reconnect_streamed',
               '1',
               '-reconnect_delay_max',
-              '2',
+              '3',
               '-ss',
               safeStart.toFixed(2),
               '-t',
@@ -8433,26 +8393,114 @@ ${lines}
               videoProxy.proxyUrl,
               ...(mode === 'copy'
                 ? ['-map', '0:v:0', '-map', '0:a?', '-c', 'copy']
-                : ['-map', '0:v:0', '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p']),
+                : [
+                    '-map',
+                    '0:v:0',
+                    '-an',
+                    '-c:v',
+                    'libx264',
+                    '-preset',
+                    'ultrafast',
+                    '-crf',
+                    '24',
+                    '-pix_fmt',
+                    'yuv420p',
+                    ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+                  ]),
+              '-avoid_negative_ts',
+              'make_zero',
+              '-max_muxing_queue_size',
+              '1024',
               '-movflags',
               '+faststart',
               outPath,
             ],
-            { timeout: 100_000, signal }
+            { timeout: 115_000, signal }
           );
           if (fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000) {
-            return { ok: true, videoOnly: !source.audioUrl };
+            videoSliced = true;
+            break;
           }
         } catch {
-          // Try transcode mode if stream copy failed on webm/vp9 inside mp4
+          // Try transcode mode if stream copy failed on VP9/WebM inside MP4
         }
       }
-
-      cleanupOut();
-      return { ok: false, videoOnly: true };
     } finally {
       if (videoProxy) await videoProxy.close().catch(() => {});
     }
+
+    if (!videoSliced || signal?.aborted) {
+      cleanupOut();
+      return { ok: false, videoOnly: true };
+    }
+
+    // Step 2 (strictly OPTIONAL, sequential, never fails the clip!): slice separate audio stream if present
+    let separateAudioPath: string | null = null;
+    let audioFailed = false;
+    if (source.audioUrl && !options?.skipSeparateAudio && !signal?.aborted) {
+      const audioOut = `${outPath}.audio.m4a`;
+      let audioProxy: Awaited<ReturnType<typeof createIpv4StreamProxy>> | null = null;
+      try {
+        audioProxy = await createIpv4StreamProxy(source.audioUrl, {
+          headers: source.headers,
+          timeoutMs: 22_000,
+          chunkBytes: 1536 * 1024,
+        });
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-fflags',
+            '+genpts+discardcorrupt',
+            '-rw_timeout',
+            '15000000',
+            '-reconnect',
+            '1',
+            '-reconnect_streamed',
+            '1',
+            '-reconnect_delay_max',
+            '2',
+            '-ss',
+            safeStart.toFixed(2),
+            '-t',
+            safeDur.toFixed(2),
+            '-i',
+            audioProxy.proxyUrl,
+            '-vn',
+            '-c:a',
+            'aac',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-b:a',
+            '128k',
+            audioOut,
+          ],
+          { timeout: 55_000, signal }
+        );
+        if (fs.existsSync(audioOut) && fs.statSync(audioOut).size > 4_000) {
+          separateAudioPath = audioOut;
+        } else {
+          safeUnlinkQuiet(audioOut);
+          audioFailed = true;
+        }
+      } catch {
+        safeUnlinkQuiet(audioOut);
+        audioFailed = true;
+      } finally {
+        if (audioProxy) await audioProxy.close().catch(() => {});
+      }
+    }
+
+    return {
+      ok: true,
+      videoOnly: !separateAudioPath && Boolean(source.audioUrl),
+      separateAudioPath,
+      audioFailed,
+    };
   }
 
   /**
@@ -8714,7 +8762,19 @@ ${lines}
       let completedCount = plannedClips.filter((c) => c.status === 'ready').length;
       let failedCount = 0;
       let skipExtraAudioThisBatch = false;
-      let refreshedOnce = false;
+      let refreshCount = 0;
+      const sleepMs = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, ms);
+          signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(t);
+              resolve();
+            },
+            { once: true }
+          );
+        });
 
       for (let i = 0; i < plannedClips.length; i += 1) {
         if (signal.aborted) break;
@@ -8723,42 +8783,56 @@ ${lines}
           continue;
         }
 
+        // Gentle pacing between clips avoids YouTube CDN burst 503/429 throttling on VPS IPs
+        if (i > 0) {
+          await sleepMs(750);
+          if (signal.aborted) break;
+        }
+
         autoClipStore.updateClip(clip.id, { status: 'processing', error: undefined });
         autoClipStore.updateJob(jobId, {
           statusMessage: `Rendering clip ${i + 1} of ${plannedClips.length} (${clip.title})...`,
         });
 
         let rawPath: string | null = null;
+        let separateAudioPath: string | null = null;
         try {
           const rawCandidatePath = path.join(WORK_DIR, `autoclip-raw-${clip.id}-${Date.now()}.mp4`);
           let videoOnly = true;
 
-          // Primary fast path: slice from batch-resolved stream via local IPv4 proxy
+          // Primary fast path: slice from batch-resolved stream via sequential single-connection IPv4 proxy
+          // with up to 2 automatic retries + stream refresh if CDN returns a transient error or URL expires
           if (resolved.source) {
-            let sliced = await sliceAutoClipFromResolvedSource(
-              resolved.source,
-              clip.startSec,
-              clip.endSec,
-              rawCandidatePath,
-              signal
-            );
-            // If URL expired mid-batch, re-resolve ONCE and retry this clip
-            if (!sliced.ok && !refreshedOnce && !signal.aborted) {
-              refreshedOnce = true;
-              resolved = await resolveYouTubeVideoSourceForBatch(job.youtubeId, signal);
-              if (resolved.source) {
-                sliced = await sliceAutoClipFromResolvedSource(
-                  resolved.source,
-                  clip.startSec,
-                  clip.endSec,
-                  rawCandidatePath,
-                  signal
-                );
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const activeSource = resolved.source;
+              if (signal.aborted || !activeSource) break;
+              const sliced = await sliceAutoClipFromResolvedSource(
+                activeSource,
+                clip.startSec,
+                clip.endSec,
+                rawCandidatePath,
+                signal,
+                { skipSeparateAudio: skipExtraAudioThisBatch }
+              );
+              if (sliced.audioFailed) {
+                skipExtraAudioThisBatch = true;
               }
-            }
-            if (sliced.ok && fs.existsSync(rawCandidatePath)) {
-              rawPath = rawCandidatePath;
-              videoOnly = sliced.videoOnly;
+              if (sliced.ok && fs.existsSync(rawCandidatePath)) {
+                rawPath = rawCandidatePath;
+                videoOnly = sliced.videoOnly;
+                separateAudioPath = sliced.separateAudioPath || null;
+                break;
+              }
+              if (attempt === 0 && !signal.aborted) {
+                await sleepMs(1200);
+                if (!signal.aborted && refreshCount < 3) {
+                  refreshCount += 1;
+                  const fresh = await resolveYouTubeVideoSourceForBatch(job.youtubeId, signal);
+                  if (fresh.source) {
+                    resolved = fresh;
+                  }
+                }
+              }
             }
           }
 
@@ -8787,11 +8861,11 @@ ${lines}
             continue;
           }
 
-          // Audio is strictly OPTIONAL: try once if missing, and if blocked, skip audio lookup for remaining clips
-          // so all 10 clips still export fast as video-only ready for manual Sync Audio later!
-          let extraAudioPath: string | null = null;
-          const rawHasAudio = !videoOnly && (await probeHasAudio(rawPath));
-          if (!rawHasAudio && !skipExtraAudioThisBatch && !signal.aborted) {
+          // Audio is strictly OPTIONAL: reuse separateAudioPath if already sliced, otherwise try extractYouTubeAudioSlice once;
+          // if blocked, skip audio lookup for all remaining clips so every clip exports cleanly as video-only!
+          let extraAudioPath: string | null = separateAudioPath;
+          const rawHasAudio = !videoOnly && !extraAudioPath && (await probeHasAudio(rawPath));
+          if (!rawHasAudio && !extraAudioPath && !skipExtraAudioThisBatch && !signal.aborted) {
             try {
               extraAudioPath = await extractYouTubeAudioSlice(
                 job.youtubeId,
@@ -8812,48 +8886,74 @@ ${lines}
           const outMp4Path = path.join(MEDIA_DIR, outFileName);
           const filterSpec = buildAutoClipFfmpegFilter(clip.aspect, clip.fitMode);
           const clipDur = Math.max(4, clip.endSec - clip.startSec);
+          const renderTimeoutMs = Math.max(180_000, SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs);
 
-          const ffmpegArgs: string[] = [
-            '-y',
-            '-threads',
-            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-            '-i',
-            rawPath,
-          ];
-          if (extraAudioPath && fs.existsSync(extraAudioPath)) {
-            ffmpegArgs.push('-i', extraAudioPath);
-          }
-          ffmpegArgs.push(
-            '-t',
-            clipDur.toFixed(2),
-            '-filter_complex',
-            filterSpec.filterComplex,
-            '-map',
-            filterSpec.outputMap
-          );
-          if (extraAudioPath && fs.existsSync(extraAudioPath)) {
-            ffmpegArgs.push('-map', '1:a:0', '-c:a', 'aac', '-b:a', '128k', '-shortest');
-          } else {
-            ffmpegArgs.push('-map', '0:a?', '-c:a', 'aac', '-b:a', '128k');
-          }
-          ffmpegArgs.push(
-            '-c:v',
-            'libx264',
-            '-preset',
-            'veryfast',
-            '-crf',
-            '23',
-            '-pix_fmt',
-            'yuv420p',
-            '-movflags',
-            '+faststart',
-            outMp4Path
-          );
+          const runClipRender = async (includeAudio: boolean): Promise<void> => {
+            safeUnlinkQuiet(outMp4Path);
+            const useExtraAudio = includeAudio && Boolean(extraAudioPath && fs.existsSync(extraAudioPath));
+            const ffmpegArgs: string[] = [
+              '-y',
+              '-threads',
+              String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+              '-fflags',
+              '+genpts+discardcorrupt',
+              '-err_detect',
+              'ignore_err',
+              '-i',
+              rawPath!,
+            ];
+            if (useExtraAudio && extraAudioPath) {
+              ffmpegArgs.push('-i', extraAudioPath);
+            }
+            ffmpegArgs.push(
+              '-t',
+              clipDur.toFixed(2),
+              '-filter_complex',
+              filterSpec.filterComplex,
+              '-map',
+              filterSpec.outputMap
+            );
+            if (useExtraAudio) {
+              ffmpegArgs.push('-map', '1:a:0', '-c:a', 'aac', '-b:a', '128k', '-shortest');
+            } else if (includeAudio) {
+              ffmpegArgs.push('-map', '0:a?', '-c:a', 'aac', '-b:a', '128k');
+            } else {
+              ffmpegArgs.push('-an');
+            }
+            ffmpegArgs.push(
+              '-c:v',
+              'libx264',
+              '-preset',
+              SERVER_RESOURCE_PROFILE.x264Preset,
+              '-crf',
+              SERVER_RESOURCE_PROFILE.isLowResource ? '24' : '23',
+              '-pix_fmt',
+              'yuv420p',
+              ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+              '-max_muxing_queue_size',
+              '1024',
+              '-movflags',
+              '+faststart',
+              outMp4Path
+            );
+            await ffmpegQueue.enqueue(
+              () => execFileAsync('ffmpeg', ffmpegArgs, { timeout: renderTimeoutMs, signal }),
+              { signal }
+            );
+          };
 
-          await execFileAsync('ffmpeg', ffmpegArgs, { timeout: 150_000, signal });
-
-          if (!fs.existsSync(outMp4Path) || fs.statSync(outMp4Path).size < 10_000) {
-            throw new Error('Rendered clip file was empty.');
+          // Render with audio first; if an audio stream causes an FFmpeg mux/PTS error, automatically fall back to clean Video-Only!
+          try {
+            await runClipRender(true);
+            if (!fs.existsSync(outMp4Path) || fs.statSync(outMp4Path).size < 10_000) {
+              throw new Error('Rendered clip file was empty.');
+            }
+          } catch (renderErr) {
+            if (signal.aborted) throw renderErr;
+            await runClipRender(false);
+            if (!fs.existsSync(outMp4Path) || fs.statSync(outMp4Path).size < 10_000) {
+              throw renderErr;
+            }
           }
 
           mediaFileRegistry.set(outFileName, outMp4Path);
@@ -8890,6 +8990,7 @@ ${lines}
           autoClipStore.updateJob(jobId, { failedClips: failedCount });
         } finally {
           if (rawPath) safeUnlinkQuiet(rawPath);
+          if (separateAudioPath) safeUnlinkQuiet(separateAudioPath);
         }
       }
 

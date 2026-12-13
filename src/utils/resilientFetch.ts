@@ -713,8 +713,9 @@ export async function createIpv4StreamProxy(
     let currentOffset = requestedStart;
     let currentUrl = initialRemoteUrl;
     let isFirstChunk = true;
+    const maxChunkRetries = 2;
 
-    const fetchNextChunk = (redirectCount = 0) => {
+    const fetchNextChunk = (redirectCount = 0, retryAttempt = 0) => {
       if (clientRes.destroyed || clientRes.writableEnded) return;
 
       const parsedUrl = new URL(currentUrl);
@@ -734,6 +735,26 @@ export async function createIpv4StreamProxy(
       } else if (clientRangeHeader) {
         reqHeaders.Range = clientRangeHeader;
       }
+
+      let chunkBytesEmitted = 0;
+      const scheduleChunkRetry = (): boolean => {
+        if (retryAttempt >= maxChunkRetries || clientRes.destroyed || clientRes.writableEnded) {
+          return false;
+        }
+        // Only retry if we haven't already pushed partial bytes of this chunk (or advance offset cleanly!)
+        if (chunkBytesEmitted > 0 && useChunking) {
+          currentOffset += chunkBytesEmitted;
+        } else if (chunkBytesEmitted > 0 && !useChunking) {
+          return false;
+        }
+        const delayMs = retryAttempt === 0 ? 350 : 900;
+        setTimeout(() => {
+          if (!clientRes.destroyed && !clientRes.writableEnded) {
+            fetchNextChunk(0, retryAttempt + 1);
+          }
+        }, delayMs);
+        return true;
+      };
 
       const upstreamReq = transport.request(
         parsedUrl,
@@ -759,8 +780,15 @@ export async function createIpv4StreamProxy(
             upRes.resume();
             activeUpstreams.delete(upstreamReq);
             currentUrl = new URL(location, parsedUrl).toString();
-            fetchNextChunk(redirectCount + 1);
+            fetchNextChunk(redirectCount + 1, retryAttempt);
             return;
+          }
+
+          // Automatically retry transient CDN 502/503/429/500 blips before failing the FFmpeg stream!
+          if ((status === 502 || status === 503 || status === 429 || status === 500) && retryAttempt < maxChunkRetries) {
+            upRes.resume();
+            activeUpstreams.delete(upstreamReq);
+            if (scheduleChunkRetry()) return;
           }
 
           const cr = parseContentRangeHeader(upRes.headers['content-range']);
@@ -824,6 +852,7 @@ export async function createIpv4StreamProxy(
           upRes.on('data', (chunk: Buffer) => {
             if (clientRes.destroyed) return;
             chunkBytesReceived += chunk.length;
+            chunkBytesEmitted += chunk.length;
             const canContinue = clientRes.write(chunk);
             if (!canContinue) {
               upRes.pause();
@@ -845,11 +874,12 @@ export async function createIpv4StreamProxy(
               clientRes.end();
               return;
             }
-            fetchNextChunk(0);
+            fetchNextChunk(0, 0);
           });
 
           upRes.on('error', () => {
             activeUpstreams.delete(upstreamReq);
+            if (scheduleChunkRetry()) return;
             if (!clientRes.destroyed) clientRes.destroy();
           });
         }
@@ -868,6 +898,7 @@ export async function createIpv4StreamProxy(
       });
       upstreamReq.on('error', () => {
         activeUpstreams.delete(upstreamReq);
+        if (scheduleChunkRetry()) return;
         if (!clientRes.headersSent) {
           clientRes.writeHead(502);
           clientRes.end();
@@ -878,7 +909,7 @@ export async function createIpv4StreamProxy(
       upstreamReq.end();
     };
 
-    fetchNextChunk(0);
+    fetchNextChunk(0, 0);
   };
 
   const server = http.createServer((req, res) => {

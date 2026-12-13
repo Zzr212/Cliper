@@ -439,10 +439,12 @@ export function buildAutoClipFfmpegFilter(
   const { w, h } = dims[aspect] ?? dims['9:16'];
 
   if (fitMode === 'blur' && aspect !== '16:9') {
-    // Smooth ambient blurred backdrop behind centered full-frame foreground (zero black bars!)
+    // Smooth ambient blurred backdrop computed at 1/4 resolution (~16x faster & lower RAM on small VPS!)
+    const bw = Math.max(64, Math.round(w / 4 / 2) * 2);
+    const bh = Math.max(64, Math.round(h / 4 / 2) * 2);
     const filterComplex = [
       `[0:v]split=2[bg][fg]`,
-      `[bg]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},gblur=sigma=24,eq=brightness=-0.08:saturation=1.12[bgblur]`,
+      `[bg]scale=${bw}:${bh}:force_original_aspect_ratio=increase,crop=${bw}:${bh},boxblur=6:2,scale=${w}:${h}:flags=bilinear,eq=brightness=-0.08:saturation=1.12[bgblur]`,
       `[fg]scale=${w}:${h}:force_original_aspect_ratio=decrease[fgfit]`,
       `[bgblur][fgfit]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]`,
     ].join(';');
