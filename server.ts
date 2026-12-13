@@ -84,7 +84,11 @@ import {
   AUTO_CLIP_RETENTION_MS,
   AutoClipStore,
   buildAutoClipFfmpegFilter,
+  buildAutoClipYtDlpExtractorArgs,
+  formatAutoClipStreamFailureHint,
+  parseMirrorVideoStreams,
   pickAutoClipSegments,
+  selectBestAutoClipVideoFormats,
   type SimpleTranscriptLine,
   type YouTubeChapterMarker,
   type YouTubeHeatmapPoint,
@@ -7483,6 +7487,7 @@ ${lines}
     // 2. yt-dlp single JSON metadata (gives exact duration + Most Replayed Heatmap + Chapters for $0!)
     const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const cookieArgs = buildAutoClipYtDlpCookieArgs();
+    const proxyArgs = process.env.YT_PROXY?.trim() ? ['--proxy', process.env.YT_PROXY.trim()] : [];
     const metaArgs = [
       '--js-runtimes',
       'node',
@@ -7493,6 +7498,8 @@ ${lines}
       '--cache-dir',
       YT_CACHE_DIR,
       ...cookieArgs,
+      ...proxyArgs,
+      ...buildAutoClipYtDlpExtractorArgs(),
       '--dump-single-json',
       watchUrl,
     ];
@@ -7561,17 +7568,45 @@ ${lines}
       // Transcript optional
     }
 
-    // Fallback duration if YouTube metadata was restricted
-    if (durationSec <= 0) {
+    // 4. ANDROID_VR player metadata fallback if yt-dlp metadata was restricted on this VPS IP
+    if (durationSec <= 0 && !signal?.aborted) {
+      const vrDeadline = createDeadlineSignal(signal, 6000);
+      try {
+        const vrSpec = buildTvPlayerRequest(videoId, 0, 'android_vr');
+        const vrRes = await resilientServerFetch(vrSpec.url, {
+          method: 'POST',
+          headers: vrSpec.headers,
+          body: vrSpec.body,
+          signal: vrDeadline.signal,
+        });
+        if (vrRes.ok) {
+          const vrJson = (await vrRes.json()) as {
+            videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
+          };
+          if (vrJson.videoDetails?.title) title = vrJson.videoDetails.title;
+          if (vrJson.videoDetails?.author) author = vrJson.videoDetails.author;
+          const len = Number.parseInt(vrJson.videoDetails?.lengthSeconds || '0', 10);
+          if (Number.isFinite(len) && len > 5) durationSec = len;
+        }
+      } catch {
+        // Keep fallback
+      } finally {
+        vrDeadline.dispose();
+      }
+    }
+
+    // 5. Innertube fallback duration
+    if (durationSec <= 0 && !signal?.aborted) {
       try {
         const { ClientType, Log } = await import('youtubei.js');
         Log.setLevel(Log.Level.NONE);
         const yt = await Innertube.create({
-          client_type: ClientType.WEB,
+          client_type: ClientType.IOS,
           retrieve_player: false,
           enable_session_cache: false,
+          fetch: resilientServerFetch as unknown as typeof fetch,
         });
-        const info = await yt.getInfo(videoId);
+        const info = await yt.getBasicInfo(videoId);
         if (info.basic_info?.title) title = info.basic_info.title;
         if (info.basic_info?.author) author = info.basic_info.author;
         if (info.basic_info?.duration && info.basic_info.duration > 5) {
@@ -7586,26 +7621,864 @@ ${lines}
     return { title, author, thumbnailUrl, durationSec, heatmap, chapters, transcript };
   }
 
-  async function downloadYouTubeClipRawSlice(
+  interface ResolvedAutoClipVideoSource {
+    videoUrl: string;
+    audioUrl?: string;
+    isHls?: boolean;
+    headers: Record<string, string>;
+    clientLabel: string;
+    poToken?: string;
+  }
+
+  async function probeAutoClipStreamUrl(
+    url: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+    options?: { isHls?: boolean; adHoldDelayMs?: number }
+  ): Promise<boolean> {
+    if (!url || signal?.aborted) return false;
+    const probeOnce = async (hdrs: Record<string, string>): Promise<number> => {
+      const dl = createDeadlineSignal(signal, 6000);
+      try {
+        const res = await resilientServerFetch(url, {
+          method: 'GET',
+          headers: options?.isHls ? hdrs : { ...hdrs, Range: 'bytes=0-2047' },
+          signal: dl.signal,
+        });
+        if (res.body) {
+          res.body.cancel().catch(() => {});
+        }
+        return res.status;
+      } finally {
+        dl.dispose();
+      }
+    };
+
+    try {
+      const status = await probeOnce(headers);
+      if (status >= 200 && status < 300) return true;
+      if (status === 403 && options?.adHoldDelayMs && options.adHoldDelayMs > 0 && !signal?.aborted) {
+        const waitMs = Math.max(3500, Math.min(5400, options.adHoldDelayMs));
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, waitMs);
+          signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(t);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+        if (signal?.aborted) return false;
+        const retryStatus = await probeOnce(headers);
+        return retryStatus >= 200 && retryStatus < 300;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  /**
+   * 7-Tier Anti-Block YouTube Video Stream Resolver for VPS Auto-Clipper.
+   * Resolves a verified, playable video stream (+ optional audio stream) ONCE per batch job
+   * using OAuth TV, native ANDROID_VR (clientId 28), InnerTube VISIONOS/IOS/ANDROID/MWEB/WEB
+   * (adaptive video-only + HLS manifest), TVHTML5_SIMPLY (clientId 74), multi-client yt-dlp,
+   * and optional Invidious/Piped mirrors. Never fails just because audio is restricted!
+   */
+  async function resolveYouTubeVideoSourceForBatch(
+    videoId: string,
+    signal?: AbortSignal
+  ): Promise<{ source: ResolvedAutoClipVideoSource | null; reasons: string[]; poToken?: string }> {
+    const reasons: string[] = [];
+    const ytCookie = loadStoredYouTubeCookie();
+    const oauthTokens = loadStoredYouTubeOAuthTokens();
+    const sharedCache = new UniversalCache(true, YT_CACHE_DIR);
+    let sharedVisitorData: string | undefined;
+    let mintedPoToken: string | undefined;
+    let ytPlayerHost: Innertube | null = null;
+
+    const ensurePoToken = async (visitorData?: string) => {
+      const candidate = visitorData?.trim() || sharedVisitorData;
+      if (!candidate || mintedPoToken || signal?.aborted) return;
+      sharedVisitorData = candidate;
+      const poDl = createDeadlineSignal(signal, 4500);
+      try {
+        const { mintYouTubePoTokens } = await import('./src/utils/ytPoToken');
+        const minted = await mintYouTubePoTokens({
+          visitorData: candidate,
+          videoId,
+          fetchFn: resilientServerFetch as unknown as typeof fetch,
+          signal: poDl.signal,
+        });
+        if (minted?.sessionPoToken) mintedPoToken = minted.sessionPoToken;
+      } catch {
+        // Non-fatal
+      } finally {
+        poDl.dispose();
+      }
+    };
+
+    const tryCustomTvOrVrVideo = async (
+      variant: TvPlayerVariant,
+      opts?: { useOAuth?: boolean; cookie?: string }
+    ): Promise<ResolvedAutoClipVideoSource | null> => {
+      if (signal?.aborted) return null;
+      const useOAuth = Boolean(opts?.useOAuth && variant === 'tv_samsung' && ytPlayerHost?.session.oauth);
+      let accessToken = useOAuth ? ytPlayerHost?.session.oauth?.oauth2_tokens?.access_token : undefined;
+      if (useOAuth && !accessToken) return null;
+
+      const sts =
+        variant === 'android_vr'
+          ? 0
+          : ytPlayerHost
+            ? await resolveTvSignatureTimestamp(ytPlayerHost, videoId, signal)
+            : cachedTvPlayerSts?.sts || 20789;
+
+      const reqSpec = buildTvPlayerRequest(videoId, sts, variant, {
+        accessToken,
+        visitorData: sharedVisitorData,
+        poToken: mintedPoToken,
+        cookie: opts?.cookie,
+      });
+
+      const reqDl = createDeadlineSignal(signal, 8500);
+      try {
+        const res = await resilientServerFetch(reqSpec.url, {
+          method: 'POST',
+          headers: reqSpec.headers,
+          body: reqSpec.body,
+          signal: reqDl.signal,
+        });
+        if (!res.ok) {
+          reasons.push(classifyPlayerFailureReason({ httpStatus: res.status }));
+          return null;
+        }
+        const raw = (await res.json()) as {
+          playabilityStatus?: { status?: string; reason?: string };
+          adPlacements?: unknown[];
+          playerAds?: unknown[];
+          streamingData?: {
+            hlsManifestUrl?: string;
+            adaptiveFormats?: Array<{
+              itag?: number;
+              mimeType?: string;
+              width?: number;
+              height?: number;
+              bitrate?: number;
+              url?: string;
+              signatureCipher?: string;
+            }>;
+            formats?: Array<{
+              itag?: number;
+              mimeType?: string;
+              width?: number;
+              height?: number;
+              bitrate?: number;
+              url?: string;
+              signatureCipher?: string;
+            }>;
+          };
+        };
+
+        const streamHeaders = reqSpec.isNativeMobile
+          ? { 'User-Agent': reqSpec.userAgent }
+          : buildYouTubeStreamRequestHeaders(reqSpec.userAgent);
+        const adDelayMs = reqSpec.isNativeMobile ? 0 : detectAdHoldDelayMs(raw);
+
+        const allFmts = [
+          ...(raw.streamingData?.adaptiveFormats ?? []),
+          ...(raw.streamingData?.formats ?? []),
+        ];
+        const { videoCandidates, audioCandidates } = selectBestAutoClipVideoFormats(allFmts);
+
+        const resolveFmtUrl = async (fmt: { url?: string; signatureCipher?: string }): Promise<string | null> => {
+          let url = fmt.url;
+          if (!reqSpec.isNativeMobile && ytPlayerHost?.session.player) {
+            try {
+              const dec = await ytPlayerHost.session.player.decipher(
+                fmt.url || undefined,
+                fmt.signatureCipher || undefined
+              );
+              url = applyDecipheredUrlClientVersion(
+                dec,
+                reqSpec.clientName,
+                reqSpec.clientVersion,
+                mintedPoToken
+              );
+            } catch {
+              // Keep raw url
+            }
+          } else if (url && mintedPoToken && !reqSpec.isNativeMobile) {
+            url = applyDecipheredUrlClientVersion(
+              url,
+              reqSpec.clientName,
+              reqSpec.clientVersion,
+              mintedPoToken
+            );
+          }
+          return url || null;
+        };
+
+        for (const vFmt of videoCandidates.slice(0, 3)) {
+          if (signal?.aborted) return null;
+          const vUrl = await resolveFmtUrl(vFmt);
+          if (!vUrl) continue;
+          const okVideo = await probeAutoClipStreamUrl(vUrl, streamHeaders, signal, {
+            adHoldDelayMs: adDelayMs || (variant === 'tv_samsung' ? 4500 : 0),
+          });
+          if (!okVideo) {
+            reasons.push('http_403');
+            continue;
+          }
+
+          // Audio is strictly optional — if blocked or missing, we still return video-only!
+          let verifiedAudioUrl: string | undefined;
+          const isMuxed = (vFmt.mimeType || '').toLowerCase().includes('mp4a');
+          if (!isMuxed && audioCandidates.length > 0) {
+            for (const aFmt of audioCandidates.slice(0, 2)) {
+              const aUrl = await resolveFmtUrl(aFmt);
+              if (!aUrl) continue;
+              const okAudio = await probeAutoClipStreamUrl(aUrl, streamHeaders, signal);
+              if (okAudio) {
+                verifiedAudioUrl = aUrl;
+                break;
+              }
+            }
+          }
+
+          return {
+            videoUrl: vUrl,
+            audioUrl: verifiedAudioUrl,
+            headers: streamHeaders,
+            clientLabel: variant,
+            poToken: mintedPoToken,
+          };
+        }
+
+        // HLS manifest fallback if present
+        const hlsUrl = raw.streamingData?.hlsManifestUrl;
+        if (hlsUrl && (await probeAutoClipStreamUrl(hlsUrl, streamHeaders, signal, { isHls: true }))) {
+          return {
+            videoUrl: hlsUrl,
+            isHls: true,
+            headers: streamHeaders,
+            clientLabel: `${variant}-hls`,
+            poToken: mintedPoToken,
+          };
+        }
+
+        reasons.push(
+          classifyPlayerFailureReason({
+            playabilityStatus: raw.playabilityStatus?.status,
+            playabilityReason: raw.playabilityStatus?.reason,
+          })
+        );
+        return null;
+      } catch {
+        return null;
+      } finally {
+        reqDl.dispose();
+      }
+    };
+
+    try {
+      const { ClientType, Log } = await import('youtubei.js');
+      Log.setLevel(Log.Level.NONE);
+
+      // TIER 1: Authenticated OAuth TV Samsung (highest trust when connected)
+      if (oauthTokens && !signal?.aborted) {
+        try {
+          let ytOAuth: Innertube | null =
+            cachedOAuthYtClient && Date.now() - cachedOAuthYtClient.createdAt < 20 * 60 * 1000
+              ? cachedOAuthYtClient.client
+              : null;
+          if (
+            ytOAuth?.session.oauth?.oauth2_tokens &&
+            isOAuthTokenNearExpiry(ytOAuth.session.oauth.oauth2_tokens.expiry_date)
+          ) {
+            try {
+              await ytOAuth.session.oauth.refreshAccessToken();
+              if (ytOAuth.session.oauth.oauth2_tokens) {
+                saveStoredYouTubeOAuthTokens(ytOAuth.session.oauth.oauth2_tokens);
+              }
+            } catch {
+              ytOAuth = null;
+              cachedOAuthYtClient = null;
+            }
+          }
+          if (!ytOAuth) {
+            ytOAuth = await Innertube.create({
+              client_type: ClientType.TV,
+              retrieve_player: true,
+              enable_session_cache: false,
+              fetch: resilientServerFetch as unknown as typeof fetch,
+              cache: sharedCache,
+            });
+            ytOAuth.session.on('update-credentials', ({ credentials }) => {
+              saveStoredYouTubeOAuthTokens(credentials);
+            });
+            await ytOAuth.session.signIn(oauthTokens);
+            if (ytOAuth.session.oauth?.oauth2_tokens) {
+              saveStoredYouTubeOAuthTokens(ytOAuth.session.oauth.oauth2_tokens);
+            }
+            cachedOAuthYtClient = { client: ytOAuth, createdAt: Date.now() };
+          }
+          ytPlayerHost = ytOAuth;
+          const tvVisitor = (ytOAuth.session.context?.client as { visitorData?: string } | undefined)?.visitorData;
+          await ensurePoToken(tvVisitor);
+
+          const tvRes = await tryCustomTvOrVrVideo('tv_samsung', { useOAuth: true, cookie: ytCookie });
+          if (tvRes) return { source: tvRes, reasons, poToken: mintedPoToken };
+        } catch {
+          cachedOAuthYtClient = null;
+        }
+      }
+
+      // TIER 2: Zero-auth native ANDROID_VR (clientId 28 — bypasses most VPS bot-checks!)
+      if (!signal?.aborted) {
+        const vrRes = await tryCustomTvOrVrVideo('android_vr');
+        if (vrRes) return { source: vrRes, reasons, poToken: mintedPoToken };
+      }
+
+      // TIER 3: InnerTube Multi-Client Cascade (VISIONOS, IOS, ANDROID, MWEB, WEB_EMBEDDED, WEB)
+      // Supports adaptive video-only + HLS manifest (.m3u8) + BotGuard PO Token + Cookies!
+      const clientsToTry = ytCookie
+        ? [
+            ClientType.VISIONOS,
+            ClientType.IOS,
+            ClientType.WEB,
+            ClientType.MWEB,
+            ClientType.WEB_EMBEDDED,
+            ClientType.ANDROID,
+          ]
+        : [ClientType.VISIONOS, ClientType.IOS, ClientType.ANDROID, ClientType.MWEB, ClientType.WEB_EMBEDDED];
+
+      for (const clientType of clientsToTry) {
+        if (signal?.aborted) break;
+        try {
+          const needsPlayer =
+            clientType === ClientType.WEB ||
+            clientType === ClientType.MWEB ||
+            clientType === ClientType.WEB_EMBEDDED;
+          const yt = await Innertube.create({
+            client_type: clientType,
+            cookie: ytCookie,
+            enable_session_cache: false,
+            fetch: resilientServerFetch as unknown as typeof fetch,
+            cache: sharedCache,
+            retrieve_player: needsPlayer,
+          });
+          if (!ytPlayerHost && yt.session.player) ytPlayerHost = yt;
+          const clientInfo = yt.session.context?.client as
+            | { userAgent?: string; clientName?: string; clientVersion?: string; visitorData?: string }
+            | undefined;
+          if (!mintedPoToken && clientInfo?.visitorData) {
+            await ensurePoToken(clientInfo.visitorData);
+          }
+          if (mintedPoToken && yt.session.player) {
+            yt.session.player.po_token = mintedPoToken;
+          }
+
+          const info = await yt.getBasicInfo(videoId, mintedPoToken ? { po_token: mintedPoToken } : undefined);
+          if (signal?.aborted) break;
+
+          const streamHeaders = buildYouTubeStreamRequestHeaders(clientInfo?.userAgent);
+          const allFmts = [
+            ...(info.streaming_data?.adaptive_formats ?? []),
+            ...(info.streaming_data?.formats ?? []),
+          ];
+          const { videoCandidates, audioCandidates } = selectBestAutoClipVideoFormats(allFmts);
+
+          const decipherFmt = async (cand: (typeof allFmts)[number]): Promise<string | null> => {
+            let url = cand.url;
+            if (yt.session.player) {
+              try {
+                const dec = await cand.decipher(yt.session.player);
+                if (dec) {
+                  url = mintedPoToken
+                    ? applyDecipheredUrlClientVersion(
+                        dec,
+                        clientInfo?.clientName || '',
+                        clientInfo?.clientVersion || '',
+                        mintedPoToken
+                      )
+                    : dec;
+                }
+              } catch {
+                // Keep raw cand.url
+              }
+            }
+            return url || null;
+          };
+
+          // Prefer direct adaptive/progressive video URLs
+          for (const vCand of videoCandidates.slice(0, 3)) {
+            if (signal?.aborted) break;
+            const vUrl = await decipherFmt(vCand);
+            if (!vUrl) continue;
+            const okVideo = await probeAutoClipStreamUrl(vUrl, streamHeaders, signal);
+            if (!okVideo) {
+              reasons.push('http_403');
+              continue;
+            }
+            let verifiedAudioUrl: string | undefined;
+            if (!vCand.has_audio && audioCandidates.length > 0) {
+              for (const aCand of audioCandidates.slice(0, 2)) {
+                const aUrl = await decipherFmt(aCand);
+                if (!aUrl) continue;
+                if (await probeAutoClipStreamUrl(aUrl, streamHeaders, signal)) {
+                  verifiedAudioUrl = aUrl;
+                  break;
+                }
+              }
+            }
+            return {
+              source: {
+                videoUrl: vUrl,
+                audioUrl: verifiedAudioUrl,
+                headers: streamHeaders,
+                clientLabel: String(clientType),
+                poToken: mintedPoToken,
+              },
+              reasons,
+              poToken: mintedPoToken,
+            };
+          }
+
+          // HLS manifest fallback (VISIONOS & IOS often serve clean seekable HLS!)
+          const hlsUrl = info.streaming_data?.hls_manifest_url;
+          if (hlsUrl && (await probeAutoClipStreamUrl(hlsUrl, streamHeaders, signal, { isHls: true }))) {
+            return {
+              source: {
+                videoUrl: hlsUrl,
+                isHls: true,
+                headers: streamHeaders,
+                clientLabel: `${String(clientType)}-hls`,
+                poToken: mintedPoToken,
+              },
+              reasons,
+              poToken: mintedPoToken,
+            };
+          }
+
+          reasons.push(
+            classifyPlayerFailureReason({
+              playabilityStatus: info.playability_status?.status,
+              playabilityReason: info.playability_status?.reason,
+            })
+          );
+        } catch {
+          // Try next client
+        }
+      }
+
+      // TIER 4: TVHTML5_SIMPLY (clientId 74) with player decipher
+      if (!signal?.aborted) {
+        try {
+          if (!ytPlayerHost?.session.player) {
+            ytPlayerHost = await Innertube.create({
+              client_type: ClientType.TV,
+              retrieve_player: true,
+              enable_session_cache: false,
+              fetch: resilientServerFetch as unknown as typeof fetch,
+              cache: sharedCache,
+            });
+          }
+          const tvVisitor = (ytPlayerHost.session.context?.client as { visitorData?: string } | undefined)?.visitorData;
+          await ensurePoToken(tvVisitor);
+          const simplyRes = await tryCustomTvOrVrVideo('tv_simply');
+          if (simplyRes) return { source: simplyRes, reasons, poToken: mintedPoToken };
+        } catch {
+          // Continue to yt-dlp
+        }
+      }
+    } catch {
+      // Continue to yt-dlp
+    }
+
+    // TIER 5: Multi-client yt-dlp JSON resolver (android_vr,ios,tv_simply,mweb + PO token + cookies)
+    if (!signal?.aborted) {
+      const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      const cookieArgs = buildAutoClipYtDlpCookieArgs();
+      const proxyArgs = process.env.YT_PROXY?.trim() ? ['--proxy', process.env.YT_PROXY.trim()] : [];
+      const extractorArgs = buildAutoClipYtDlpExtractorArgs(mintedPoToken);
+      const formatList = [
+        'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/bestvideo[height<=720]/best',
+        'bestvideo[height<=720]/bestvideo/best',
+      ];
+      for (const fmtSel of formatList) {
+        if (signal?.aborted) break;
+        for (const bin of getAutoClipYtDlpCandidates()) {
+          if (signal?.aborted) break;
+          const res = await execYtDlpCommand(
+            bin,
+            [
+              '--js-runtimes',
+              'node',
+              '--force-ipv4',
+              '--no-playlist',
+              '--no-warnings',
+              '--cache-dir',
+              YT_CACHE_DIR,
+              ...cookieArgs,
+              ...proxyArgs,
+              ...extractorArgs,
+              '-f',
+              fmtSel,
+              '--dump-single-json',
+              watchUrl,
+            ],
+            22_000,
+            signal
+          );
+          if (res?.stderr) {
+            reasons.push(classifyPlayerFailureReason({ stderr: res.stderr }));
+          }
+          if (!res?.stdout) continue;
+          try {
+            const idx = res.stdout.indexOf('{');
+            if (idx < 0) continue;
+            const parsed = JSON.parse(res.stdout.slice(idx)) as {
+              url?: string;
+              http_headers?: Record<string, string>;
+              requested_formats?: Array<{
+                url?: string;
+                vcodec?: string;
+                acodec?: string;
+                http_headers?: Record<string, string>;
+              }>;
+            };
+            const reqFmts = Array.isArray(parsed.requested_formats) ? parsed.requested_formats : [];
+            const vEntry = reqFmts.find((f) => f.url && f.vcodec && f.vcodec !== 'none');
+            const aEntry = reqFmts.find((f) => f.url && f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'));
+            const candidateVideoUrl = vEntry?.url || parsed.url;
+            const candidateHeaders = vEntry?.http_headers || parsed.http_headers || {};
+            if (candidateVideoUrl) {
+              const isHls = candidateVideoUrl.includes('.m3u8');
+              const okVideo = await probeAutoClipStreamUrl(candidateVideoUrl, candidateHeaders, signal, { isHls });
+              if (okVideo) {
+                let verifiedAudioUrl: string | undefined;
+                if (aEntry?.url && (await probeAutoClipStreamUrl(aEntry.url, candidateHeaders, signal))) {
+                  verifiedAudioUrl = aEntry.url;
+                }
+                return {
+                  source: {
+                    videoUrl: candidateVideoUrl,
+                    audioUrl: verifiedAudioUrl,
+                    isHls,
+                    headers: candidateHeaders,
+                    clientLabel: 'yt-dlp-multi',
+                    poToken: mintedPoToken,
+                  },
+                  reasons,
+                  poToken: mintedPoToken,
+                };
+              }
+            }
+          } catch {
+            // Try next candidate
+          }
+        }
+      }
+    }
+
+    // TIER 6: Public / Self-hosted Piped & Invidious Zero-Auth Mirror Fallback (last resort if VPS IP is hard-blocked)
+    if (!signal?.aborted) {
+      const pipedBases = [
+        ...(process.env.YT_PIPED_URL?.trim() ? [process.env.YT_PIPED_URL.trim().replace(/\/+$/, '')] : []),
+        'https://pipedapi.kavin.rocks',
+        'https://pipedapi.adminforge.de',
+        'https://api.piped.private.coffee',
+      ];
+      for (const base of pipedBases) {
+        if (signal?.aborted) break;
+        const dl = createDeadlineSignal(signal, 4500);
+        try {
+          const r = await resilientServerFetch(`${base}/streams/${videoId}`, { signal: dl.signal });
+          if (!r.ok) continue;
+          const json = await r.json();
+          const parsed = parseMirrorVideoStreams(json, 'piped');
+          if (parsed?.videoUrl && (await probeAutoClipStreamUrl(parsed.videoUrl, {}, signal))) {
+            const okAudio =
+              parsed.audioUrl && (await probeAutoClipStreamUrl(parsed.audioUrl, {}, signal))
+                ? parsed.audioUrl
+                : undefined;
+            return {
+              source: {
+                videoUrl: parsed.videoUrl,
+                audioUrl: okAudio,
+                headers: {},
+                clientLabel: 'piped-mirror',
+                poToken: mintedPoToken,
+              },
+              reasons,
+              poToken: mintedPoToken,
+            };
+          }
+        } catch {
+          // Try next mirror
+        } finally {
+          dl.dispose();
+        }
+      }
+
+      const invidiousBases = [
+        ...(process.env.YT_INVIDIOUS_URL?.trim() ? [process.env.YT_INVIDIOUS_URL.trim().replace(/\/+$/, '')] : []),
+        'https://inv.nadeko.net',
+        'https://yewtu.be',
+        'https://invidious.nerdvpn.de',
+      ];
+      for (const base of invidiousBases) {
+        if (signal?.aborted) break;
+        const dl = createDeadlineSignal(signal, 4500);
+        try {
+          const r = await resilientServerFetch(`${base}/api/v1/videos/${videoId}?local=true`, { signal: dl.signal });
+          if (!r.ok) continue;
+          const json = await r.json();
+          const parsed = parseMirrorVideoStreams(json, 'invidious');
+          if (parsed?.videoUrl && (await probeAutoClipStreamUrl(parsed.videoUrl, {}, signal))) {
+            const okAudio =
+              parsed.audioUrl && (await probeAutoClipStreamUrl(parsed.audioUrl, {}, signal))
+                ? parsed.audioUrl
+                : undefined;
+            return {
+              source: {
+                videoUrl: parsed.videoUrl,
+                audioUrl: okAudio,
+                headers: {},
+                clientLabel: 'invidious-mirror',
+                poToken: mintedPoToken,
+              },
+              reasons,
+              poToken: mintedPoToken,
+            };
+          }
+        } catch {
+          // Try next mirror
+        } finally {
+          dl.dispose();
+        }
+      }
+    }
+
+    return { source: null, reasons, poToken: mintedPoToken };
+  }
+
+  /**
+   * Slices a [startSec, endSec] clip from a resolved YouTube video source through our local
+   * IPv4 Range proxy (anti-throttling + IPv4 force). Always guarantees Video-Only fallback if
+   * audio fails or is unavailable so clips render cleanly and audio can be synced later.
+   */
+  async function sliceAutoClipFromResolvedSource(
+    source: ResolvedAutoClipVideoSource,
+    startSec: number,
+    endSec: number,
+    outPath: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; videoOnly: boolean }> {
+    const safeStart = Math.max(0, startSec);
+    const safeDur = Math.max(4, endSec - startSec);
+    const cleanupOut = () => safeUnlinkQuiet(outPath);
+
+    const buildHeaderStr = (hdrs: Record<string, string>) =>
+      Object.entries(hdrs)
+        .filter(([, v]) => Boolean(v))
+        .map(([k, v]) => `${k}: ${v}`)
+        .join('\r\n');
+
+    // HLS (.m3u8) path
+    if (source.isHls) {
+      const hdrStr = buildHeaderStr(source.headers);
+      const tryHls = async (videoOnly: boolean): Promise<boolean> => {
+        cleanupOut();
+        const args = [
+          '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+          ...(hdrStr ? ['-headers', `${hdrStr}\r\n`] : []),
+          '-rw_timeout',
+          '15000000',
+          '-reconnect',
+          '1',
+          '-reconnect_streamed',
+          '1',
+          '-reconnect_delay_max',
+          '3',
+          '-ss',
+          safeStart.toFixed(2),
+          '-t',
+          safeDur.toFixed(2),
+          '-i',
+          source.videoUrl,
+          ...(videoOnly ? ['-an', '-c:v', 'copy'] : ['-c', 'copy']),
+          '-movflags',
+          '+faststart',
+          outPath,
+        ];
+        try {
+          await execFileAsync('ffmpeg', args, { timeout: 95_000, signal });
+          return fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000;
+        } catch {
+          return false;
+        }
+      };
+
+      if (await tryHls(false)) return { ok: true, videoOnly: false };
+      if (!signal?.aborted && (await tryHls(true))) return { ok: true, videoOnly: true };
+      cleanupOut();
+      return { ok: false, videoOnly: true };
+    }
+
+    // Direct stream path via Local IPv4 Range Proxy (1.5 MB anti-throttling chunks!)
+    let videoProxy: Awaited<ReturnType<typeof createIpv4StreamProxy>> | null = null;
+    let audioProxy: Awaited<ReturnType<typeof createIpv4StreamProxy>> | null = null;
+    try {
+      videoProxy = await createIpv4StreamProxy(source.videoUrl, {
+        headers: source.headers,
+        timeoutMs: 25_000,
+      });
+
+      // Attempt 1: Video + Audio together (if audioUrl was resolved)
+      if (source.audioUrl && !signal?.aborted) {
+        try {
+          audioProxy = await createIpv4StreamProxy(source.audioUrl, {
+            headers: source.headers,
+            timeoutMs: 25_000,
+          });
+          cleanupOut();
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-threads',
+              String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+              '-rw_timeout',
+              '15000000',
+              '-reconnect',
+              '1',
+              '-reconnect_streamed',
+              '1',
+              '-reconnect_delay_max',
+              '2',
+              '-ss',
+              safeStart.toFixed(2),
+              '-t',
+              safeDur.toFixed(2),
+              '-i',
+              videoProxy.proxyUrl,
+              '-ss',
+              safeStart.toFixed(2),
+              '-t',
+              safeDur.toFixed(2),
+              '-i',
+              audioProxy.proxyUrl,
+              '-map',
+              '0:v:0',
+              '-map',
+              '1:a:0',
+              '-c:v',
+              'copy',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '128k',
+              '-shortest',
+              '-movflags',
+              '+faststart',
+              outPath,
+            ],
+            { timeout: 95_000, signal }
+          );
+          if (fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000) {
+            return { ok: true, videoOnly: false };
+          }
+        } catch {
+          // Fall straight through to Video-Only guarantee!
+        } finally {
+          if (audioProxy) {
+            await audioProxy.close().catch(() => {});
+            audioProxy = null;
+          }
+        }
+      }
+
+      if (signal?.aborted) return { ok: false, videoOnly: true };
+
+      // Attempt 2: Guaranteed Video-Only (or progressive) slice — never blocked by audio!
+      for (const mode of ['copy', 'transcode'] as const) {
+        if (signal?.aborted) break;
+        cleanupOut();
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-threads',
+              String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+              '-rw_timeout',
+              '15000000',
+              '-reconnect',
+              '1',
+              '-reconnect_streamed',
+              '1',
+              '-reconnect_delay_max',
+              '2',
+              '-ss',
+              safeStart.toFixed(2),
+              '-t',
+              safeDur.toFixed(2),
+              '-i',
+              videoProxy.proxyUrl,
+              ...(mode === 'copy'
+                ? ['-map', '0:v:0', '-map', '0:a?', '-c', 'copy']
+                : ['-map', '0:v:0', '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p']),
+              '-movflags',
+              '+faststart',
+              outPath,
+            ],
+            { timeout: 100_000, signal }
+          );
+          if (fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000) {
+            return { ok: true, videoOnly: !source.audioUrl };
+          }
+        } catch {
+          // Try transcode mode if stream copy failed on webm/vp9 inside mp4
+        }
+      }
+
+      cleanupOut();
+      return { ok: false, videoOnly: true };
+    } finally {
+      if (videoProxy) await videoProxy.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Last-resort yt-dlp `--download-sections` fallback (video-only prioritized, anti-block clients).
+   */
+  async function downloadYouTubeClipViaYtDlpSection(
     videoId: string,
     startSec: number,
     endSec: number,
     clipId: string,
+    poToken?: string,
     signal?: AbortSignal
-  ): Promise<{ rawPath: string | null; videoOnly: boolean; lastError?: string }> {
+  ): Promise<{ rawPath: string | null; videoOnly: boolean; reason?: string }> {
     const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const cookieArgs = buildAutoClipYtDlpCookieArgs();
+    const proxyArgs = process.env.YT_PROXY?.trim() ? ['--proxy', process.env.YT_PROXY.trim()] : [];
+    const extractorArgs = buildAutoClipYtDlpExtractorArgs(poToken);
     const sectionExpr = `*${Math.max(0, startSec).toFixed(2)}-${Math.max(startSec + 4, endSec).toFixed(2)}`;
     const prefixBase = `autoclip-raw-${clipId}-${Date.now()}`;
     const outTemplate = path.join(WORK_DIR, `${prefixBase}.%(ext)s`);
-    let lastError = 'YouTube blocked direct stream download on this VPS IP.';
+    let reason: string | undefined;
 
     const cleanupPrefix = () => {
       try {
         for (const name of fs.readdirSync(WORK_DIR)) {
-          if (name.startsWith(`${prefixBase}.`)) {
-            safeUnlinkQuiet(path.join(WORK_DIR, name));
-          }
+          if (name.startsWith(`${prefixBase}.`)) safeUnlinkQuiet(path.join(WORK_DIR, name));
         }
       } catch {
         // ignore
@@ -7626,113 +8499,43 @@ ${lines}
       return null;
     };
 
-    const formatTries: Array<{ format: string; videoOnly: boolean }> = [
-      {
-        format: 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best',
-        videoOnly: false,
-      },
-      {
-        format: 'bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]',
-        videoOnly: true,
-      },
-    ];
-
-    for (const attempt of formatTries) {
-      if (signal?.aborted) return { rawPath: null, videoOnly: false, lastError: 'Cancelled' };
-      for (const bin of getAutoClipYtDlpCandidates()) {
-        if (signal?.aborted) return { rawPath: null, videoOnly: false, lastError: 'Cancelled' };
-        cleanupPrefix();
-        const args = [
-          '--js-runtimes',
-          'node',
-          '--force-ipv4',
-          '--no-playlist',
-          '--no-warnings',
-          '--no-part',
-          '--cache-dir',
-          YT_CACHE_DIR,
-          '--ffmpeg-location',
-          FFMPEG_BIN,
-          '--merge-output-format',
-          'mp4',
-          ...cookieArgs,
-          '-f',
-          attempt.format,
-          '--download-sections',
-          sectionExpr,
-          '-o',
-          outTemplate,
-          watchUrl,
-        ];
-        const res = await execYtDlpCommand(bin, args, 120_000, signal);
-        const found = findDownloaded();
-        if (found) {
-          return { rawPath: found, videoOnly: attempt.videoOnly };
-        }
-        if (res?.stderr) {
-          const reason = classifyPlayerFailureReason({ stderr: res.stderr });
-          if (reason) lastError = reason;
-        }
+    for (const bin of getAutoClipYtDlpCandidates()) {
+      if (signal?.aborted) break;
+      cleanupPrefix();
+      const args = [
+        '--js-runtimes',
+        'node',
+        '--force-ipv4',
+        '--no-playlist',
+        '--no-warnings',
+        '--no-part',
+        '--cache-dir',
+        YT_CACHE_DIR,
+        '--ffmpeg-location',
+        FFMPEG_BIN,
+        '--merge-output-format',
+        'mp4',
+        ...cookieArgs,
+        ...proxyArgs,
+        ...extractorArgs,
+        '-f',
+        'bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]/best',
+        '--download-sections',
+        sectionExpr,
+        '-o',
+        outTemplate,
+        watchUrl,
+      ];
+      const res = await execYtDlpCommand(bin, args, 110_000, signal);
+      const found = findDownloaded();
+      if (found) return { rawPath: found, videoOnly: true };
+      if (res?.stderr) {
+        reason = classifyPlayerFailureReason({ stderr: res.stderr });
       }
     }
 
-    // Fallback: Innertube direct progressive format + FFmpeg HTTP seek slice
-    try {
-      const { ClientType, Log } = await import('youtubei.js');
-      Log.setLevel(Log.Level.NONE);
-      for (const clientType of [ClientType.IOS, ClientType.ANDROID, ClientType.WEB, ClientType.MWEB]) {
-        if (signal?.aborted) break;
-        try {
-          const yt = await Innertube.create({
-            client_type: clientType,
-            retrieve_player: clientType === ClientType.WEB || clientType === ClientType.MWEB,
-            enable_session_cache: false,
-          });
-          const info = await yt.getInfo(videoId);
-          const fmts = [
-            ...(info.streaming_data?.formats ?? []),
-            ...(info.streaming_data?.adaptive_formats ?? []),
-          ];
-          const bestProgressive = fmts.find((f) => f.has_video && f.has_audio && f.url);
-          let directUrl = bestProgressive?.url;
-          if (!directUrl && bestProgressive && yt.session.player) {
-            directUrl = await bestProgressive.decipher(yt.session.player);
-          }
-          if (directUrl) {
-            const directOut = path.join(WORK_DIR, `${prefixBase}.mp4`);
-            await execFileAsync(
-              'ffmpeg',
-              [
-                '-y',
-                '-threads',
-                String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-                '-ss',
-                Math.max(0, startSec).toFixed(2),
-                '-t',
-                Math.max(4, endSec - startSec).toFixed(2),
-                '-i',
-                directUrl,
-                '-c',
-                'copy',
-                '-movflags',
-                '+faststart',
-                directOut,
-              ],
-              { timeout: 90_000, signal }
-            );
-            if (fs.existsSync(directOut) && fs.statSync(directOut).size > 20_000) {
-              return { rawPath: directOut, videoOnly: false };
-            }
-          }
-        } catch {
-          // Try next client
-        }
-      }
-    } catch {
-      // Ignore fallback failure
-    }
-
-    return { rawPath: null, videoOnly: false, lastError };
+    cleanupPrefix();
+    return { rawPath: null, videoOnly: true, reason };
   }
 
   async function remuxYouTubeAudioIntoAutoClip(
@@ -7807,7 +8610,10 @@ ${lines}
     }
   }
 
-  async function processAutoClipBatchJob(jobId: string): Promise<void> {
+  async function processAutoClipBatchJob(
+    jobId: string,
+    options?: { retryOnlyFailed?: boolean }
+  ): Promise<void> {
     const job = autoClipStore.getJob(jobId);
     if (!job || job.status === 'cancelled') return;
 
@@ -7816,75 +8622,107 @@ ${lines}
     const { signal } = controller;
 
     try {
-      autoClipStore.updateJob(jobId, {
-        status: 'analyzing',
-        statusMessage: 'Scanning YouTube heatmap, chapters, and speech hooks ($0)...',
-      });
+      let plannedClips: AutoClipItem[] = [];
+      let sourceThumb = job.sourceThumbnailUrl || job.thumbnailUrl || `https://i.ytimg.com/vi/${job.youtubeId}/hqdefault.jpg`;
 
-      const meta = await probeYouTubeAutoClipMetadata(job.youtubeId, signal);
-      if (signal.aborted) {
-        autoClipStore.updateJob(jobId, { status: 'cancelled', statusMessage: 'Cancelled by user.' });
-        return;
+      if (options?.retryOnlyFailed && job.clips.length > 0) {
+        plannedClips = job.clips;
+        for (const c of plannedClips) {
+          if (c.status === 'failed') {
+            autoClipStore.updateClip(c.id, { status: 'queued', error: undefined });
+          }
+        }
+        autoClipStore.updateJob(jobId, {
+          status: 'processing',
+          error: undefined,
+          statusMessage: 'Reconnecting YouTube stream via anti-block bypass...',
+        });
+      } else {
+        autoClipStore.updateJob(jobId, {
+          status: 'analyzing',
+          statusMessage: 'Scanning YouTube heatmap, chapters, and speech hooks ($0)...',
+        });
+
+        const meta = await probeYouTubeAutoClipMetadata(job.youtubeId, signal);
+        if (signal.aborted) {
+          autoClipStore.updateJob(jobId, { status: 'cancelled', statusMessage: 'Cancelled by user.' });
+          return;
+        }
+        sourceThumb = meta.thumbnailUrl || sourceThumb;
+
+        const { segments, detectionSummary } = pickAutoClipSegments({
+          totalDurationSec: meta.durationSec,
+          clipCount: job.clipCount,
+          targetDurationSec: job.targetClipDurationSec,
+          selectionMode: job.selectionMode,
+          manualSegments: job.manualSegments,
+          heatmap: meta.heatmap,
+          chapters: meta.chapters,
+          transcript: meta.transcript,
+          sourceTitle: meta.title,
+        });
+
+        const now = Date.now();
+        plannedClips = segments.map((seg, idx) => ({
+          id: `ac-${crypto.randomBytes(5).toString('hex')}`,
+          jobId,
+          userId: job.userId,
+          index: idx + 1,
+          title: seg.title,
+          youtubeId: job.youtubeId,
+          sourceUrl: job.youtubeUrl || job.sourceUrl || `https://www.youtube.com/watch?v=${job.youtubeId}`,
+          sourceTitle: meta.title,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          durationSec: seg.durationSec,
+          aspect: job.aspect,
+          fitMode: job.fitMode,
+          signal: seg.signal,
+          signalLabel: seg.signalLabel,
+          score: seg.score,
+          status: 'queued',
+          progressPct: 0,
+          hasAudio: false,
+          thumbnailUrl: sourceThumb,
+          createdAt: now,
+          expiresAt: now + AUTO_CLIP_RETENTION_MS,
+        }));
+
+        autoClipStore.updateJob(jobId, {
+          sourceTitle: meta.title,
+          sourceAuthor: meta.author,
+          sourceThumbnailUrl: sourceThumb,
+          thumbnailUrl: sourceThumb,
+          sourceDurationSec: meta.durationSec,
+          detectionSummary,
+          status: 'processing',
+          completedClips: 0,
+          failedClips: 0,
+          clips: plannedClips,
+          statusMessage: `Found ${plannedClips.length} highlights. Resolving YouTube video stream...`,
+        });
       }
 
-      const { segments, detectionSummary } = pickAutoClipSegments({
-        totalDurationSec: meta.durationSec,
-        clipCount: job.clipCount,
-        targetDurationSec: job.targetClipDurationSec,
-        selectionMode: job.selectionMode,
-        manualSegments: job.manualSegments,
-        heatmap: meta.heatmap,
-        chapters: meta.chapters,
-        transcript: meta.transcript,
-        sourceTitle: meta.title,
-      });
+      // Resolve playable YouTube video stream ONCE for the whole batch (reused across all up to 10 clips!)
+      let resolved = await resolveYouTubeVideoSourceForBatch(job.youtubeId, signal);
+      if (resolved.source) {
+        console.log(
+          `[AutoClipper] Resolved ${job.youtubeId} via ${resolved.source.clientLabel} (audio=${Boolean(resolved.source.audioUrl)}, hls=${Boolean(resolved.source.isHls)})`
+        );
+      }
 
-      const now = Date.now();
-      const plannedClips: AutoClipItem[] = segments.map((seg, idx) => ({
-        id: `ac-${crypto.randomBytes(5).toString('hex')}`,
-        jobId,
-        userId: job.userId,
-        index: idx + 1,
-        title: seg.title,
-        youtubeId: job.youtubeId,
-        sourceUrl: job.youtubeUrl || job.sourceUrl || `https://www.youtube.com/watch?v=${job.youtubeId}`,
-        sourceTitle: meta.title,
-        startSec: seg.startSec,
-        endSec: seg.endSec,
-        durationSec: seg.durationSec,
-        aspect: job.aspect,
-        fitMode: job.fitMode,
-        signal: seg.signal,
-        signalLabel: seg.signalLabel,
-        score: seg.score,
-        status: 'queued',
-        progressPct: 0,
-        hasAudio: false,
-        thumbnailUrl: meta.thumbnailUrl,
-        createdAt: now,
-        expiresAt: now + AUTO_CLIP_RETENTION_MS,
-      }));
-
-      autoClipStore.updateJob(jobId, {
-        sourceTitle: meta.title,
-        sourceAuthor: meta.author,
-        sourceThumbnailUrl: meta.thumbnailUrl,
-        thumbnailUrl: meta.thumbnailUrl,
-        sourceDurationSec: meta.durationSec,
-        detectionSummary,
-        status: 'processing',
-        completedClips: 0,
-        failedClips: 0,
-        clips: plannedClips,
-        statusMessage: `Found ${plannedClips.length} highlights. Rendering clip 1 of ${plannedClips.length} on VPS...`,
-      });
-
-      let completedCount = 0;
+      let completedCount = plannedClips.filter((c) => c.status === 'ready').length;
       let failedCount = 0;
+      let skipExtraAudioThisBatch = false;
+      let refreshedOnce = false;
 
       for (let i = 0; i < plannedClips.length; i += 1) {
         if (signal.aborted) break;
         const clip = plannedClips[i];
+        if (options?.retryOnlyFailed && clip.status === 'ready') {
+          continue;
+        }
+
         autoClipStore.updateClip(clip.id, { status: 'processing', error: undefined });
         autoClipStore.updateJob(jobId, {
           statusMessage: `Rendering clip ${i + 1} of ${plannedClips.length} (${clip.title})...`,
@@ -7892,31 +8730,68 @@ ${lines}
 
         let rawPath: string | null = null;
         try {
-          const dl = await downloadYouTubeClipRawSlice(
-            job.youtubeId,
-            clip.startSec,
-            clip.endSec,
-            clip.id,
-            signal
-          );
-          rawPath = dl.rawPath;
+          const rawCandidatePath = path.join(WORK_DIR, `autoclip-raw-${clip.id}-${Date.now()}.mp4`);
+          let videoOnly = true;
+
+          // Primary fast path: slice from batch-resolved stream via local IPv4 proxy
+          if (resolved.source) {
+            let sliced = await sliceAutoClipFromResolvedSource(
+              resolved.source,
+              clip.startSec,
+              clip.endSec,
+              rawCandidatePath,
+              signal
+            );
+            // If URL expired mid-batch, re-resolve ONCE and retry this clip
+            if (!sliced.ok && !refreshedOnce && !signal.aborted) {
+              refreshedOnce = true;
+              resolved = await resolveYouTubeVideoSourceForBatch(job.youtubeId, signal);
+              if (resolved.source) {
+                sliced = await sliceAutoClipFromResolvedSource(
+                  resolved.source,
+                  clip.startSec,
+                  clip.endSec,
+                  rawCandidatePath,
+                  signal
+                );
+              }
+            }
+            if (sliced.ok && fs.existsSync(rawCandidatePath)) {
+              rawPath = rawCandidatePath;
+              videoOnly = sliced.videoOnly;
+            }
+          }
+
+          // Last-resort yt-dlp video-only section download if stream resolver failed
+          if (!rawPath && !signal.aborted) {
+            const ytDlpFallback = await downloadYouTubeClipViaYtDlpSection(
+              job.youtubeId,
+              clip.startSec,
+              clip.endSec,
+              clip.id,
+              resolved.poToken,
+              signal
+            );
+            rawPath = ytDlpFallback.rawPath;
+            videoOnly = ytDlpFallback.videoOnly;
+            if (ytDlpFallback.reason) resolved.reasons.push(ytDlpFallback.reason);
+          }
 
           if (!rawPath) {
             failedCount += 1;
             autoClipStore.updateClip(clip.id, {
               status: 'failed',
-              error:
-                dl.lastError ||
-                'YouTube blocked direct VPS stream download. Add YouTube Cookies/Proxy in Audio Sync settings and retry.',
+              error: formatAutoClipStreamFailureHint(resolved.reasons),
             });
             autoClipStore.updateJob(jobId, { failedClips: failedCount });
             continue;
           }
 
-          // If downloaded video-only, attempt immediate YouTube audio slice so clip has sound out of the box
+          // Audio is strictly OPTIONAL: try once if missing, and if blocked, skip audio lookup for remaining clips
+          // so all 10 clips still export fast as video-only ready for manual Sync Audio later!
           let extraAudioPath: string | null = null;
-          let rawHasAudio = !dl.videoOnly && (await probeHasAudio(rawPath));
-          if (!rawHasAudio && !signal.aborted) {
+          const rawHasAudio = !videoOnly && (await probeHasAudio(rawPath));
+          if (!rawHasAudio && !skipExtraAudioThisBatch && !signal.aborted) {
             try {
               extraAudioPath = await extractYouTubeAudioSlice(
                 job.youtubeId,
@@ -7924,8 +8799,12 @@ ${lines}
                 Math.max(4, clip.endSec - clip.startSec),
                 signal
               );
+              if (!extraAudioPath) {
+                skipExtraAudioThisBatch = true;
+              }
             } catch {
               extraAudioPath = null;
+              skipExtraAudioThisBatch = true;
             }
           }
 
@@ -7982,12 +8861,13 @@ ${lines}
 
           const hasAudio = await probeHasAudio(outMp4Path);
           const actualDur = await probeDuration(outMp4Path, clip.durationSec);
-          const posterUrl = (await generatePosterFrame(outMp4Path, `autoclip-${clip.id}`)) || meta.thumbnailUrl;
+          const posterUrl = (await generatePosterFrame(outMp4Path, `autoclip-${clip.id}`)) || sourceThumb;
           const fileSizeBytes = fs.statSync(outMp4Path).size;
 
           completedCount += 1;
           autoClipStore.updateClip(clip.id, {
             status: 'ready',
+            progressPct: 100,
             fileName: outFileName,
             streamUrl: `/api/media/${outFileName}`,
             thumbnailUrl: posterUrl,
@@ -7995,8 +8875,9 @@ ${lines}
             hasAudio,
             audioSyncError: hasAudio
               ? undefined
-              : 'Audio stream was restricted during batch render. Click Sync Audio to attach YouTube sound.',
+              : 'Video exported cleanly without audio. Click Sync Audio or add sound in Studio anytime.',
             fileSizeBytes,
+            completedAt: Date.now(),
           });
           autoClipStore.updateJob(jobId, { completedClips: completedCount });
         } catch (err) {
@@ -8028,6 +8909,8 @@ ${lines}
       } else if (completedCount === plannedClips.length) {
         autoClipStore.updateJob(jobId, {
           status: 'completed',
+          failedClips: 0,
+          progressPct: 100,
           statusMessage: `All ${completedCount} clips exported and ready in My Clips.`,
         });
       } else if (completedCount > 0) {
@@ -8036,11 +8919,11 @@ ${lines}
           statusMessage: `${completedCount} of ${plannedClips.length} clips ready (${failedCount} failed).`,
         });
       } else {
+        const hint = formatAutoClipStreamFailureHint(resolved.reasons);
         autoClipStore.updateJob(jobId, {
           status: 'failed',
-          statusMessage:
-            'YouTube blocked automated VPS download for this video. Connect YouTube Cookies/Proxy or use Manual Record.',
-          error: 'All clips failed to download from YouTube on this VPS.',
+          statusMessage: hint,
+          error: hint,
         });
       }
     } catch (err) {
@@ -8194,6 +9077,33 @@ ${lines}
     } else if (job.status === 'queued') {
       autoClipStore.updateJob(job.id, { status: 'cancelled', statusMessage: 'Cancelled before processing.' });
     }
+    res.json({ ok: true, job: autoClipStore.getJob(job.id) });
+  });
+
+  app.post('/api/autoclips/jobs/:jobId/retry', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    const job = autoClipStore.getJob(req.params.jobId);
+    if (!ownerId || !job || job.userId !== ownerId) {
+      res.status(404).json({ error: 'Batch job not found.' });
+      return;
+    }
+    if (job.status === 'queued' || job.status === 'analyzing' || job.status === 'processing') {
+      res.status(409).json({ error: 'This batch is already running.' });
+      return;
+    }
+    const retryOnlyFailed = job.clips.length > 0 && job.clips.some((c) => c.status === 'failed');
+    autoClipStore.updateJob(job.id, {
+      status: 'queued',
+      error: undefined,
+      statusMessage: 'Queued retry with anti-block YouTube bypass...',
+    });
+    void autoClipQueue
+      .enqueueWithId(`${job.id}-retry-${Date.now()}`, () =>
+        processAutoClipBatchJob(job.id, { retryOnlyFailed })
+      )
+      .catch((err: unknown) => {
+        console.error('[AutoClipper] Retry queue error:', err);
+      });
     res.json({ ok: true, job: autoClipStore.getJob(job.id) });
   });
 

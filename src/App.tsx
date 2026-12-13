@@ -1263,6 +1263,26 @@ export default function App() {
     [buildAutoClipHeaders, refreshMyClips]
   );
 
+  const handleRetryAutoClipJob = useCallback(
+    async (jobId: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(`/api/autoclips/jobs/${encodeURIComponent(jobId)}/retry`, {
+          method: 'POST',
+          headers: buildAutoClipHeaders(),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        await refreshMyClips();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Could not retry failed clips.' };
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Retry failed.' };
+      }
+    },
+    [buildAutoClipHeaders, refreshMyClips]
+  );
+
   const handleDeleteAutoClipJob = useCallback(
     async (jobId: string) => {
       try {
@@ -2743,6 +2763,7 @@ export default function App() {
         onRefresh={() => void refreshMyClips()}
         onStartBatch={(req) => handleStartAutoClipBatch(req)}
         onCancelJob={handleCancelAutoClipJob}
+        onRetryJob={handleRetryAutoClipJob}
         onDeleteJob={handleDeleteAutoClipJob}
         onDeleteClip={handleDeleteAutoClip}
         onSyncClipAudio={handleSyncAutoClipAudio}

@@ -6,8 +6,12 @@ import path from 'path';
 import {
   AutoClipStore,
   buildAutoClipFfmpegFilter,
+  buildAutoClipYtDlpExtractorArgs,
+  formatAutoClipStreamFailureHint,
+  parseMirrorVideoStreams,
   pickAutoClipSegments,
   scoreTranscriptWindowZeroCost,
+  selectBestAutoClipVideoFormats,
   snapWindowToTranscriptSentences,
 } from './autoClipper';
 
@@ -156,3 +160,62 @@ test('AutoClipStore persists jobs, updates clips, and prunes expired files', () 
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('selectBestAutoClipVideoFormats prefers 720p H.264 MP4 adaptive video and separates audio cleanly', () => {
+  const ranked = selectBestAutoClipVideoFormats([
+    { itag: 399, mimeType: 'video/mp4; codecs="av01.0.08M.08"', height: 1080, url: 'https://cdn/av1.mp4', bitrate: 2_000_000 },
+    { itag: 247, mimeType: 'video/webm; codecs="vp9"', height: 720, url: 'https://cdn/vp9.webm', bitrate: 1_500_000 },
+    { itag: 136, mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 720, url: 'https://cdn/720-avc1.mp4', bitrate: 1_800_000 },
+    { itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', url: 'https://cdn/audio.m4a', bitrate: 128_000 },
+    { itag: 251, mimeType: 'audio/webm; codecs="opus"', url: 'https://cdn/audio.webm', bitrate: 160_000 },
+    { itag: 999, mimeType: 'video/mp4; codecs="avc1"', height: 720 }, // no url or cipher -> filtered out
+  ]);
+
+  assert.equal(ranked.videoCandidates.length, 3);
+  assert.equal(ranked.videoCandidates[0].itag, 136);
+  assert.equal(ranked.audioCandidates.length, 2);
+  assert.equal(ranked.audioCandidates[0].itag, 140);
+});
+
+test('buildAutoClipYtDlpExtractorArgs configures anti-block native/TV clients and optional PO token', () => {
+  const withoutPo = buildAutoClipYtDlpExtractorArgs();
+  assert.deepEqual(withoutPo, ['--extractor-args', 'youtube:player_client=android_vr,ios,tv_simply,mweb']);
+
+  const withPo = buildAutoClipYtDlpExtractorArgs('testPoToken123');
+  assert.deepEqual(withPo, [
+    '--extractor-args',
+    'youtube:player_client=android_vr,ios,tv_simply,mweb;po_token=web.gvs+testPoToken123',
+  ]);
+});
+
+test('parseMirrorVideoStreams handles Piped and Invidious payloads including video-only fallback', () => {
+  const piped = parseMirrorVideoStreams(
+    {
+      videoStreams: [
+        { url: 'https://piped/360.mp4', mimeType: 'video/mp4', height: 360, videoOnly: false },
+        { url: 'https://piped/720.mp4', mimeType: 'video/mp4', height: 720, videoOnly: true },
+      ],
+      audioStreams: [{ url: 'https://piped/a.m4a', mimeType: 'audio/mp4', bitrate: 128000 }],
+    },
+    'piped'
+  );
+  assert.equal(piped?.videoUrl, 'https://piped/720.mp4');
+  assert.equal(piped?.audioUrl, 'https://piped/a.m4a');
+  assert.equal(piped?.hasMuxedAudio, false);
+
+  const invidiousVideoOnly = parseMirrorVideoStreams(
+    {
+      formatStreams: [],
+      adaptiveFormats: [
+        { url: 'https://inv/720.mp4', type: 'video/mp4; codecs="avc1"', qualityLabel: '720p' },
+      ],
+    },
+    'invidious'
+  );
+  assert.equal(invidiousVideoOnly?.videoUrl, 'https://inv/720.mp4');
+  assert.equal(invidiousVideoOnly?.audioUrl, undefined);
+  assert.equal(invidiousVideoOnly?.hasMuxedAudio, false);
+
+  assert.match(formatAutoClipStreamFailureHint(['bot_check']), /Retry Failed/i);
+});
+

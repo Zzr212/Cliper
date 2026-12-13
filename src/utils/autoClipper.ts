@@ -454,6 +454,247 @@ export function buildAutoClipFfmpegFilter(
   return { width: w, height: h, filterComplex, outputMap: '[vout]' };
 }
 
+export interface RawYouTubeStreamFormat {
+  itag?: number;
+  url?: string;
+  signatureCipher?: string;
+  signature_cipher?: string;
+  cipher?: string;
+  mimeType?: string;
+  mime_type?: string;
+  width?: number;
+  height?: number;
+  bitrate?: number;
+  fps?: number;
+  has_video?: boolean;
+  has_audio?: boolean;
+  qualityLabel?: string;
+  quality_label?: string;
+}
+
+export interface RankedAutoClipStreamCandidates<T extends RawYouTubeStreamFormat> {
+  videoCandidates: T[];
+  audioCandidates: T[];
+}
+
+function getFormatMime(fmt: RawYouTubeStreamFormat): string {
+  return (fmt.mimeType || fmt.mime_type || '').toLowerCase();
+}
+
+function formatHasDirectSource(fmt: RawYouTubeStreamFormat): boolean {
+  return Boolean(
+    (typeof fmt.url === 'string' && fmt.url.trim()) ||
+      (typeof fmt.signatureCipher === 'string' && fmt.signatureCipher.trim()) ||
+      (typeof fmt.signature_cipher === 'string' && fmt.signature_cipher.trim()) ||
+      (typeof fmt.cipher === 'string' && fmt.cipher.trim())
+  );
+}
+
+/**
+ * Ranks YouTube InnerTube progressive + adaptive formats for fast, reliable VPS auto-clipping.
+ * Prefers 720p H.264 (`avc1`) MP4 (lowest CPU decode load, zero VP9/AV1 bottleneck),
+ * accepts video-only adaptive streams seamlessly so clips render even when audio is restricted.
+ */
+export function selectBestAutoClipVideoFormats<T extends RawYouTubeStreamFormat>(
+  formats: T[],
+  options?: { maxHeight?: number; maxVideoCandidates?: number; maxAudioCandidates?: number }
+): RankedAutoClipStreamCandidates<T> {
+  const maxHeight = options?.maxHeight ?? 1080;
+  const maxVideo = options?.maxVideoCandidates ?? 4;
+  const maxAudio = options?.maxAudioCandidates ?? 2;
+
+  const usable = formats.filter((f) => f && formatHasDirectSource(f));
+
+  const videoScore = (f: T): number => {
+    const mime = getFormatMime(f);
+    const height = Number(f.height) || 0;
+    const isMp4 = mime.includes('video/mp4');
+    const isAvc = mime.includes('avc1');
+    const isAv1 = mime.includes('av01');
+    const isProgressive = f.has_audio === true || (mime.includes('video/') && mime.includes('mp4a'));
+
+    let score = 0;
+    // Target 720p sweet spot (crisp for 720x1280 vertical/4:5/1:1, fast VPS decode)
+    if (height >= 640 && height <= 760) score += 500;
+    else if (height >= 480 && height < 640) score += 420;
+    else if (height > 760 && height <= maxHeight) score += 440;
+    else if (height >= 360 && height < 480) score += 320;
+    else if (height > maxHeight) score += 160;
+    else score += 200;
+
+    if (isMp4) score += 180;
+    if (isAvc) score += 150; // Hardware/fast x264 decode
+    if (isAv1) score -= 180; // Avoid heavy software AV1 decode on small VPS CPUs
+    if (isProgressive) score += 45; // Slight bonus if audio is already muxed
+    if (typeof f.url === 'string' && f.url.trim()) score += 30; // Direct URL without decipher
+    score += Math.min(40, Math.floor((Number(f.bitrate) || 0) / 100_000));
+    return score;
+  };
+
+  const videoCandidates = usable
+    .filter((f) => {
+      const mime = getFormatMime(f);
+      return f.has_video === true || mime.startsWith('video/');
+    })
+    .sort((a, b) => videoScore(b) - videoScore(a))
+    .slice(0, maxVideo);
+
+  const audioCandidates = usable
+    .filter((f) => {
+      const mime = getFormatMime(f);
+      const isAudioOnly = (f.has_audio === true && f.has_video !== true) || mime.startsWith('audio/');
+      return isAudioOnly;
+    })
+    .sort((a, b) => {
+      const aMp4 = getFormatMime(a).includes('audio/mp4') ? 1 : 0;
+      const bMp4 = getFormatMime(b).includes('audio/mp4') ? 1 : 0;
+      if (bMp4 !== aMp4) return bMp4 - aMp4;
+      const aDirect = typeof a.url === 'string' && a.url.trim() ? 1 : 0;
+      const bDirect = typeof b.url === 'string' && b.url.trim() ? 1 : 0;
+      if (bDirect !== aDirect) return bDirect - aDirect;
+      return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+    })
+    .slice(0, maxAudio);
+
+  return { videoCandidates, audioCandidates };
+}
+
+/**
+ * Builds anti-block yt-dlp `--extractor-args` using resilient native/TV clients
+ * (`android_vr`, `ios`, `tv_simply`, `mweb`) plus optional BotGuard PO token.
+ */
+export function buildAutoClipYtDlpExtractorArgs(poToken?: string): string[] {
+  const parts = ['player_client=android_vr,ios,tv_simply,mweb'];
+  const cleanPo = poToken?.trim();
+  if (cleanPo) {
+    parts.push(`po_token=web.gvs+${cleanPo}`);
+  }
+  return ['--extractor-args', `youtube:${parts.join(';')}`];
+}
+
+export interface ParsedMirrorStream {
+  videoUrl: string;
+  audioUrl?: string;
+  hasMuxedAudio: boolean;
+}
+
+/**
+ * Parses video stream URLs from Invidious (`/api/v1/videos/:id`) or Piped (`/streams/:id`) APIs.
+ * Allows video-only streams so clips still render cleanly even when audio must be synced manually later.
+ */
+export function parseMirrorVideoStreams(
+  payload: unknown,
+  kind: 'invidious' | 'piped'
+): ParsedMirrorStream | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const data = payload as Record<string, unknown>;
+
+  if (kind === 'piped') {
+    const rawVideos = Array.isArray(data.videoStreams)
+      ? (data.videoStreams as Array<Record<string, unknown>>)
+      : [];
+    const rawAudios = Array.isArray(data.audioStreams)
+      ? (data.audioStreams as Array<Record<string, unknown>>)
+      : [];
+
+    const validVideos = rawVideos
+      .filter((v) => typeof v?.url === 'string' && String(v.url).startsWith('http'))
+      .sort((a, b) => {
+        const aH = Number(a.height) || Number.parseInt(String(a.quality || '0'), 10) || 0;
+        const bH = Number(b.height) || Number.parseInt(String(b.quality || '0'), 10) || 0;
+        const score = (v: Record<string, unknown>, h: number) => {
+          let s = h >= 480 && h <= 760 ? 400 : h <= 1080 ? 320 : 120;
+          if (String(v.mimeType || '').includes('mp4')) s += 120;
+          if (v.videoOnly === false) s += 40;
+          return s;
+        };
+        return score(b, bH) - score(a, aH);
+      });
+
+    const bestVideo = validVideos[0];
+    if (!bestVideo) return null;
+
+    const bestAudio = rawAudios
+      .filter((a) => typeof a?.url === 'string' && String(a.url).startsWith('http'))
+      .sort((a, b) => {
+        const aMp4 = String(a.mimeType || '').includes('mp4') ? 1 : 0;
+        const bMp4 = String(b.mimeType || '').includes('mp4') ? 1 : 0;
+        if (bMp4 !== aMp4) return bMp4 - aMp4;
+        return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+      })[0];
+
+    return {
+      videoUrl: String(bestVideo.url),
+      audioUrl: bestVideo.videoOnly !== false && bestAudio ? String(bestAudio.url) : undefined,
+      hasMuxedAudio: bestVideo.videoOnly === false,
+    };
+  }
+
+  // Invidious format
+  const formatStreams = Array.isArray(data.formatStreams)
+    ? (data.formatStreams as Array<Record<string, unknown>>)
+    : [];
+  const adaptiveFormats = Array.isArray(data.adaptiveFormats)
+    ? (data.adaptiveFormats as Array<Record<string, unknown>>)
+    : [];
+
+  const mergedVideos: Array<Record<string, unknown> & { _muxed: boolean }> = [
+    ...formatStreams.map((f) => ({ ...f, _muxed: true })),
+    ...adaptiveFormats
+      .filter((f) => String(f?.type || '').startsWith('video/'))
+      .map((f) => ({ ...f, _muxed: false })),
+  ];
+  const allVideos = mergedVideos
+    .filter((f) => typeof f.url === 'string' && String(f.url).startsWith('http'))
+    .sort((a, b) => {
+      const parseH = (f: Record<string, unknown>) =>
+        Number.parseInt(String(f.qualityLabel || f.resolution || '0'), 10) || 0;
+      const score = (f: Record<string, unknown>) => {
+        const h = parseH(f);
+        let s = h >= 480 && h <= 760 ? 400 : h <= 1080 ? 320 : 120;
+        if (String(f.type || '').includes('mp4')) s += 120;
+        if (f._muxed) s += 50;
+        return s;
+      };
+      return score(b) - score(a);
+    });
+
+  const bestVideo = allVideos[0];
+  if (!bestVideo) return null;
+
+  const bestAudio = adaptiveFormats
+    .filter(
+      (f) =>
+        String(f?.type || '').startsWith('audio/') &&
+        typeof f.url === 'string' &&
+        String(f.url).startsWith('http')
+    )
+    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0];
+
+  return {
+    videoUrl: String(bestVideo.url),
+    audioUrl: !bestVideo._muxed && bestAudio ? String(bestAudio.url) : undefined,
+    hasMuxedAudio: Boolean(bestVideo._muxed),
+  };
+}
+
+/**
+ * Formats an actionable, concise error reason when all bypass tiers fail on a VPS IP.
+ */
+export function formatAutoClipStreamFailureHint(reasons: string[]): string {
+  const uniq = Array.from(new Set(reasons.filter(Boolean)));
+  if (uniq.includes('oauth_token_expired')) {
+    return 'YouTube OAuth session expired. Reconnect YouTube in Sync Audio settings and click Retry Failed.';
+  }
+  if (uniq.includes('bot_check') || uniq.includes('login_required')) {
+    return 'YouTube requires verification on this VPS IP. Connect YouTube Cookies/OAuth in Sync Audio settings and click Retry Failed.';
+  }
+  if (uniq.includes('http_403')) {
+    return 'YouTube CDN returned 403 on this VPS IP. Connect YouTube Cookies/OAuth or configure YT_PROXY and click Retry Failed.';
+  }
+  return 'YouTube blocked direct VPS stream download for this video. Connect YouTube Cookies/OAuth in Sync Audio settings and click Retry Failed.';
+}
+
 interface PersistedAutoClipDb {
   version: number;
   jobs: AutoClipBatchJob[];

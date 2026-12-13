@@ -38,6 +38,7 @@ interface MyClipsPageProps {
   onRefresh: () => void;
   onStartBatch: (req: AutoClipCreateRequest) => Promise<{ ok: boolean; error?: string }>;
   onCancelJob: (jobId: string) => Promise<void>;
+  onRetryJob: (jobId: string) => Promise<{ ok: boolean; error?: string }>;
   onDeleteJob: (jobId: string) => Promise<void>;
   onDeleteClip: (clipId: string) => Promise<void>;
   onSyncClipAudio: (clipId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -89,6 +90,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
   onRefresh,
   onStartBatch,
   onCancelJob,
+  onRetryJob,
   onDeleteJob,
   onDeleteClip,
   onSyncClipAudio,
@@ -623,7 +625,18 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                        {!isRunning && (job.status === 'failed' || job.status === 'partial' || job.failedClips > 0) && (
+                          <button
+                            type="button"
+                            onClick={() => void onRetryJob(job.id)}
+                            data-testid={`my-clip-retry-job-${job.id}`}
+                            className="h-8 px-2.5 rounded-lg bg-[#0071E3] hover:bg-[#0077ED] text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Retry Failed</span>
+                          </button>
+                        )}
                         {missingAudioCount > 0 && (
                           <button
                             type="button"
@@ -861,6 +874,18 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                           >
                             <Sliders className="w-3.5 h-3.5" />
                             <span>Edit in Studio</span>
+                          </button>
+                        )}
+
+                        {clip.status === 'failed' && (
+                          <button
+                            type="button"
+                            onClick={() => void onRetryJob(clip.jobId)}
+                            data-testid={`my-clip-retry-${clip.id}`}
+                            className="flex-1 h-8 px-2.5 rounded-lg bg-[#0071E3] hover:bg-[#0077ED] text-white text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Retry with Bypass</span>
                           </button>
                         )}
 
