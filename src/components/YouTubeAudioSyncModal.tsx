@@ -271,7 +271,7 @@ export const YouTubeAudioSyncModal: React.FC<YouTubeAudioSyncModalProps> = ({
       {showCookiePanel && (
         <div className="space-y-2.5 border-t border-black/[0.06] px-3.5 py-3">
           <p className="text-[11px] leading-relaxed text-[#6E6E73]">
-            Paste a Cookie header, Netscape <span className="font-semibold text-[#1D1D1F]">cookies.txt</span>, or JSON export from youtube.com to bypass datacenter bot checks.
+            Paste a Cookie header, Netscape <span className="font-semibold text-[#1D1D1F]">cookies.txt</span>, or JSON export from youtube.com to enable seamless YouTube audio sync.
           </p>
           <textarea
             value={cookieInput}

@@ -526,7 +526,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
 
     setStatus('processing');
     setVpsProgressPct(5);
-    setVpsStatusMsg('Starting clip recording on VPS...');
+    setVpsStatusMsg('Starting cloud clip capture...');
 
     try {
       const startRes = await fetch('/api/youtube/vps-clip', {
@@ -553,13 +553,13 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       };
 
       if (!startRes.ok || !startData.jobId) {
-        throw new Error(startData.error || 'Could not start VPS clip capture.');
+        throw new Error(startData.error || 'Could not start clip capture.');
       }
 
       const jobId = startData.jobId;
       activeJobIdRef.current = jobId;
       setVpsProgressPct(startData.progressPct ?? 8);
-      setVpsStatusMsg(startData.message || 'Resolving YouTube stream on VPS...');
+      setVpsStatusMsg(startData.message || 'Preparing YouTube video...');
 
       const pollJob = async () => {
         if (unmountedRef.current || activeJobIdRef.current !== jobId) return;
@@ -576,7 +576,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           if (unmountedRef.current || activeJobIdRef.current !== jobId) return;
 
           if (!pollRes.ok) {
-            throw new Error(pollData.error || 'Lost connection to VPS clip job.');
+            throw new Error(pollData.error || 'Lost connection to clip job.');
           }
 
           if (typeof pollData.progressPct === 'number') {
@@ -596,7 +596,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           if (pollData.status === 'failed') {
             activeJobIdRef.current = null;
             setStatus('idle');
-            setCaptureError(pollData.error || pollData.message || 'VPS clip capture failed.');
+            setCaptureError(pollData.error || pollData.message || 'Clip capture failed.');
             return;
           }
 
@@ -613,7 +613,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           if (unmountedRef.current || activeJobIdRef.current !== jobId) return;
           activeJobIdRef.current = null;
           setStatus('idle');
-          setCaptureError(err instanceof Error ? err.message : 'VPS clip capture failed.');
+          setCaptureError(err instanceof Error ? err.message : 'Clip capture failed.');
         }
       };
 
@@ -623,7 +623,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     } catch (err) {
       activeJobIdRef.current = null;
       setStatus('idle');
-      setCaptureError(err instanceof Error ? err.message : 'Could not start VPS clip capture.');
+      setCaptureError(err instanceof Error ? err.message : 'Could not start clip capture.');
     }
   }, [status, target.url, target.videoId, target.title, resolvedTitle, frameMode, fitMode, normalizedSegments, onVpsClipReady]);
 
@@ -788,7 +788,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                     data-testid="yt-add-segment-btn"
                     disabled={!canAddSegment}
                     onClick={handleAddSegment}
-                    title="Add another segment of this YouTube video to stitch on VPS"
+                    title="Add another segment of this YouTube video to stitch together"
                     className="inline-flex h-6 items-center gap-1 rounded-full bg-[#0071E3]/10 px-2.5 text-[10px] font-bold text-[#0071E3] transition-colors hover:bg-[#0071E3]/18 disabled:opacity-40 cursor-pointer"
                   >
                     <Plus className="h-3 w-3" />
@@ -1006,18 +1006,18 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                   <Server className="h-4 w-4" />
                   <span>
                     {normalizedSegments.length > 1
-                      ? `Record ${normalizedSegments.length} segments on VPS`
-                      : 'Record clip on VPS'}
+                      ? `Create ${normalizedSegments.length}-part clip`
+                      : 'Create clip'}
                   </span>
                 </button>
 
                 <p className="mt-2 text-[11px] leading-relaxed text-[#6E6E73]">
-                  Captured directly on the VPS in{' '}
+                  Processed in the cloud in{' '}
                   <strong className="text-[#1D1D1F]">
                     {frameMode}
                     {frameMode !== '16:9' ? ` · ${fitMode === 'blur' ? 'Blur BG' : 'Crop Fill'}` : ''}
                   </strong>{' '}
-                  — clean source frame with no screen recording required.
+                  — clean HD source frame with no screen recording required.
                 </p>
 
                 {authConnected ? (

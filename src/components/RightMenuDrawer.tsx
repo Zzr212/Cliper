@@ -192,7 +192,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
                       My Clips
                     </span>
                     <p className="mt-0.5 text-[11.5px] text-[#86868B]">
-                      VPS auto-clips &amp; ready exports
+                      Auto-clips &amp; ready exports
                     </p>
                   </div>
                 </div>

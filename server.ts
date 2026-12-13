@@ -8602,7 +8602,7 @@ ${lines}
     const ytAudioPath = await extractYouTubeAudioSlice(clip.youtubeId, clip.startSec, dur, signal);
     if (!ytAudioPath || !fs.existsSync(ytAudioPath)) {
       const msg =
-        'YouTube blocked audio extraction on this VPS IP. Connect YouTube Cookies/OAuth in Audio Sync settings and click Sync Audio again.';
+        'YouTube restricted audio extraction for this video. Connect YouTube Audio Sync in settings and click Sync Audio again.';
       autoClipStore.updateClip(clip.id, { audioSyncError: msg });
       return { ok: false, error: msg };
     }
@@ -9068,7 +9068,7 @@ ${lines}
   app.post('/api/autoclips/jobs', (req, res) => {
     const ownerId = resolveAutoClipOwnerId(req);
     if (!ownerId) {
-      res.status(401).json({ error: 'Sign in to start a VPS Auto-Clipper batch.' });
+      res.status(401).json({ error: 'Sign in to start generating clips.' });
       return;
     }
 
@@ -9142,7 +9142,7 @@ ${lines}
       manualSegments,
       status: 'queued',
       progressPct: 0,
-      statusMessage: 'Queued on VPS worker (0% AI cost)...',
+      statusMessage: 'Preparing your clips...',
       completedClips: 0,
       failedClips: 0,
       clips: [],
@@ -9334,7 +9334,7 @@ ${lines}
       patchJob({
         status: 'processing',
         progressPct: 10,
-        message: 'Resolving YouTube stream on VPS...',
+        message: 'Preparing YouTube video...',
       });
 
       const resolved = await resolveYouTubeVideoSourceForBatch(opts.videoId, signal);
@@ -9360,8 +9360,8 @@ ${lines}
           progressPct: segBasePct,
           message:
             totalSegs > 1
-              ? `Capturing segment ${i + 1} of ${totalSegs} on VPS...`
-              : 'Capturing selected clip on VPS...',
+              ? `Capturing segment ${i + 1} of ${totalSegs}...`
+              : 'Capturing selected clip...',
         });
 
         let rawPath: string | null = null;
@@ -9457,8 +9457,8 @@ ${lines}
             progressPct: Math.min(88, segBasePct + Math.round(35 / totalSegs)),
             message:
               totalSegs > 1
-                ? `Encoding segment ${i + 1} of ${totalSegs} (${opts.frameMode})...`
-                : `Encoding ${opts.frameMode} clip on VPS...`,
+                ? `Rendering segment ${i + 1} of ${totalSegs} (${opts.frameMode})...`
+                : `Rendering ${opts.frameMode} clip...`,
           });
 
           const segOutPath = path.join(MEDIA_DIR, `vps-seg-${jobId}-${i}.mp4`);
@@ -9593,7 +9593,7 @@ ${lines}
       }
 
       if (!fs.existsSync(finalMp4Path) || fs.statSync(finalMp4Path).size < 10_000) {
-        throw new Error('Final VPS clip file could not be created.');
+        throw new Error('Final clip file could not be created.');
       }
 
       mediaFileRegistry.set(finalFileName, finalMp4Path);
@@ -9702,7 +9702,7 @@ ${lines}
       title: cleanTitle,
       status: 'queued',
       progressPct: 5,
-      message: 'Queued on VPS...',
+      message: 'Preparing clip...',
       createdAt: now,
       updatedAt: now,
     };
@@ -9728,7 +9728,7 @@ ${lines}
     const jobId = String(req.params.jobId || '').trim();
     const job = vpsManualClipJobs.get(jobId);
     if (!job) {
-      res.status(404).json({ error: 'VPS clip job not found.' });
+      res.status(404).json({ error: 'Clip job not found.' });
       return;
     }
     res.json({

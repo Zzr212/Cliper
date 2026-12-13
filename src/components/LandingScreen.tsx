@@ -196,7 +196,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       try {
         const res = await onStartAutoClipBatch(request);
         if (!res.ok) {
-          setYtValidationError(res.error || 'Could not start VPS Auto-Clipper batch.');
+          setYtValidationError(res.error || 'Could not start Auto-Clipper batch.');
           return;
         }
         setShowUrlDrawer(false);
@@ -402,7 +402,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                   >
                     <span className="flex items-center gap-1.5 text-[11px] font-semibold">
                       <Sparkles className="h-3.5 w-3.5 text-[#0071E3]" />
-                      VPS Auto-Clipper
+                      Auto-Clipper
                     </span>
                     <span className="mt-0.5 text-[10px] text-[#6E6E73]">
                       Up to 10 clips · Auto highlights
@@ -427,7 +427,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                       Manual Clip
                     </span>
                     <span className="mt-0.5 text-[10px] text-[#6E6E73]">
-                      Pick &amp; record on VPS
+                      Pick exact moments
                     </span>
                   </button>
                 </div>
@@ -596,12 +596,12 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                     )}
 
                     <p className="text-[11px] leading-relaxed text-[#6E6E73]">
-                      Background VPS worker scans YouTube Most Replayed peaks &amp; speech hooks and exports ready clips into <strong className="text-[#1D1D1F]">My Clips</strong>.
+                      Automatically detects the best moments, Most Replayed peaks &amp; speech hooks, and saves ready clips to <strong className="text-[#1D1D1F]">My Clips</strong>.
                     </p>
                   </div>
                 ) : (
                   <p className="text-[11px] leading-relaxed text-[#6E6E73]">
-                    Paste a YouTube video link — select one or multiple exact windows (up to 3 min total) and the VPS will record and stitch them straight into Studio.
+                    Paste a YouTube link — select one or multiple moments (up to 3 min total) to clip and open directly in Studio.
                   </p>
                 )}
 
@@ -620,8 +620,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
                   {startingBatch && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   <span>
                     {ytMode === 'autoclip'
-                      ? `Start VPS Auto-Clipper (${autoClipSelectionMode === 'manual' ? manualRanges.length : autoClipCount} clips)`
-                      : 'Open VPS clip selector'}
+                      ? `Generate ${autoClipSelectionMode === 'manual' ? manualRanges.length : autoClipCount} Clips`
+                      : 'Open Clip Selector'}
                   </span>
                 </button>
               </form>

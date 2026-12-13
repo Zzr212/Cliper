@@ -689,12 +689,12 @@ export function formatAutoClipStreamFailureHint(reasons: string[]): string {
     return 'YouTube OAuth session expired. Reconnect YouTube in Sync Audio settings and click Retry Failed.';
   }
   if (uniq.includes('bot_check') || uniq.includes('login_required')) {
-    return 'YouTube requires verification on this VPS IP. Connect YouTube Cookies/OAuth in Sync Audio settings and click Retry Failed.';
+    return 'YouTube requires verification for this video. Connect YouTube Audio Sync in settings and click Retry Failed.';
   }
   if (uniq.includes('http_403')) {
-    return 'YouTube CDN returned 403 on this VPS IP. Connect YouTube Cookies/OAuth or configure YT_PROXY and click Retry Failed.';
+    return 'YouTube restricted direct stream access for this video. Connect YouTube Audio Sync in settings and click Retry Failed.';
   }
-  return 'YouTube blocked direct VPS stream download for this video. Connect YouTube Cookies/OAuth in Sync Audio settings and click Retry Failed.';
+  return 'YouTube restricted direct download for this video. Connect YouTube Audio Sync in settings and click Retry Failed.';
 }
 
 interface PersistedAutoClipDb {

@@ -179,7 +179,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
       }
       setYtUrl('');
       setShowNewBatch(false);
-      setActionMessage('Batch queued on VPS — clips will appear below as each finishes.');
+      setActionMessage('Batch started — clips will appear below as each finishes.');
     } finally {
       setSubmitting(false);
     }
@@ -191,7 +191,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
     try {
       const res = await onSyncClipAudio(clipId);
       if (!res.ok) {
-        setActionMessage(res.error || 'Audio sync failed. Check YouTube Cookies/Auth settings.');
+        setActionMessage(res.error || 'Audio sync failed. Connect YouTube Audio Sync and try again.');
       } else {
         setActionMessage('YouTube audio synced and remuxed onto clip.');
       }
@@ -291,7 +291,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
         {!currentUser && (
           <div className="px-4 py-3 rounded-xl bg-white border border-black/[0.08] flex flex-wrap items-center justify-between gap-3">
             <div className="text-[13px] text-black/75">
-              Sign in to keep your VPS Auto-Clipper batches synced across devices. Guest clips stay bound to this browser.
+              Sign in to keep your clips synced across devices. Guest clips stay on this browser.
             </div>
             <button
               type="button"
@@ -312,7 +312,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
             <div className="flex items-start justify-between gap-3 mb-4">
               <div>
                 <h2 className="text-[16px] font-semibold text-[#111214]">
-                  VPS YouTube Auto-Clipper
+                  YouTube Auto-Clipper
                 </h2>
                 <p className="text-[12px] text-black/55 mt-0.5">
                   Automatically finds highlights using YouTube Most Replayed heatmap, chapters, and speech hooks, then renders up to 10 clips in the background.
@@ -531,7 +531,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <div className="text-[12px] text-black/50">
-                  Clips process 1-by-1 in the background so your VPS stays fast. You can close this page and return later.
+                  Clips process automatically in the background. You can close this page and return anytime.
                 </div>
                 <button
                   type="submit"
@@ -544,7 +544,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                   ) : (
                     <Sparkles className="w-4 h-4" />
                   )}
-                  <span>Start VPS Auto-Clipper</span>
+                  <span>Generate Clips</span>
                 </button>
               </div>
             </form>
@@ -743,7 +743,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                 className="mt-1 h-10 px-4 rounded-xl bg-[#0071E3] hover:bg-[#0064C9] text-white text-[13px] font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
-                <span>Start 10-Clip YouTube Batch</span>
+                <span>Generate Clips</span>
               </button>
             </div>
           ) : (
@@ -784,7 +784,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                               <>
                                 <Loader2 className="w-6 h-6 animate-spin text-[#0071E3] mb-2" />
                                 <span className="text-[12px] font-medium">
-                                  {clip.status === 'processing' ? 'Rendering on VPS...' : 'Queued in batch...'}
+                                  {clip.status === 'processing' ? 'Rendering clip...' : 'Queued in batch...'}
                                 </span>
                               </>
                             ) : (
@@ -871,7 +871,7 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
                             className="flex-1 h-8 px-2.5 rounded-lg bg-[#0071E3] hover:bg-[#0077ED] text-white text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
-                            <span>Retry with Bypass</span>
+                            <span>Retry Clip</span>
                           </button>
                         )}
 

@@ -1232,7 +1232,7 @@ export default function App() {
         });
         const data = (await res.json().catch(() => ({}))) as { error?: string };
         if (!res.ok) {
-          return { ok: false, error: data.error || 'Could not start VPS Auto-Clipper batch.' };
+          return { ok: false, error: data.error || 'Could not start Auto-Clipper batch.' };
         }
         await refreshMyClips(overrideToken);
         setMyClipsReturnPhase(studioPhase === 'studio' ? 'studio' : 'landing');
@@ -2804,7 +2804,7 @@ export default function App() {
   if (studioPhase === 'auth') {
     const contextReason =
       pendingAuthAction?.kind === 'youtube-autoclip'
-        ? 'Sign in or create your free ClipStudio account to run VPS Auto-Clipper batches and save clips to My Clips.'
+        ? 'Sign in or create your free ClipStudio account to generate clips and save them to My Clips.'
         : pendingAuthAction?.kind === 'youtube-clip'
         ? 'Sign in or create your free ClipStudio account to clip and edit this YouTube video.'
         : pendingAuthAction?.kind === 'upload-file' || pendingAuthAction?.kind === 'upload-click'

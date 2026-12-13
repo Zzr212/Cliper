@@ -147,7 +147,7 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
             <div className="min-w-0">
               <h3 className="font-ui text-xs font-bold text-[#1D1D1F]">My Clips Library</h3>
               <p className="text-[11px] text-[#6E6E73]">
-                VPS auto-generated clips ready to insert as B-roll or open in Studio.
+                Auto-generated clips ready to insert as B-roll or open in Studio.
               </p>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -273,7 +273,7 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
                       ) : (
                         <span className="text-[11px] text-[#6E6E73]">
                           {clip.status === 'processing' || clip.status === 'queued'
-                            ? 'Processing on VPS...'
+                            ? 'Processing clip...'
                             : clip.error || 'Clip unavailable'}
                         </span>
                       )}
