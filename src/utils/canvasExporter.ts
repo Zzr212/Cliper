@@ -42,6 +42,12 @@ import {
   sanitizeExportAudioTrackList,
   type ExportAudioPlan,
 } from './exportAudio';
+import {
+  closeAudioContextSafely,
+  evaluateClipPlaybackTick,
+  finalizeMediaRecorderSafely,
+  shouldCaptureAudioInMediaRecorder,
+} from './exportWatchdog';
 import { OUTRO_DURATION_SEC, drawOutroFrameOnCanvas } from './outroRenderer';
 import { computeTextMotionFrame, getTextFillVisualSpec } from './textMotionEngine';
 import { createOutroAudioBuffer } from './outroSound';
@@ -1217,14 +1223,19 @@ export async function exportClipWithSubtitles(params: {
     typeof HTMLCanvasElement !== 'undefined' &&
     'captureStream' in HTMLCanvasElement.prototype;
 
-  // CRITICAL: Create & unlock AudioContext SYNCHRONOUSLY inside the user's Export button gesture
-  // (before any `await`) so mobile Chrome/Safari never suspends it into digital silence.
+  const captureAudioInRecorder = shouldCaptureAudioInMediaRecorder({
+    videoId,
+    youtubeId,
+    hasSourceAudio,
+    outroSoundSec,
+  });
+
+  // CRITICAL: Only create & unlock AudioContext when client-side MediaRecorder actually needs
+  // to capture browser audio (local-only blob without server media). When the server holds
+  // videoId/youtubeId, FFmpeg muxes lossless source + End Scene + Music/SFX audio directly,
+  // avoiding mobile Safari/Chrome MediaRecorder + AudioContext hangs at 70%.
   let audioCtx: AudioContext | null = null;
-  if (
-    canCapture &&
-    (hasSourceAudio !== false || outroSoundSec > 0 || sanitizedAudioTracks.length > 0) &&
-    typeof AudioContext !== 'undefined'
-  ) {
+  if (canCapture && captureAudioInRecorder && typeof AudioContext !== 'undefined') {
     try {
       audioCtx = new AudioContext();
       void audioCtx.resume().catch(() => {});
@@ -1300,7 +1311,7 @@ export async function exportClipWithSubtitles(params: {
       videoEl = video;
       video.crossOrigin = 'anonymous';
       video.src = streamUrl;
-      video.muted = false;
+      video.muted = !captureAudioInRecorder;
       video.playsInline = true;
       video.preload = 'auto';
 
@@ -1393,7 +1404,7 @@ export async function exportClipWithSubtitles(params: {
       let gainNode: GainNode | null = null;
       let audioDest: MediaStreamAudioDestinationNode | null = null;
       let prebakedOutroBuf: AudioBuffer | null = null;
-      if (hasSourceAudio !== false || outroSoundSec > 0) {
+      if (captureAudioInRecorder) {
         try {
           if (!audioCtx && typeof AudioContext !== 'undefined') {
             audioCtx = new AudioContext();
@@ -1423,15 +1434,24 @@ export async function exportClipWithSubtitles(params: {
         }
       }
 
-      // Prefer hardware H.264 MP4 when exporting MP4/MOV so the server can zero-CPU stream-copy!
+      // Prefer avc3 H.264 MP4 (in-band SPS/PPS prevents Chromium's mid-recording avc1 crash at ~70%)
+      // while keeping zero-CPU server stream-copy (-c:v copy) and Safari native MP4 compatibility!
       const exportMimeCandidates =
         settings.format === 'webm'
-          ? ['video/webm;codecs=vp8,opus', 'video/webm']
-          : [
-              'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-              'video/mp4;codecs=avc1.4d401f,mp4a.40.2',
+          ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8', 'video/webm']
+          : captureAudioInRecorder
+          ? [
+              'video/mp4;codecs=avc3.42E01E,mp4a.40.2',
+              'video/mp4;codecs=avc3.4d401f,mp4a.40.2',
               'video/mp4',
               'video/webm;codecs=vp8,opus',
+              'video/webm',
+            ]
+          : [
+              'video/mp4;codecs=avc3.42E01E',
+              'video/mp4;codecs=avc3.4d401f',
+              'video/mp4',
+              'video/webm;codecs=vp8',
               'video/webm',
             ];
       const mimeCandidate =
@@ -1455,13 +1475,13 @@ export async function exportClipWithSubtitles(params: {
       });
 
       const chunks: Blob[] = [];
+      let recorderFailed = false;
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
       };
-
-      const recordingDone = new Promise<Blob>((resolve) => {
-        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeCandidate }));
-      });
+      recorder.onerror = () => {
+        recorderFailed = true;
+      };
 
       let recorderStarted = false;
       const blurScratchCanvas = document.createElement('canvas');
@@ -1927,8 +1947,8 @@ export async function exportClipWithSubtitles(params: {
           return timelineT;
         };
 
-        // Pause recorder during inter-clip seeks so audio & video never accumulate seek-lag drift
-        if (recorderStarted && recorder.state === 'recording') {
+        // Pause recorder during inter-clip seeks only on WebM (Safari/iOS hardware MP4 pause/resume can wedge stop())
+        if (!isHardwareMp4 && recorderStarted && recorder.state === 'recording') {
           try {
             recorder.pause();
           } catch {
@@ -1938,17 +1958,37 @@ export async function exportClipWithSubtitles(params: {
 
         video.currentTime = clip.sourceStart;
         await new Promise<void>((resolve) => {
-          video.onseeked = () => resolve();
-          setTimeout(resolve, 450);
+          let seekSettled = false;
+          const finishSeek = () => {
+            if (seekSettled) return;
+            seekSettled = true;
+            video.onseeked = null;
+            resolve();
+          };
+          video.onseeked = finishSeek;
+          window.setTimeout(finishSeek, 450);
         });
 
         // Paint exact initial frame BEFORE decoder starts playing
         paintSpanFrame(video.currentTime);
 
-        // Start playback & wait for the first LIVE decoded video frame so MediaRecorder
-        // clock starts in lockstep with real advancing frames (fixes audio-leads-video desync!)
+        // Start playback safely (auto-mute fallback prevents mobile autoplay blocks from stalling)
         const prePlayTime = video.currentTime;
-        await video.play();
+        const startVideoPlayback = async () => {
+          try {
+            await Promise.race([
+              video.play(),
+              new Promise<void>((r) => window.setTimeout(r, 3000)),
+            ]);
+          } catch {
+            video.muted = true;
+            await Promise.race([
+              video.play().catch(() => {}),
+              new Promise<void>((r) => window.setTimeout(r, 2000)),
+            ]);
+          }
+        };
+        await startVideoPlayback();
 
         await new Promise<void>((resolve) => {
           let settled = false;
@@ -1992,8 +2032,10 @@ export async function exportClipWithSubtitles(params: {
           };
         }
 
-        if (gainNode) gainNode.gain.value = clipGain;
-        video.volume = clipGain;
+        if (captureAudioInRecorder) {
+          if (gainNode) gainNode.gain.value = clipGain;
+          video.volume = clipGain;
+        }
         paintSpanFrame(video.currentTime);
 
         if (!recorderStarted) {
@@ -2007,11 +2049,62 @@ export async function exportClipWithSubtitles(params: {
           }
         }
 
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
+          const clipStartedAt = performance.now();
+          const expectedDurationMs = Math.max(
+            500,
+            ((clip.sourceEnd - clip.sourceStart) / speed) * 1000
+          );
           let rafId = 0;
-          const drawFrame = () => {
+          let safetyTimer = 0;
+          let settled = false;
+          let lastPaintedMs = 0;
+          let lastVideoTime = video.currentTime;
+          let lastAdvanceMs = clipStartedAt;
+          let lastNudgeMs = 0;
+
+          const stopClipLoop = () => {
+            video.pause();
+            cancelAnimationFrame(rafId);
+            if (safetyTimer) {
+              window.clearInterval(safetyTimer);
+              safetyTimer = 0;
+            }
+            signal?.removeEventListener('abort', onAbortClip);
+          };
+
+          const onAbortClip = () => {
+            if (settled) return;
+            settled = true;
+            stopClipLoop();
+            if (recorder.state !== 'inactive') {
+              try {
+                recorder.stop();
+              } catch {
+                // Ignore
+              }
+            }
+            reject(createAbortError('Export canceled.'));
+          };
+
+          signal?.addEventListener('abort', onAbortClip, { once: true });
+
+          const stepClipFrame = () => {
+            if (settled) return;
+            if (signal?.aborted) {
+              onAbortClip();
+              return;
+            }
+
+            const nowMs = performance.now();
             const srcT = video.currentTime;
+            if (Math.abs(srcT - lastVideoTime) > 0.004) {
+              lastVideoTime = srcT;
+              lastAdvanceMs = nowMs;
+            }
+
             const timelineT = paintSpanFrame(srcT);
+            lastPaintedMs = nowMs;
 
             const pct = Math.min(68, Math.round(10 + (timelineT / totalTimelineDuration) * 58));
             onProgress({
@@ -2022,44 +2115,77 @@ export async function exportClipWithSubtitles(params: {
               )}s / ${totalTimelineDuration.toFixed(1)}s)...`,
             });
 
-            if (signal?.aborted) {
-              video.pause();
-              cancelAnimationFrame(rafId);
-              if (recorder.state !== 'inactive') {
-                try {
-                  recorder.stop();
-                } catch {
-                  // Ignore
-                }
-              }
+            const tickAction = evaluateClipPlaybackTick({
+              currentTime: srcT,
+              clipStart: clip.sourceStart,
+              clipEnd: clip.sourceEnd,
+              videoEnded: video.ended,
+              videoPaused: video.paused,
+              elapsedWallMs: nowMs - clipStartedAt,
+              expectedDurationMs,
+              stalledMs: nowMs - lastAdvanceMs,
+            });
+
+            if (tickAction === 'done' || recorderFailed) {
+              settled = true;
+              stopClipLoop();
               resolve();
               return;
             }
-            if (srcT >= clip.sourceEnd - 0.01 || video.ended) {
-              video.pause();
-              cancelAnimationFrame(rafId);
-              resolve();
-              return;
+
+            if (tickAction === 'nudge' && nowMs - lastNudgeMs >= 900) {
+              lastNudgeMs = nowMs;
+              if (!captureAudioInRecorder) video.muted = true;
+              void video.play().catch(() => {
+                video.muted = true;
+                void video.play().catch(() => {});
+              });
             }
-            rafId = requestAnimationFrame(drawFrame);
           };
+
+          const drawFrame = () => {
+            stepClipFrame();
+            if (!settled) {
+              rafId = requestAnimationFrame(drawFrame);
+            }
+          };
+
+          // Safety interval keeps clip frames pumping & stall watchdog alive even if mobile throttles rAF
+          const frameIntervalMs = Math.max(20, Math.round(1000 / Math.min(30, settings.fps || 30)));
+          safetyTimer = window.setInterval(() => {
+            if (settled) return;
+            if (performance.now() - lastPaintedMs >= frameIntervalMs * 1.4) {
+              stepClipFrame();
+            }
+          }, frameIntervalMs);
+
           rafId = requestAnimationFrame(drawFrame);
         });
         throwIfAborted();
       }
 
-      if (recorder.state !== 'inactive') {
-        recorder.stop();
-      }
-      throwIfAborted();
+      onProgress({
+        phase: 'encoding',
+        progressPct: 71,
+        message: 'Finalizing rendered frames...',
+      });
 
-      let webmBlob: Blob | null = await recordingDone;
+      let webmBlob: Blob | null = await finalizeMediaRecorderSafely({
+        recorder,
+        chunks,
+        mimeType: mimeCandidate,
+        stream: canvasStream,
+        signal,
+        nudgeTracksAfterMs: 1200,
+        timeoutMs: 4500,
+      });
       releaseRenderResources();
       if (audioCtx) {
-        await audioCtx.close().catch(() => {});
+        await closeAudioContextSafely(audioCtx, 350);
         audioCtx = null;
       }
-      if (!webmBlob || webmBlob.size < 500) {
+      throwIfAborted();
+      if (recorderFailed || !webmBlob || webmBlob.size < 500) {
         throw new Error('Empty canvas capture, switching to server FFmpeg render.');
       }
       onProgress({
@@ -2286,12 +2412,12 @@ export async function exportClipWithSubtitles(params: {
     } finally {
       releaseRenderResources();
       if (audioCtx) {
-        await audioCtx.close().catch(() => {});
+        await closeAudioContextSafely(audioCtx, 350);
         audioCtx = null;
       }
     }
   } else if (audioCtx) {
-    await audioCtx.close().catch(() => {});
+    await closeAudioContextSafely(audioCtx, 350);
   }
 
   throwIfAborted();
