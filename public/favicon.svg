@@ -1,0 +1,37 @@
+<svg width="64" height="64" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="cs-bg" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#EEF2FA" />
+    </linearGradient>
+    <linearGradient id="cs-base" x1="14" y1="14" x2="78" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#001B6B" />
+      <stop offset="52%" stop-color="#003BB8" />
+      <stop offset="100%" stop-color="#0455EB" />
+    </linearGradient>
+    <linearGradient id="cs-cavity" x1="50" y1="38" x2="82" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000B2E" />
+      <stop offset="100%" stop-color="#00237A" />
+    </linearGradient>
+    <linearGradient id="cs-ribbon" x1="20" y1="86" x2="66" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0052E6" />
+      <stop offset="55%" stop-color="#0066FF" />
+      <stop offset="100%" stop-color="#003ECC" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="96" height="96" rx="24" fill="url(#cs-bg)" />
+  <g transform="translate(3, 0) scale(0.94)" transform-origin="50 50">
+    <path
+      d="M 18 26 C 18 15 29 10 38 15 L 77 37 C 87 43 87 57 77 63 L 38 85 C 29 90 18 85 18 74 Z"
+      fill="url(#cs-base)"
+    />
+    <path
+      d="M 77 37 C 66 31 56 37 51 45 C 46 53 45 72 34 86 L 38 85 L 77 63 C 87 57 87 43 77 37 Z"
+      fill="url(#cs-cavity)"
+    />
+    <path
+      d="M 19 73 C 19 84 29 89 39 84 C 48 79 50 61 55 46 C 58 37 66 34 73 36 C 64 33 56 36 47 44 L 22 66 C 20 68 19 70 19 73 Z"
+      fill="url(#cs-ribbon)"
+    />
+  </g>
+</svg>

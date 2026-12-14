@@ -146,6 +146,8 @@ export interface UserSecurityLogEntry {
     | 'login_success'
     | 'login_failed'
     | 'login_blocked'
+    | 'google_login'
+    | 'google_auth_config'
     | 'role_change'
     | 'ban'
     | 'unban'
@@ -166,6 +168,8 @@ export interface AuthUser {
   email: string;
   createdAt: number;
   role?: 'user' | 'admin';
+  emailVerified?: boolean;
+  authProvider?: 'password' | 'google';
   lastActiveAt?: number;
   uploadsCount?: number;
   exportsCount?: number;

@@ -34,6 +34,7 @@ import type {
   UserSecurityLogEntry,
 } from '../types/studio';
 import { ClipStudioLogo } from './ClipStudioLogo';
+import { AdminGoogleAuthPanel } from './AdminGoogleAuthPanel';
 
 interface AdminDashboardProps {
   authUser: AuthUser;
@@ -42,7 +43,7 @@ interface AdminDashboardProps {
   onSignOut: () => void;
 }
 
-type AdminTab = 'overview' | 'users' | 'visitors' | 'logs' | 'tickets';
+type AdminTab = 'overview' | 'users' | 'visitors' | 'logs' | 'tickets' | 'auth';
 
 function formatUptime(sec: number): string {
   const h = Math.floor(sec / 3600);
@@ -512,6 +513,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 id: 'tickets',
                 label: `Support Inbox${openTicketCount > 0 ? ` (${openTicketCount} open)` : ''}`,
                 Icon: LifeBuoy,
+              },
+              {
+                id: 'auth',
+                label: 'Auth & Google Sign-In',
+                Icon: KeyRound,
               },
             ] as const
           ).map(({ id, label, Icon }) => {
@@ -1273,6 +1279,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 )}
               </div>
+            )}
+
+            {/* TAB 6: AUTH, EMAIL VERIFICATION & GOOGLE SIGN-IN SETUP */}
+            {tab === 'auth' && (
+              <AdminGoogleAuthPanel authToken={authToken} onToast={showToast} />
             )}
           </>
         )}

@@ -234,3 +234,51 @@ test('EncryptedUserStore enforces account bans, direct admin messaging, brute-fo
   }
 });
 
+test('EncryptedUserStore supports registerVerifiedAccount and loginOrRegisterGoogleUser with ban enforcement', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'klipstudio-userdb-google-'));
+  try {
+    const store = new EncryptedUserStore({
+      workDir: tmpDir,
+      secretKey: 'google-login-unit-test-secret-ok!',
+    });
+
+    const g1 = await store.loginOrRegisterGoogleUser({
+      name: 'Amir Balkan',
+      email: 'Amir@Gmail.com',
+      googleSub: 'google-sub-1001',
+      ip: '10.0.0.1',
+    });
+    assert.equal(g1.ok, true);
+    if (!g1.ok) return;
+    assert.equal(g1.isNewUser, true);
+    assert.equal(g1.user.id, 'CS-1001');
+    assert.equal(g1.user.emailVerified, true);
+    assert.equal(g1.user.authProvider, 'google');
+
+    // Second Google login reuses existing account
+    const g2 = await store.loginOrRegisterGoogleUser({
+      name: 'Amir Balkan',
+      email: 'amir@gmail.com',
+      googleSub: 'google-sub-1001',
+    });
+    assert.equal(g2.ok, true);
+    if (g2.ok) {
+      assert.equal(g2.isNewUser, false);
+      assert.equal(g2.user.id, 'CS-1001');
+    }
+
+    // Banned user cannot bypass via Google Sign-In
+    store.setBanStatus('CS-1001', true, 'Abuse');
+    const gBanned = await store.loginOrRegisterGoogleUser({
+      name: 'Amir Balkan',
+      email: 'amir@gmail.com',
+      googleSub: 'google-sub-1001',
+    });
+    assert.equal(gBanned.ok, false);
+    if (!gBanned.ok) assert.equal(gBanned.status, 403);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

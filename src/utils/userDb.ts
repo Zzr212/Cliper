@@ -11,6 +11,8 @@ export interface PublicUser {
   email: string;
   createdAt: number;
   role: UserRole;
+  emailVerified?: boolean;
+  authProvider?: 'password' | 'google';
   lastActiveAt: number;
   uploadsCount: number;
   exportsCount: number;
@@ -24,6 +26,7 @@ export interface PublicUser {
 interface StoredUserRecord extends PublicUser {
   passwordSalt: string;
   passwordHash: string;
+  googleSub?: string;
 }
 
 interface EncryptedDbFile {
@@ -94,7 +97,7 @@ function hashPassword(password: string, saltHex?: string): { salt: string; hash:
   return { salt, hash: derived.toString('hex') };
 }
 
-function hashPasswordAsync(
+export function hashPasswordAsync(
   password: string,
   saltHex?: string
 ): Promise<{ salt: string; hash: string }> {
@@ -204,6 +207,9 @@ export class EncryptedUserStore {
       email: normalizeEmail(raw.email),
       createdAt,
       role: raw.role === 'admin' ? 'admin' : 'user',
+      emailVerified: raw.emailVerified !== undefined ? Boolean(raw.emailVerified) : true,
+      authProvider: raw.authProvider === 'google' ? 'google' : 'password',
+      ...(raw.googleSub ? { googleSub: String(raw.googleSub) } : {}),
       lastActiveAt: Number(raw.lastActiveAt) || createdAt,
       uploadsCount: Math.max(0, Number(raw.uploadsCount) || 0),
       exportsCount: Math.max(0, Number(raw.exportsCount) || 0),
@@ -362,6 +368,8 @@ export class EncryptedUserStore {
       email: user.email,
       createdAt: user.createdAt,
       role: user.role === 'admin' ? 'admin' : 'user',
+      emailVerified: user.emailVerified !== undefined ? Boolean(user.emailVerified) : true,
+      authProvider: user.authProvider === 'google' ? 'google' : 'password',
       lastActiveAt: user.lastActiveAt || user.createdAt,
       uploadsCount: user.uploadsCount || 0,
       exportsCount: user.exportsCount || 0,
@@ -494,6 +502,13 @@ export class EncryptedUserStore {
     this.syncFromDiskIfUpdated();
     const found = this.findInternalUser(idOrEmail);
     return found ? this.toPublicUser(found) : null;
+  }
+
+  hasEmail(email: string): boolean {
+    this.syncFromDiskIfUpdated();
+    const normalized = normalizeEmail(email);
+    if (!normalized) return false;
+    return this.users.some((u) => u.email === normalized);
   }
 
   promoteAdminById(
@@ -859,6 +874,171 @@ export class EncryptedUserStore {
 
     const token = this.createSession(record.id);
     return { ok: true, user: this.toPublicUser(record), token };
+  }
+
+  async registerVerifiedAccount(input: {
+    name: string;
+    email: string;
+    passwordSalt: string;
+    passwordHash: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<
+    | { ok: true; user: PublicUser; token: string }
+    | { ok: false; status: number; error: string }
+  > {
+    this.syncFromDiskIfUpdated();
+    const email = normalizeEmail(input.email);
+    const name = input.name.trim().replace(/\s+/g, ' ').slice(0, 60);
+    if (!EMAIL_REGEX.test(email) || name.length < 2 || !input.passwordSalt || !input.passwordHash) {
+      return { ok: false, status: 400, error: 'Invalid verified registration payload.' };
+    }
+    if (this.users.some((u) => u.email === email)) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'An account with this email already exists. Please sign in instead.',
+      };
+    }
+
+    const now = Date.now();
+    const record: StoredUserRecord = {
+      id: this.generateAccountId(),
+      name,
+      email,
+      createdAt: now,
+      role: 'user',
+      emailVerified: true,
+      authProvider: 'password',
+      lastActiveAt: now,
+      uploadsCount: 0,
+      exportsCount: 0,
+      banned: false,
+      ...(input.ip ? { lastIp: input.ip } : {}),
+      messages: [],
+      passwordSalt: input.passwordSalt,
+      passwordHash: input.passwordHash,
+    };
+    this.users.push(record);
+    this.pushSecurityLogInternal({
+      userId: record.id,
+      email: record.email,
+      event: 'register',
+      ip: input.ip,
+      userAgent: input.userAgent,
+      detail: `Registered email-verified account ${record.id}`,
+    });
+    await this.saveToDiskAsync();
+
+    const token = this.createSession(record.id);
+    return { ok: true, user: this.toPublicUser(record), token };
+  }
+
+  async loginOrRegisterGoogleUser(input: {
+    name: string;
+    email: string;
+    googleSub: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<
+    | { ok: true; user: PublicUser; token: string; isNewUser: boolean }
+    | { ok: false; status: number; error: string }
+  > {
+    this.syncFromDiskIfUpdated();
+    const email = normalizeEmail(input.email);
+    const googleSub = String(input.googleSub || '').trim();
+    if (!EMAIL_REGEX.test(email) || !googleSub) {
+      return { ok: false, status: 400, error: 'Google account did not return a verified email.' };
+    }
+
+    const existing = this.users.find(
+      (u) => (u.googleSub && u.googleSub === googleSub) || u.email === email
+    );
+
+    if (existing) {
+      if (existing.banned) {
+        this.pushSecurityLogInternal({
+          userId: existing.id,
+          email: existing.email,
+          event: 'login_blocked',
+          ip: input.ip,
+          userAgent: input.userAgent,
+          detail: `Banned account attempted Google sign-in (${existing.banReason || 'suspended'})`,
+        });
+        await this.saveToDiskAsync();
+        return {
+          ok: false,
+          status: 403,
+          error: existing.banReason
+            ? `Account suspended by administrator: ${existing.banReason}`
+            : 'Your account has been suspended by an administrator.',
+        };
+      }
+
+      this.clearLoginFailures(existing.email);
+      existing.lastActiveAt = Date.now();
+      existing.emailVerified = true;
+      if (!existing.googleSub) {
+        existing.googleSub = googleSub;
+      }
+      if (input.ip && input.ip !== 'unknown') {
+        existing.lastIp = input.ip;
+      }
+      this.pushSecurityLogInternal({
+        userId: existing.id,
+        email: existing.email,
+        event: 'google_login',
+        ip: input.ip,
+        userAgent: input.userAgent,
+        detail: 'Signed in with Google',
+      });
+      await this.saveToDiskAsync();
+
+      const token = this.createSession(existing.id);
+      return { ok: true, user: this.toPublicUser(existing), token, isNewUser: false };
+    }
+
+    const cleanName =
+      (input.name || email.split('@')[0] || 'Creator')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, 60) || 'Creator';
+    const randomPassword = crypto.randomBytes(32).toString('hex');
+    const { salt, hash } = await hashPasswordAsync(randomPassword);
+    const now = Date.now();
+
+    const record: StoredUserRecord = {
+      id: this.generateAccountId(),
+      name: cleanName.length >= 2 ? cleanName : `${cleanName} User`,
+      email,
+      createdAt: now,
+      role: 'user',
+      emailVerified: true,
+      authProvider: 'google',
+      googleSub,
+      lastActiveAt: now,
+      uploadsCount: 0,
+      exportsCount: 0,
+      banned: false,
+      ...(input.ip ? { lastIp: input.ip } : {}),
+      messages: [],
+      passwordSalt: salt,
+      passwordHash: hash,
+    };
+
+    this.users.push(record);
+    this.pushSecurityLogInternal({
+      userId: record.id,
+      email: record.email,
+      event: 'google_login',
+      ip: input.ip,
+      userAgent: input.userAgent,
+      detail: `Created account ${record.id} via Google Sign-In`,
+    });
+    await this.saveToDiskAsync();
+
+    const token = this.createSession(record.id);
+    return { ok: true, user: this.toPublicUser(record), token, isNewUser: true };
   }
 
   login(input: {
