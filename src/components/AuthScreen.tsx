@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Eye, EyeOff, Loader2, Mail, RotateCw } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Eye, EyeOff, Loader2 } from 'lucide-react';
 import { ClipStudioLogo } from './ClipStudioLogo';
 import type { AuthUser } from '../types/studio';
 
@@ -43,13 +43,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // 2-step email verification state for Registration
-  const [registerStep, setRegisterStep] = useState<'details' | 'verify'>('details');
-  const [verificationId, setVerificationId] = useState<string | null>(null);
-  const [emailMasked, setEmailMasked] = useState('');
-  const [verificationCode, setVerificationCode] = useState('');
-  const [resendCooldownSec, setResendCooldownSec] = useState(0);
-
   // Google Sign-In state
   const [googleEnabled, setGoogleEnabled] = useState(false);
   const [googleConnecting, setGoogleConnecting] = useState(false);
@@ -60,7 +53,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const stopPopupPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -68,15 +60,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       pollTimerRef.current = null;
     }
   };
-
-  // Resend cooldown countdown
-  useEffect(() => {
-    if (resendCooldownSec <= 0) return;
-    const timer = window.setInterval(() => {
-      setResendCooldownSec((s) => (s <= 1 ? 0 : s - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [resendCooldownSec]);
 
   // Check if Google Sign-In is enabled by admin
   useEffect(() => {
@@ -143,7 +126,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const handleGoogleSignIn = async () => {
     if (googleConnecting || submitting) return;
     setError(null);
-    setNotice(null);
     setGoogleConnecting(true);
 
     try {
@@ -174,7 +156,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         stopPopupPolling();
         popupRef.current = null;
         setGoogleConnecting(false);
-        // Fallback check if COOP severed window.opener
         try {
           const meRes = await fetch('/api/auth/me', {
             credentials: 'include',
@@ -196,101 +177,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   };
 
-  const requestRegistrationCode = async () => {
-    setError(null);
-    setNotice(null);
-    setSubmitting(true);
-    try {
-      const res = await fetch('/api/auth/register/request-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: name.trim(),
-          email: email.trim(),
-          password,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        verificationId?: string;
-        emailMasked?: string;
-        cooldownSec?: number;
-        retryAfterSec?: number;
-        error?: string;
-      };
-      if (!res.ok || !data.verificationId) {
-        if (data.retryAfterSec) setResendCooldownSec(data.retryAfterSec);
-        throw new Error(data.error || 'Could not send verification code.');
-      }
-      setVerificationId(data.verificationId);
-      setEmailMasked(data.emailMasked || email.trim());
-      setVerificationCode('');
-      setRegisterStep('verify');
-      setResendCooldownSec(data.cooldownSec ?? 60);
-      setNotice('Verification code sent from clipperbalkan.com. Check your inbox and spam folder.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send verification code.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const verifyRegistrationCode = async () => {
-    if (!verificationId) {
-      setError('Verification session expired. Please request a new code.');
-      return;
-    }
-    setError(null);
-    setSubmitting(true);
-    try {
-      const res = await fetch('/api/auth/register/verify-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          verificationId,
-          email: email.trim(),
-          code: verificationCode.replace(/\s+/g, ''),
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        user?: AuthUser;
-        token?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.user || !data.token) {
-        throw new Error(data.error || 'Verification failed. Please check the 6-digit code.');
-      }
-      onSuccess(data.user, data.token);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to verify code.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || googleConnecting) return;
 
-    if (mode === 'register') {
-      if (registerStep === 'details') {
-        await requestRegistrationCode();
-      } else {
-        await verifyRegistrationCode();
-      }
-      return;
-    }
-
     setError(null);
-    setNotice(null);
     setSubmitting(true);
     try {
-      const res = await fetch('/api/auth/login', {
+      const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
+      const payload =
+        mode === 'register'
+          ? { name: name.trim(), email: email.trim(), password }
+          : { email: email.trim(), password };
+
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ email: email.trim(), password }),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json().catch(() => ({}))) as {
         user?: AuthUser;
@@ -307,17 +211,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setSubmitting(false);
     }
   };
-
-  const switchMode = () => {
-    setMode((m) => (m === 'register' ? 'login' : 'register'));
-    setRegisterStep('details');
-    setVerificationId(null);
-    setVerificationCode('');
-    setError(null);
-    setNotice(null);
-  };
-
-  const isVerifyingEmail = mode === 'register' && registerStep === 'verify';
 
   return (
     <div
@@ -347,39 +240,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       <main className="flex-1 flex flex-col justify-center px-6 sm:px-10 pb-16 pt-6">
         <div className="w-full max-w-[440px] mx-auto">
           <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#0071E3] mb-3">
-            {isVerifyingEmail
-              ? 'EMAIL VERIFICATION'
-              : mode === 'register'
-                ? 'CREATE ACCOUNT'
-                : 'SIGN IN'}
+            {mode === 'register' ? 'CREATE ACCOUNT' : 'SIGN IN'}
           </p>
 
           <h1 className="font-ui text-[34px] sm:text-[42px] font-bold tracking-[-0.035em] leading-[1.06] text-[#1D1D1F]">
-            {isVerifyingEmail
-              ? 'Check your inbox.'
-              : mode === 'register'
-                ? 'Start creating in seconds.'
-                : 'Welcome back.'}
+            {mode === 'register' ? 'Start creating in seconds.' : 'Welcome back.'}
           </h1>
 
           <p className="mt-3 text-[15px] leading-[1.55] text-[#6E6E73]">
-            {isVerifyingEmail ? (
-              <>
-                Enter the 6-digit verification code sent from{' '}
-                <span className="font-semibold text-[#1D1D1F]">clipperbalkan.com</span> to{' '}
-                <span className="font-semibold text-[#1D1D1F]">{emailMasked || email}</span>.
-              </>
-            ) : contextReason ? (
-              contextReason
-            ) : mode === 'register' ? (
-              'Create a free ClipStudio account. We will send a 6-digit verification code to confirm your email address.'
-            ) : (
-              'Sign in with your ClipStudio account to continue editing.'
-            )}
+            {contextReason
+              ? contextReason
+              : mode === 'register'
+                ? 'Create a free ClipStudio account to get your personal Account ID, upload videos, and import YouTube clips.'
+                : 'Sign in with your ClipStudio account to continue editing.'}
           </p>
 
           {/* Google Sign-In option (shown when enabled by admin) */}
-          {googleEnabled && !isVerifyingEmail && (
+          {googleEnabled && (
             <div className="mt-8">
               <button
                 type="button"
@@ -409,143 +286,76 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className={googleEnabled && !isVerifyingEmail ? 'mt-6 space-y-7' : 'mt-10 space-y-7'}>
-            {isVerifyingEmail ? (
-              <div className="space-y-5">
-                <div>
-                  <label
-                    htmlFor="auth-otp-code"
-                    className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#6E6E73] mb-2"
-                  >
-                    6-digit verification code
-                  </label>
-                  <input
-                    id="auth-otp-code"
-                    data-testid="auth-otp-input"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    pattern="[0-9]{6}"
-                    maxLength={6}
-                    required
-                    autoFocus
-                    value={verificationCode}
-                    onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="000000"
-                    className="w-full bg-transparent border-0 border-b-2 border-black/[0.2] focus:border-[#0071E3] pb-3 font-mono-tabular text-[30px] font-bold tracking-[0.34em] text-[#1D1D1F] placeholder:text-[#C7C7CC] focus:outline-none transition-colors"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between text-[13px]">
-                  <button
-                    type="button"
-                    data-testid="auth-otp-change-email-btn"
-                    onClick={() => {
-                      setRegisterStep('details');
-                      setVerificationCode('');
-                      setError(null);
-                      setNotice(null);
-                    }}
-                    className="font-medium text-[#6E6E73] hover:text-[#1D1D1F] transition-colors cursor-pointer"
-                  >
-                    Edit email
-                  </button>
-
-                  <button
-                    type="button"
-                    data-testid="auth-otp-resend-btn"
-                    disabled={resendCooldownSec > 0 || submitting}
-                    onClick={() => void requestRegistrationCode()}
-                    className="inline-flex items-center gap-1.5 font-semibold text-[#0071E3] hover:underline underline-offset-4 disabled:text-[#86868B] disabled:no-underline cursor-pointer"
-                  >
-                    <RotateCw className="w-3.5 h-3.5" />
-                    {resendCooldownSec > 0 ? `Resend in ${resendCooldownSec}s` : 'Resend code'}
-                  </button>
-                </div>
+          <form onSubmit={handleSubmit} className={googleEnabled ? 'mt-6 space-y-7' : 'mt-10 space-y-7'}>
+            {mode === 'register' && (
+              <div>
+                <label
+                  htmlFor="auth-name"
+                  className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#6E6E73] mb-2"
+                >
+                  Full name
+                </label>
+                <input
+                  id="auth-name"
+                  type="text"
+                  autoComplete="name"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Alex Morgan"
+                  className="w-full bg-transparent border-0 border-b border-black/[0.18] focus:border-[#0071E3] pb-3 text-[17px] text-[#1D1D1F] placeholder:text-[#A1A1A6] focus:outline-none transition-colors"
+                />
               </div>
-            ) : (
-              <>
-                {mode === 'register' && (
-                  <div>
-                    <label
-                      htmlFor="auth-name"
-                      className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#6E6E73] mb-2"
-                    >
-                      Full name
-                    </label>
-                    <input
-                      id="auth-name"
-                      type="text"
-                      autoComplete="name"
-                      required
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder="Alex Morgan"
-                      className="w-full bg-transparent border-0 border-b border-black/[0.18] focus:border-[#0071E3] pb-3 text-[17px] text-[#1D1D1F] placeholder:text-[#A1A1A6] focus:outline-none transition-colors"
-                    />
-                  </div>
-                )}
-
-                <div>
-                  <label
-                    htmlFor="auth-email"
-                    className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#6E6E73] mb-2"
-                  >
-                    Email address
-                  </label>
-                  <input
-                    id="auth-email"
-                    type="email"
-                    autoComplete="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@domain.com"
-                    className="w-full bg-transparent border-0 border-b border-black/[0.18] focus:border-[#0071E3] pb-3 text-[17px] text-[#1D1D1F] placeholder:text-[#A1A1A6] focus:outline-none transition-colors"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="auth-password"
-                    className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#6E6E73] mb-2"
-                  >
-                    Password
-                  </label>
-                  <div className="relative flex items-center">
-                    <input
-                      id="auth-password"
-                      type={showPassword ? 'text' : 'password'}
-                      autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                      required
-                      minLength={6}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder={mode === 'register' ? 'At least 6 characters' : 'Enter your password'}
-                      className="w-full bg-transparent border-0 border-b border-black/[0.18] focus:border-[#0071E3] pb-3 pr-10 text-[17px] text-[#1D1D1F] placeholder:text-[#A1A1A6] focus:outline-none transition-colors"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      className="absolute right-0 bottom-3 text-[#6E6E73] hover:text-[#1D1D1F] transition-colors cursor-pointer"
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-              </>
             )}
 
-            {notice && !error && (
-              <p
-                role="status"
-                className="flex items-start gap-2 text-[13px] font-medium text-[#0071E3] pt-1"
+            <div>
+              <label
+                htmlFor="auth-email"
+                className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#6E6E73] mb-2"
               >
-                <Mail className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{notice}</span>
-              </p>
-            )}
+                Email address
+              </label>
+              <input
+                id="auth-email"
+                type="email"
+                autoComplete="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@domain.com"
+                className="w-full bg-transparent border-0 border-b border-black/[0.18] focus:border-[#0071E3] pb-3 text-[17px] text-[#1D1D1F] placeholder:text-[#A1A1A6] focus:outline-none transition-colors"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="auth-password"
+                className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#6E6E73] mb-2"
+              >
+                Password
+              </label>
+              <div className="relative flex items-center">
+                <input
+                  id="auth-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                  required
+                  minLength={6}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={mode === 'register' ? 'At least 6 characters' : 'Enter your password'}
+                  className="w-full bg-transparent border-0 border-b border-black/[0.18] focus:border-[#0071E3] pb-3 pr-10 text-[17px] text-[#1D1D1F] placeholder:text-[#A1A1A6] focus:outline-none transition-colors"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute right-0 bottom-3 text-[#6E6E73] hover:text-[#1D1D1F] transition-colors cursor-pointer"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
 
             {error && (
               <p role="alert" className="text-[13.5px] font-medium text-[#D92D20] pt-1">
@@ -563,25 +373,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 {submitting ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    {isVerifyingEmail
-                      ? 'Verifying code...'
-                      : mode === 'register'
-                        ? 'Sending verification code...'
-                        : 'Signing in...'}
-                  </>
-                ) : isVerifyingEmail ? (
-                  <>
-                    Verify &amp; create account
-                    <ArrowRight className="w-4 h-4" />
-                  </>
-                ) : mode === 'register' ? (
-                  <>
-                    Send verification code
-                    <Mail className="w-4 h-4" />
+                    {mode === 'register' ? 'Creating account...' : 'Signing in...'}
                   </>
                 ) : (
                   <>
-                    Sign in &amp; continue
+                    {mode === 'register' ? 'Create account & continue' : 'Sign in & continue'}
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
@@ -595,7 +391,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </span>
             <button
               type="button"
-              onClick={switchMode}
+              onClick={() => {
+                setMode((m) => (m === 'register' ? 'login' : 'register'));
+                setError(null);
+              }}
               className="font-semibold text-[#0071E3] hover:underline underline-offset-4 cursor-pointer"
             >
               {mode === 'register' ? 'Sign in' : 'Create account'}

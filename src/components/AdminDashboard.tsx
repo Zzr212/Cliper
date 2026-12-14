@@ -1281,7 +1281,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
 
-            {/* TAB 6: AUTH, EMAIL VERIFICATION & GOOGLE SIGN-IN SETUP */}
+            {/* TAB 6: AUTH & GOOGLE SIGN-IN SETUP */}
             {tab === 'auth' && (
               <AdminGoogleAuthPanel authToken={authToken} onToast={showToast} />
             )}

@@ -132,19 +132,8 @@ import {
 import {
   EncryptedUserStore,
   SlidingWindowRateLimiter,
-  hashPasswordAsync,
-  validateRegistrationInput,
   type UserRole,
 } from './src/utils/userDb';
-import {
-  buildVerificationCodeEmail,
-  resolveMailConfig,
-  sendAutomatedEmail,
-} from './src/utils/mailer';
-import {
-  EmailVerificationStore,
-  maskEmailAddress,
-} from './src/utils/emailVerification';
 import {
   GOOGLE_AUTHORIZE_URL,
   GOOGLE_CALLBACK_PATH,
@@ -371,11 +360,7 @@ const autoClipStore = new AutoClipStore(path.join(WORK_DIR, 'autoclips-store.jso
 const autoClipQueue = new AsyncTaskQueue(1);
 const activeAutoClipControllers = new Map<string, AbortController>();
 const authRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
-const mailOtpRateLimiter = new SlidingWindowRateLimiter(12, 10 * 60_000);
 const supportRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
-const emailVerificationStore = new EmailVerificationStore({
-  secret: process.env.KLIPSTUDIO_DB_KEY || `${WORK_DIR}:clipstudio-otp`,
-});
 const googleOAuthStore = new GoogleOAuthConfigStore({
   workDir: WORK_DIR,
   secretKey: process.env.KLIPSTUDIO_DB_KEY,
@@ -1753,115 +1738,16 @@ async function startServer() {
     return `${proto}://${host}`;
   };
 
-  // Step 1 of Registration: Validate details, pre-hash password, email 6-digit verification code from clipperbalkan.com
-  app.post('/api/auth/register/request-code', async (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const clientIp = resolveClientIp(req);
-    if (!authRateLimiter.check(`reg-req:${clientIp}`) || !mailOtpRateLimiter.check(`mail-reg:${clientIp}`)) {
-      res.status(429).json({ error: 'Too many verification code requests. Please wait a few minutes and try again.' });
-      return;
-    }
-
-    const validated = validateRegistrationInput({
-      name: req.body?.name,
-      email: req.body?.email,
-      password: req.body?.password,
-    });
-    if (!validated.ok) {
-      res.status(400).json({ error: validated.error });
-      return;
-    }
-
-    if (userStore.hasEmail(validated.email)) {
-      res.status(409).json({
-        error: 'An account with this email already exists. Please sign in instead.',
-      });
-      return;
-    }
-
-    try {
-      const { salt, hash } = await hashPasswordAsync(validated.password);
-      const challenge = emailVerificationStore.createChallenge({
-        scope: 'register',
-        email: validated.email,
-        registrationPayload: {
-          name: validated.name,
-          email: validated.email,
-          passwordSalt: salt,
-          passwordHash: hash,
-        },
-      });
-      if (!challenge.ok) {
-        res.status(challenge.status).json({
-          error: challenge.error,
-          ...(challenge.retryAfterSec ? { retryAfterSec: challenge.retryAfterSec } : {}),
-        });
-        return;
-      }
-
-      const template = buildVerificationCodeEmail({
-        purpose: 'register',
-        code: challenge.code,
-        recipientName: validated.name,
-        expiresMinutes: Math.round(challenge.expiresInSec / 60),
-      });
-
-      try {
-        const sent = await sendAutomatedEmail({
-          to: challenge.email,
-          subject: template.subject,
-          text: template.text,
-          html: template.html,
-        });
-        res.json({
-          ok: true,
-          verificationId: challenge.challengeId,
-          emailMasked: challenge.emailMasked,
-          expiresInSec: challenge.expiresInSec,
-          cooldownSec: challenge.cooldownSec,
-          mailFrom: sent.from,
-        });
-      } catch (mailErr) {
-        emailVerificationStore.rollbackChallenge(challenge.challengeId);
-        console.error('[mail] Registration verification email failed:', mailErr);
-        res.status(500).json({
-          error:
-            'We could not deliver your verification email right now. Please try again in a few minutes or contact support.',
-        });
-      }
-    } catch (err) {
-      console.error('[auth] register/request-code failed:', err);
-      res.status(500).json({ error: 'Unable to start email verification right now.' });
-    }
-  });
-
-  // Step 2 of Registration: Verify 6-digit email code and create account
-  const completeVerifiedRegistration = async (req: express.Request, res: express.Response) => {
-    const clientIp = resolveClientIp(req);
-    if (!authRateLimiter.check(`reg-ver:${clientIp}`)) {
+    if (!authRateLimiter.check(`reg:${clientIp}`)) {
       res.status(429).json({ error: 'Too many attempts. Please wait a minute and try again.' });
       return;
     }
-
-    const verified = emailVerificationStore.verifyChallenge({
-      scope: 'register',
-      challengeId: req.body?.verificationId,
-      code: req.body?.code,
+    const result = await userStore.registerAsync({
+      name: req.body?.name,
       email: req.body?.email,
-    });
-    if (!verified.ok) {
-      res.status(verified.status).json({ error: verified.error });
-      return;
-    }
-    if (!verified.registrationPayload) {
-      res.status(400).json({ error: 'Registration session expired. Please request a new code.' });
-      return;
-    }
-
-    const result = await userStore.registerVerifiedAccount({
-      name: verified.registrationPayload.name,
-      email: verified.registrationPayload.email,
-      passwordSalt: verified.registrationPayload.passwordSalt,
-      passwordHash: verified.registrationPayload.passwordHash,
+      password: req.body?.password,
       ip: clientIp,
       userAgent: String(req.headers['user-agent'] || ''),
     });
@@ -1869,28 +1755,11 @@ async function startServer() {
       res.status(result.status).json({ error: result.error });
       return;
     }
-
     appendSetCookie(res, req, 'cs_sid', result.token, {
       maxAgeSec: 7 * 24 * 3600,
       httpOnly: true,
     });
     res.status(201).json({ user: result.user, token: result.token });
-  };
-
-  app.post('/api/auth/register/verify-code', (req, res) => {
-    void completeVerifiedRegistration(req, res);
-  });
-
-  // Enforce email verification even if legacy /api/auth/register is called directly
-  app.post('/api/auth/register', (req, res) => {
-    if (req.body?.verificationId && req.body?.code) {
-      void completeVerifiedRegistration(req, res);
-      return;
-    }
-    res.status(400).json({
-      error: 'Email verification is required. Please request and confirm your 6-digit email code first.',
-      requiresEmailVerification: true,
-    });
   });
 
   // ── Google Sign-In OAuth 2.0 (User Auth, Popup Flow) ──
@@ -2605,11 +2474,9 @@ async function startServer() {
     res.json({ ticket: result.ticket });
   });
 
-  // ── Admin Email-Verified Google Sign-In Setup & Automated Mail Status ──
-  const buildAdminGoogleAuthStatus = (req: express.Request, adminId: string, adminEmail: string) => {
+  // ── Admin Google Sign-In Configuration ──
+  const buildAdminGoogleAuthStatus = (req: express.Request) => {
     const cfg = googleOAuthStore.resolve(process.env);
-    const mailCfg = resolveMailConfig(process.env);
-    const unlock = googleOAuthStore.getActiveAdminUnlock(adminId);
     return {
       enabled: cfg.enabled,
       configured: cfg.configured,
@@ -2618,124 +2485,18 @@ async function startServer() {
       updatedAt: cfg.updatedAt ?? null,
       updatedBy: cfg.updatedBy ?? null,
       redirectUris: buildRecommendedRedirectUris(resolveRequestOrigin(req)),
-      adminEmailMasked: maskEmailAddress(adminEmail),
-      setupUnlocked: Boolean(unlock),
-      setupUnlockExpiresAt: unlock?.expiresAt ?? null,
-      mail: {
-        configured: mailCfg.transport !== 'unconfigured',
-        transport: mailCfg.transport,
-        from: mailCfg.from,
-        smtpHost: mailCfg.smtpHost || null,
-      },
     };
   };
 
   app.get('/api/admin/google-auth/status', (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-    res.json({ status: buildAdminGoogleAuthStatus(req, admin.id, admin.email) });
-  });
-
-  app.post('/api/admin/google-auth/request-code', async (req, res) => {
-    const admin = requireAdmin(req, res);
-    if (!admin) return;
-    const clientIp = resolveClientIp(req);
-    if (!mailOtpRateLimiter.check(`admin-gsetup:${admin.id}:${clientIp}`)) {
-      res.status(429).json({ error: 'Too many setup code requests. Please wait a few minutes.' });
-      return;
-    }
-
-    const challenge = emailVerificationStore.createChallenge({
-      scope: 'admin-google-setup',
-      email: admin.email,
-      adminUserId: admin.id,
-    });
-    if (!challenge.ok) {
-      res.status(challenge.status).json({
-        error: challenge.error,
-        ...(challenge.retryAfterSec ? { retryAfterSec: challenge.retryAfterSec } : {}),
-      });
-      return;
-    }
-
-    const template = buildVerificationCodeEmail({
-      purpose: 'admin-google-setup',
-      code: challenge.code,
-      recipientName: admin.name,
-      expiresMinutes: Math.round(challenge.expiresInSec / 60),
-    });
-
-    try {
-      const sent = await sendAutomatedEmail({
-        to: admin.email,
-        subject: template.subject,
-        text: template.text,
-        html: template.html,
-      });
-      res.json({
-        ok: true,
-        challengeId: challenge.challengeId,
-        emailMasked: challenge.emailMasked,
-        expiresInSec: challenge.expiresInSec,
-        cooldownSec: challenge.cooldownSec,
-        mailFrom: sent.from,
-      });
-    } catch (mailErr) {
-      emailVerificationStore.rollbackChallenge(challenge.challengeId);
-      console.error('[admin/mail] Google setup code send failed:', mailErr);
-      res.status(500).json({
-        error:
-          mailErr instanceof Error
-            ? mailErr.message
-            : 'Could not send admin setup verification email from clipperbalkan.com.',
-      });
-    }
-  });
-
-  app.post('/api/admin/google-auth/verify-code', (req, res) => {
-    const admin = requireAdmin(req, res);
-    if (!admin) return;
-    const clientIp = resolveClientIp(req);
-    if (!authRateLimiter.check(`admin-gverify:${admin.id}:${clientIp}`)) {
-      res.status(429).json({ error: 'Too many verification attempts. Please wait a minute.' });
-      return;
-    }
-
-    const verified = emailVerificationStore.verifyChallenge({
-      scope: 'admin-google-setup',
-      challengeId: req.body?.challengeId,
-      code: req.body?.code,
-      email: admin.email,
-      adminUserId: admin.id,
-    });
-    if (!verified.ok) {
-      res.status(verified.status).json({ error: verified.error });
-      return;
-    }
-
-    const unlock = googleOAuthStore.createAdminSetupUnlock(admin.id);
-    res.json({
-      ok: true,
-      setupSessionToken: unlock.token,
-      expiresAt: unlock.expiresAt,
-      status: buildAdminGoogleAuthStatus(req, admin.id, admin.email),
-    });
+    res.json({ status: buildAdminGoogleAuthStatus(req) });
   });
 
   app.post('/api/admin/google-auth/save', (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-
-    const setupSessionToken =
-      typeof req.body?.setupSessionToken === 'string' ? req.body.setupSessionToken : '';
-    const unlock = googleOAuthStore.verifyAdminSetupUnlock(setupSessionToken, admin.id);
-    if (!unlock) {
-      res.status(403).json({
-        error: 'Email verification is required before changing Google Sign-In settings. Click Setup to receive a new email code.',
-        requiresEmailCode: true,
-      });
-      return;
-    }
 
     const saved = googleOAuthStore.saveAdminConfig(
       {
@@ -2764,44 +2525,8 @@ async function startServer() {
 
     res.json({
       ok: true,
-      status: buildAdminGoogleAuthStatus(req, admin.id, admin.email),
+      status: buildAdminGoogleAuthStatus(req),
     });
-  });
-
-  app.post('/api/admin/mail/test', async (req, res) => {
-    const admin = requireAdmin(req, res);
-    if (!admin) return;
-    const clientIp = resolveClientIp(req);
-    if (!mailOtpRateLimiter.check(`admin-mail-test:${admin.id}:${clientIp}`)) {
-      res.status(429).json({ error: 'Too many test emails sent. Please wait a few minutes.' });
-      return;
-    }
-
-    const template = buildVerificationCodeEmail({
-      purpose: 'test',
-      recipientName: admin.name,
-    });
-    try {
-      const sent = await sendAutomatedEmail({
-        to: admin.email,
-        subject: template.subject,
-        text: template.text,
-        html: template.html,
-      });
-      res.json({
-        ok: true,
-        transport: sent.transport,
-        from: sent.from,
-        toMasked: maskEmailAddress(admin.email),
-      });
-    } catch (err) {
-      res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Test email failed. Please verify SMTP or Postfix settings on the server.',
-      });
-    }
   });
 
   // ── Built-in Royalty-Free Audio Library & Custom Audio Upload ──
