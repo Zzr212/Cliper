@@ -6,6 +6,7 @@ import {
   Download,
   Film,
   Keyboard,
+  Library,
   Rows2,
   Scissors,
   Sparkles,
@@ -221,7 +222,7 @@ export default function App() {
   const [libraryRefreshing, setLibraryRefreshing] = useState(false);
   const [libraryAdding, setLibraryAdding] = useState(false);
   const [libraryError, setLibraryError] = useState<string | null>(null);
-  const [libraryReturnPhase, setLibraryReturnPhase] = useState<'home' | 'landing' | 'studio'>('home');
+  const [libraryReturnPhase, setLibraryReturnPhase] = useState<'home' | 'landing' | 'studio' | 'my-clips'>('home');
   const [desktopLayoutMode, setDesktopLayoutMode] = useState<DesktopEditorLayoutMode>(() =>
     readStoredDesktopLayout()
   );
@@ -1270,14 +1271,16 @@ export default function App() {
   );
 
   const handleOpenLibrary = useCallback(
-    (returnTo?: 'home' | 'landing' | 'studio') => {
-      const fallbackReturn: 'home' | 'landing' | 'studio' =
+    (returnTo?: 'home' | 'landing' | 'studio' | 'my-clips') => {
+      const fallbackReturn: 'home' | 'landing' | 'studio' | 'my-clips' =
         returnTo ??
         (studioPhase === 'studio'
           ? 'studio'
-          : studioPhase === 'landing'
-            ? 'landing'
-            : 'home');
+          : studioPhase === 'my-clips'
+            ? 'my-clips'
+            : studioPhase === 'landing'
+              ? 'landing'
+              : 'home');
       setLibraryReturnPhase(fallbackReturn);
       setStudioPhase('library');
       void refreshCreatorLibrary();
@@ -3257,9 +3260,11 @@ export default function App() {
           setStudioPhase(
             libraryReturnPhase === 'studio' && source
               ? 'studio'
-              : libraryReturnPhase === 'landing'
-                ? 'landing'
-                : 'home'
+              : libraryReturnPhase === 'my-clips'
+                ? 'my-clips'
+                : libraryReturnPhase === 'landing'
+                  ? 'landing'
+                  : 'home'
           )
         }
         onOpenMyClips={() => handleOpenMyClips('home')}
@@ -3305,6 +3310,8 @@ export default function App() {
           )
         }
         onOpenStudio={() => setStudioPhase(source ? 'studio' : 'landing')}
+        onOpenLibrary={() => handleOpenLibrary('my-clips')}
+        libraryUnreadCount={libraryUnreadCount}
         onOpenAuth={() => {
           setPendingAuthAction({ kind: 'my-clips' });
           setAuthMode('login');
@@ -3684,6 +3691,8 @@ export default function App() {
             onOpenAutoClipAsMain={handleOpenAutoClipInStudio}
             onSyncAutoClipAudio={handleSyncAutoClipAudio}
             onOpenMyClipsPage={() => handleOpenMyClips('studio')}
+            onOpenLibrary={() => handleOpenLibrary('studio')}
+            libraryUnreadCount={libraryUnreadCount}
           />
         </div>
       );
@@ -3890,8 +3899,8 @@ export default function App() {
     playerHeightMode === 'full100'
       ? 'h-[calc(100dvh-2.75rem)]'
       : playerHeightMode === 'expanded70'
-        ? 'h-[62dvh]'
-        : 'h-[40dvh]';
+        ? 'h-[64dvh]'
+        : 'h-[43dvh]';
 
   const classicPlayerHeightClass =
     playerHeightMode === 'full100'
@@ -3971,8 +3980,25 @@ export default function App() {
           />
         </div>
 
-        {/* Right: My Clips, Layout Switcher (Desktop), Shortcuts (Desktop), Export */}
+        {/* Right: Library, My Clips, Layout Switcher (Desktop), Shortcuts (Desktop), Export */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => handleOpenLibrary('studio')}
+            data-testid="studio-library-btn"
+            title="Creator Library — Favorite YouTube Creators"
+            aria-label="Open Creator Library"
+            className="relative inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.06] px-2 md:px-2.5 text-[11px] font-medium text-white/85 hover:bg-white/[0.12] cursor-pointer"
+          >
+            <Library className="h-3.5 w-3.5 text-[#409CFF]" />
+            <span className="hidden md:inline">Library</span>
+            {libraryUnreadCount > 0 && (
+              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#0A84FF] px-1 font-mono-tabular text-[9.5px] font-bold text-white">
+                {libraryUnreadCount > 9 ? '9+' : libraryUnreadCount}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => handleOpenMyClips('studio')}

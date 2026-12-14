@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ArrowLeft, Check, Film, Link2, Loader2, Scissors, Sparkles, Upload, X } from 'lucide-react';
+import { ArrowLeft, Check, Film, Library, Link2, Loader2, Scissors, Sparkles, Upload, X } from 'lucide-react';
 import type {
   AuthUser,
   AutoClipAspect,
@@ -266,13 +266,29 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
               <span />
             )}
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              {onOpenLibrary && (
+                <button
+                  type="button"
+                  onClick={onOpenLibrary}
+                  data-testid="landing-library-btn"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-3 text-xs font-semibold text-[#1D1D1F] shadow-2xs hover:bg-black/[0.03] transition-colors cursor-pointer"
+                >
+                  <Library className="h-3.5 w-3.5 text-[#0071E3]" />
+                  <span>Library</span>
+                  {libraryUnreadCount > 0 && (
+                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#0071E3] px-1 font-mono-tabular text-[10px] font-bold text-white">
+                      {libraryUnreadCount > 9 ? '9+' : libraryUnreadCount}
+                    </span>
+                  )}
+                </button>
+              )}
               {onOpenMyClips && (
                 <button
                   type="button"
                   onClick={onOpenMyClips}
                   data-testid="landing-my-clips-btn"
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-3.5 text-xs font-semibold text-[#1D1D1F] shadow-2xs hover:bg-black/[0.03] transition-colors cursor-pointer"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-3 text-xs font-semibold text-[#1D1D1F] shadow-2xs hover:bg-black/[0.03] transition-colors cursor-pointer"
                 >
                   <Film className="h-3.5 w-3.5 text-[#0071E3]" />
                   <span>My Clips</span>

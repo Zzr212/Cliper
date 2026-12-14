@@ -503,6 +503,71 @@ export function computeProbeAudioSliceWindow(
   };
 }
 
+export interface KeyframePreRollInput {
+  requestedStartSec: number;
+  copiedVideoStartPtsSec: number;
+  copiedVideoDurationSec?: number;
+  targetDurationSec: number;
+}
+
+/**
+ * Computes how many leading seconds must be trimmed from a stream-copied (`-c copy -copyts`)
+ * YouTube video segment whose input seek snapped backward to an earlier keyframe (often 0.5s–5s
+ * before `requestedStartSec`). Trimming this exact pre-roll during re-encode guarantees frame 0
+ * starts at `requestedStartSec` (±1 frame), eliminating lip-sync drift against separate YouTube
+ * audio streams sliced accurately at `requestedStartSec`.
+ */
+export function computeKeyframePreRollTrimSec(input: KeyframePreRollInput): number {
+  const reqStart = Number.isFinite(input.requestedStartSec) ? Math.max(0, input.requestedStartSec) : 0;
+  const vStart = Number.isFinite(input.copiedVideoStartPtsSec) ? input.copiedVideoStartPtsSec : 0;
+  const targetDur = Number.isFinite(input.targetDurationSec) ? Math.max(1, input.targetDurationSec) : 10;
+  const vDur =
+    typeof input.copiedVideoDurationSec === 'number' && Number.isFinite(input.copiedVideoDurationSec)
+      ? input.copiedVideoDurationSec
+      : undefined;
+
+  if (reqStart <= 0.03) return 0;
+
+  const delta = reqStart - vStart;
+  // Ignore negligible (<25ms) or implausible (>12s, e.g. stream ignored -copyts and reset PTS to 0)
+  if (delta <= 0.025 || delta > 12.0) return 0;
+
+  // If vStart is ~0 while reqStart > 0.05, only trust delta if the copied duration actually includes
+  // the extra pre-roll headroom (otherwise FFmpeg already reset PTS to 0 at reqStart).
+  if (vStart <= 0.05 && (vDur === undefined || vDur < targetDur + delta - 1.0)) {
+    return 0;
+  }
+
+  // Never trim away the actual clip content if the copied file is shorter than expected
+  if (vDur !== undefined && vDur - delta < Math.min(targetDur * 0.6, 3.0)) {
+    return 0;
+  }
+
+  return Math.round(delta * 10000) / 10000;
+}
+
+/**
+ * Prepends exact PTS normalization and optional keyframe pre-roll trimming onto `[0:v]`
+ * inside an FFmpeg `filter_complex` string so output frame 0 aligns cleanly to `t = 0.000`.
+ */
+export function prependVideoTrimToFilterComplex(
+  filterComplex: string,
+  trimLeadSec: number,
+  targetDurationSec: number
+): string {
+  const safeTrim = Number.isFinite(trimLeadSec) && trimLeadSec > 0.025 ? trimLeadSec : 0;
+  const safeDur = Number.isFinite(targetDurationSec) && targetDurationSec > 0.2 ? targetDurationSec : 10;
+  const trimExpr =
+    safeTrim > 0
+      ? `[0:v]setpts=PTS-STARTPTS,trim=start=${safeTrim.toFixed(4)}:duration=${safeDur.toFixed(4)},setpts=PTS-STARTPTS[vtrim];`
+      : `[0:v]setpts=PTS-STARTPTS,trim=duration=${safeDur.toFixed(4)},setpts=PTS-STARTPTS[vtrim];`;
+
+  if (filterComplex.includes('[0:v]')) {
+    return `${trimExpr}${filterComplex.replace('[0:v]', '[vtrim]')}`;
+  }
+  return filterComplex;
+}
+
 /**
  * Builds a sample-accurate FFmpeg audio filter chain for syncing a separate YouTube audio stream
  * (or embedded audio stream) to a sliced video segment whose video start_time may be slightly offset
@@ -513,23 +578,34 @@ export function buildSyncedSegmentAudioFilter(opts: {
   outputLabel: string;
   videoStartOffsetSec: number;
   audioStartOffsetSec?: number;
+  trimStartSec?: number;
   maxDurationSec?: number;
   padTailSec?: number;
 }): string {
   const vStart = Number.isFinite(opts.videoStartOffsetSec) ? opts.videoStartOffsetSec : 0;
   const aStart = Number.isFinite(opts.audioStartOffsetSec ?? 0) ? (opts.audioStartOffsetSec ?? 0) : 0;
-  // Relative lead/lag between video start PTS and audio start PTS
-  const relOffsetSec = vStart - aStart;
+  const explicitTrim = Number.isFinite(opts.trimStartSec ?? 0) ? Math.max(0, opts.trimStartSec ?? 0) : 0;
+
   const chain: string[] = ['asetpts=PTS-STARTPTS'];
 
-  if (relOffsetSec > 0.012 && relOffsetSec < 2.5) {
-    // Video starts slightly later than audio (or keyframe shifted forward): delay audio to match
-    const delayMs = Math.round(relOffsetSec * 1000);
-    chain.push(`adelay=${delayMs}|${delayMs}`);
-  } else if (relOffsetSec < -0.012 && relOffsetSec > -2.5) {
-    // Audio starts ahead of video: trim leading audio samples so first audible frame aligns with frame 0
-    const trimSec = Math.abs(relOffsetSec);
-    chain.push(`atrim=start=${trimSec.toFixed(4)}`, 'asetpts=PTS-STARTPTS');
+  if (explicitTrim > 0.025) {
+    // Embedded stream copied with -copyts: align audio start directly to the same trimmed video start
+    const alignedTrim = Math.max(0, explicitTrim + (vStart - aStart));
+    if (alignedTrim > 0.012) {
+      chain.push(`atrim=start=${alignedTrim.toFixed(4)}`, 'asetpts=PTS-STARTPTS');
+    }
+  } else {
+    // Relative lead/lag between video start PTS and audio start PTS
+    const relOffsetSec = vStart - aStart;
+    if (relOffsetSec > 0.012 && relOffsetSec < 2.5) {
+      // Video starts slightly later than audio (or keyframe shifted forward): delay audio to match
+      const delayMs = Math.round(relOffsetSec * 1000);
+      chain.push(`adelay=${delayMs}|${delayMs}`);
+    } else if (relOffsetSec < -0.012 && relOffsetSec > -2.5) {
+      // Audio starts ahead of video: trim leading audio samples so first audible frame aligns with frame 0
+      const trimSec = Math.abs(relOffsetSec);
+      chain.push(`atrim=start=${trimSec.toFixed(4)}`, 'asetpts=PTS-STARTPTS');
+    }
   }
 
   chain.push('aresample=async=1:first_pts=0:min_hard_comp=0.100');

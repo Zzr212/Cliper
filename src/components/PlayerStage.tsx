@@ -1510,7 +1510,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         onPointerMove={handleSidePullPointerMove}
         onPointerUp={finishSidePull}
         onPointerCancel={finishSidePull}
-        className="relative flex min-h-0 flex-1 touch-none select-none items-center justify-center overflow-hidden px-2 pt-12 pb-1 sm:pt-13 cursor-ns-resize"
+        className="relative flex min-h-0 flex-1 touch-none select-none items-center justify-center overflow-hidden px-2 py-2 sm:py-2.5 cursor-ns-resize"
       >
         {/* Subtle side-margin drag affordance indicators */}
         <div

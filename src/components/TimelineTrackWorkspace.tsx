@@ -461,7 +461,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
   return (
     <div
       data-testid="timeline-workspace"
-      className="relative flex w-full flex-col gap-2 py-2.5"
+      className="relative flex w-full flex-col gap-1.5 py-2"
     >
       {/* Pro Non-Linear Timeline Action Toolbar */}
       <div
@@ -474,7 +474,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
           disabled={activeClipIsOutro}
           onClick={onSplitAtPlayhead}
           title="Split video clip at red playhead"
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-[#0071E3] px-3 text-[11px] font-semibold text-white shadow-xs transition-all hover:bg-[#0077ED] active:scale-[0.97] disabled:opacity-40 cursor-pointer"
+          className="inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-lg bg-[#0071E3] px-2.5 text-[11px] font-semibold text-white shadow-xs transition-all hover:bg-[#0077ED] active:scale-[0.97] disabled:opacity-40 cursor-pointer"
         >
           <Scissors className="h-3.5 w-3.5" />
           <span>Split</span>
@@ -482,7 +482,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
 
         {activeClip && (
           <>
-            <div className="inline-flex shrink-0 items-center overflow-hidden rounded-xl border border-black/[0.08] bg-white">
+            <div className="inline-flex shrink-0 items-center overflow-hidden rounded-lg border border-black/[0.08] bg-white">
               <button
                 type="button"
                 data-testid="timeline-move-left-btn"
@@ -490,11 +490,11 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                 onClick={() => onMoveClip(activeClip.id, -1)}
                 title="Move clip left"
                 aria-label="Move clip left"
-                className="flex h-8 w-8 items-center justify-center text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
+                className="flex h-[30px] w-7 items-center justify-center text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
               </button>
-              <span className="border-x border-black/[0.06] px-2 font-mono-tabular text-[10px] font-semibold text-[#6E6E73]">
+              <span className="border-x border-black/[0.06] px-1.5 font-mono-tabular text-[10px] font-semibold text-[#6E6E73]">
                 {activeClipIsOutro ? 'Outro' : `#${activeClipIndex + 1}/${clips.length}`}
               </span>
               <button
@@ -504,7 +504,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                 onClick={() => onMoveClip(activeClip.id, 1)}
                 title="Move clip right"
                 aria-label="Move clip right"
-                className="flex h-8 w-8 items-center justify-center text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
+                className="flex h-[30px] w-7 items-center justify-center text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
               >
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
@@ -516,7 +516,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   type="button"
                   data-testid="timeline-speed-btn"
                   onClick={() => setDrawer((d) => (d === 'speed' ? 'none' : 'speed'))}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  className={`inline-flex h-[30px] shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
                     drawer === 'speed' || activeClip.speed !== 1
                       ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
                       : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
@@ -530,7 +530,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   type="button"
                   data-testid="timeline-clip-filter-btn"
                   onClick={() => onOpenClipFilter(activeClip.id)}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  className={`inline-flex h-[30px] shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
                     activeClip.filterId && activeClip.filterId !== 'none'
                       ? 'border-[#0071E3]/40 bg-[#0071E3]/10 text-[#0071E3]'
                       : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
@@ -540,7 +540,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   <span>
                     {activeClip.filterId && activeClip.filterId !== 'none'
                       ? getVideoFilterById(activeClip.filterId).name
-                      : 'Clip Filter'}
+                      : 'Filter'}
                   </span>
                 </button>
 
@@ -548,7 +548,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   type="button"
                   data-testid="timeline-fx-btn"
                   onClick={() => setDrawer((d) => (d === 'fx' ? 'none' : 'fx'))}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  className={`inline-flex h-[30px] shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
                     drawer === 'fx' || activeClip.effect !== 'none'
                       ? 'border-[#AF52DE]/45 bg-[#AF52DE]/12 text-[#8944AB]'
                       : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
@@ -558,7 +558,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   <span>
                     {activeClip.effect !== 'none'
                       ? TIMELINE_CLIP_EFFECTS.find((e) => e.id === activeClip.effect)?.badge || 'VFX'
-                      : 'VFX (24)'}
+                      : 'VFX'}
                   </span>
                 </button>
 
@@ -566,7 +566,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   type="button"
                   data-testid="timeline-transition-btn"
                   onClick={() => setDrawer((d) => (d === 'transition' ? 'none' : 'transition'))}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  className={`inline-flex h-[30px] shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
                     drawer === 'transition' || activeClip.transition !== 'none'
                       ? 'border-[#FF9F0A]/50 bg-[#FF9F0A]/12 text-[#B25000]'
                       : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
@@ -575,7 +575,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   <span>
                     {activeClip.transition !== 'none'
                       ? TIMELINE_CLIP_TRANSITIONS.find((t) => t.id === activeClip.transition)?.badge || 'Transition'
-                      : 'Transitions (16)'}
+                      : 'Transitions'}
                   </span>
                 </button>
 
@@ -584,7 +584,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   data-testid="timeline-mute-btn"
                   onClick={() => onUpdateClip(activeClip.id, { muted: !activeClip.muted })}
                   title={activeClip.muted ? 'Unmute selected clip' : 'Mute selected clip'}
-                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                  className={`flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
                     activeClip.muted
                       ? 'border-red-500/35 bg-red-500/10 text-[#DC2626]'
                       : 'border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03]'
@@ -603,7 +603,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   onClick={() => onDuplicateClip(activeClip.id)}
                   title="Duplicate selected clip"
                   aria-label="Duplicate selected clip"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03] cursor-pointer"
+                  className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg border border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-black/[0.03] cursor-pointer"
                 >
                   <Copy className="h-3.5 w-3.5" />
                 </button>
@@ -615,7 +615,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   onClick={() => onDeleteClip(activeClip.id)}
                   title="Delete selected clip"
                   aria-label="Delete selected clip"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-black/[0.08] bg-white text-[#1D1D1F] transition-colors hover:bg-red-50 hover:text-[#DC2626] disabled:opacity-35 cursor-pointer"
+                  className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg border border-black/[0.08] bg-white text-[#1D1D1F] transition-colors hover:bg-red-50 hover:text-[#DC2626] disabled:opacity-35 cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -630,7 +630,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
             data-testid="timeline-undo-btn"
             onClick={onUndo}
             title="Undo timeline edit"
-            className="ml-auto inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border border-black/[0.08] bg-white px-2.5 text-[11px] font-semibold text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"
+            className="ml-auto inline-flex h-[30px] shrink-0 items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 text-[11px] font-semibold text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"
           >
             <Undo2 className="h-3.5 w-3.5" />
             <span>Undo</span>
@@ -757,33 +757,28 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
       )}
 
       {/* Tracks & Ruler Stack (auto-sizes continuous red playhead line cleanly across all tracks) */}
-      <div className="relative flex w-full flex-col gap-2 pr-2">
+      <div className="relative flex w-full flex-col gap-1.5 pr-2.5">
         {/* Continuous Red Playhead Needle spanning exact height from Time Ruler bottom to last Track bottom */}
-        <div className="pointer-events-none absolute top-7 bottom-0 left-10 right-2 z-30">
+        <div className="pointer-events-none absolute top-5 bottom-0 left-9 right-2.5 z-30">
           <div
-            className="absolute top-0 bottom-0 w-[2px] -translate-x-1/2 bg-[#FF3B30] shadow-[0_0_6px_rgba(255,59,48,0.45)]"
+            className="absolute top-0 bottom-0 w-[1.5px] -translate-x-1/2 bg-[#FF3B30] shadow-[0_0_4px_rgba(255,59,48,0.35)]"
             style={{ left: `clamp(2px, ${playheadPct}%, calc(100% - 2px))` }}
           />
         </div>
 
-        {/* TikTok / CapCut-Style Dedicated Time Ruler & Red Playhead Scrubbing Lane */}
+        {/* Ultra-Slim Minimalist Hairline Time Ruler & Playhead Scrubbing Lane */}
         <div className="flex w-full items-end">
-          <div
-            aria-label="Current playhead time"
-            className="flex h-7 w-10 shrink-0 items-center justify-center pr-1 font-mono-tabular text-[10px] font-bold text-[#FF3B30]"
-          >
-            {formatTimecode(currentTime, false)}
-          </div>
+          <div aria-hidden="true" className="h-5 w-9 shrink-0" />
 
           <div
             data-timeline-ruler="true"
             data-testid="timeline-ruler"
             onPointerDown={beginImmediateScrub}
             title="Tap or drag anywhere on the time ruler to scrub playhead"
-            className="relative h-7 min-w-0 flex-1 select-none touch-none rounded-xl border border-black/[0.08] bg-black/[0.03] cursor-ew-resize"
+            className="relative h-5 min-w-0 flex-1 select-none touch-none border-b border-black/[0.09] cursor-ew-resize before:absolute before:-inset-y-1.5 before:inset-x-0 before:content-['']"
           >
-            {/* Ruler second ticks & time labels (clipped cleanly inside rounded ruler) */}
-            <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-xl">
+            {/* Subtle hairline second ticks & quiet tabular timestamps */}
+            <div className="pointer-events-none absolute inset-0 overflow-hidden">
               {rulerTicks.map((tick) => (
                 <div
                   key={`${tick.timeSec}-${tick.major ? 'M' : 'm'}`}
@@ -791,32 +786,31 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   className="pointer-events-none absolute bottom-0 flex flex-col items-start"
                 >
                   {tick.major && tick.label && (
-                    <span className="mb-0.5 pl-1 font-mono-tabular text-[9px] font-semibold leading-none text-[#6E6E73]">
+                    <span className="mb-0.5 pl-1 font-mono-tabular text-[8.5px] font-medium leading-none tracking-tight text-[#8E8E93]">
                       {tick.label}
                     </span>
                   )}
                   <span
                     className={`block w-px ${
-                      tick.major ? 'h-2 bg-black/25' : 'h-1.5 bg-black/15'
+                      tick.major ? 'h-1.5 bg-black/22' : 'h-1 bg-black/10'
                     }`}
                   />
                 </div>
               ))}
             </div>
 
-            {/* Red Playhead Cap Anchor (sits cleanly inside Time Ruler above clips so it NEVER collides with clip trim handles!) */}
+            {/* Slim Red Playhead Cap Anchor (44px invisible ergonomic touch target, crisp micro-pin visual) */}
             <div
-              className="pointer-events-none absolute inset-y-0 z-30 w-[2px] -translate-x-1/2 bg-[#FF3B30]"
+              className="pointer-events-none absolute inset-y-0 z-30 w-[1.5px] -translate-x-1/2 bg-[#FF3B30]"
               style={{ left: `clamp(2px, ${playheadPct}%, calc(100% - 2px))` }}
             >
-              {/* Floating Live Timecode Pill while actively scrubbing (TikTok style) */}
+              {/* Floating Live Timecode Pill while actively scrubbing */}
               {isScrubbingPlayhead && (
-                <div className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#1D1D1F] px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-white shadow-md">
+                <div className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#1D1D1F] px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold text-white shadow-md">
                   {formatTimecode(currentTime, true)}
                 </div>
               )}
 
-              {/* Large Ergonomic Touch Playhead Cap (44px invisible hit area, sleek red inverted shield visual) */}
               <button
                 type="button"
                 data-playhead-handle="true"
@@ -824,17 +818,15 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                 aria-label="Drag playhead to scrub timeline"
                 title="Drag to move playhead"
                 onPointerDown={beginImmediateScrub}
-                className={`pointer-events-auto absolute -top-1 left-1/2 flex h-9 w-11 -translate-x-1/2 touch-none items-start justify-center pt-0.5 cursor-ew-resize transition-transform ${
-                  isScrubbingPlayhead ? 'scale-110' : 'hover:scale-105'
+                className={`pointer-events-auto absolute -top-2 left-1/2 flex h-9 w-11 -translate-x-1/2 touch-none items-center justify-center cursor-ew-resize transition-transform ${
+                  isScrubbingPlayhead ? 'scale-115' : 'hover:scale-105'
                 }`}
               >
                 <span
-                  className={`flex h-5 w-3.5 flex-col items-center justify-center rounded-t-[5px] rounded-b-[9px] bg-[#FF3B30] ring-2 ring-white shadow-sm ${
-                    isScrubbingPlayhead ? 'ring-[#FF3B30]/40 shadow-md' : ''
+                  className={`flex h-3.5 w-2.5 flex-col items-center justify-center rounded-t-[3px] rounded-b-[6px] bg-[#FF3B30] ring-[1.5px] ring-white shadow-xs ${
+                    isScrubbingPlayhead ? 'ring-[#FF3B30]/35 shadow-sm' : ''
                   }`}
-                >
-                  <span className="h-2.5 w-[1.5px] rounded-full bg-white/90" />
-                </span>
+                />
               </button>
             </div>
           </div>
@@ -845,16 +837,16 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         <div
           title="Video track"
           aria-label="Video track"
-          className="flex w-10 shrink-0 items-center justify-center text-[#0071E3]"
+          className="flex w-9 shrink-0 items-center justify-center text-[#0071E3]"
         >
-          <Film className="h-4 w-4" />
+          <Film className="h-3.5 w-3.5" />
         </div>
 
         <div
           ref={trackRef}
           data-testid="timeline-video-track"
           onPointerDown={handleVideoTrackPointerDown}
-          className="relative flex h-14 min-w-0 flex-1 select-none touch-pan-y items-center gap-[2px] overflow-visible rounded-xl bg-black/[0.06] px-[2px]"
+          className="relative flex h-[52px] min-w-0 flex-1 select-none touch-pan-y items-center gap-[2px] overflow-visible rounded-xl bg-black/[0.05] px-[2px]"
         >
           {spans.map((span) => {
             const { clip, index, duration } = span;
@@ -872,17 +864,17 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   key={clip.id}
                   data-clip-id={clip.id}
                   data-testid="timeline-outro-clip"
-                  style={{ width: `${Math.max(10, widthPct)}%` }}
-                  className={`relative flex h-12 min-w-[52px] shrink flex-col justify-between overflow-hidden rounded-lg px-2 py-1 transition-all cursor-pointer ${
+                  style={{ width: `${Math.max(12, widthPct)}%` }}
+                  className={`relative flex h-11 min-w-[54px] shrink flex-col justify-between overflow-hidden rounded-lg px-1.5 py-1 transition-all cursor-pointer ${
                     isSelected
                       ? 'bg-white ring-2 ring-[#0071E3] shadow-xs'
-                      : 'bg-white/90 ring-1 ring-black/15 hover:bg-white'
+                      : 'bg-white/95 ring-1 ring-black/12 hover:bg-white'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1 overflow-hidden">
-                    <span className="inline-flex items-center gap-1 truncate text-[10px] font-bold text-[#0071E3]">
+                    <span className="inline-flex items-center gap-0.5 truncate text-[9.5px] font-bold text-[#0071E3]">
                       <Sparkles className="h-2.5 w-2.5 shrink-0" />
-                      <span className="truncate">End Scene</span>
+                      <span className="truncate">End</span>
                     </span>
                     <button
                       type="button"
@@ -895,13 +887,13 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                       }}
                       title="Delete End Scene"
                       aria-label="Delete End Scene"
-                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-black/[0.06] text-[#6E6E73] hover:bg-red-500 hover:text-white transition-colors cursor-pointer"
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-black/[0.05] text-[#6E6E73] hover:bg-red-500 hover:text-white transition-colors cursor-pointer"
                     >
                       <Trash2 className="h-2.5 w-2.5" />
                     </button>
                   </div>
                   <span className="truncate font-mono-tabular text-[9px] font-medium text-[#6E6E73]">
-                    ClipStudio · {formatTimecode(duration, false)}
+                    {formatTimecode(duration, false)}
                   </span>
                 </div>
               );
@@ -932,10 +924,10 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                 }}
                 data-testid={`timeline-clip-${index}`}
                 style={{ width: `${Math.max(4, widthPct)}%` }}
-                className={`relative flex h-12 flex-col justify-between overflow-visible rounded-lg py-1 transition-all cursor-pointer ${
+                className={`relative flex h-11 flex-col justify-between overflow-visible rounded-lg py-1 transition-all cursor-pointer ${
                   isSelected
-                    ? 'bg-[#0071E3]/18 px-6 ring-2 ring-[#0071E3] shadow-xs'
-                    : 'bg-[#0071E3]/10 px-2 ring-1 ring-black/15 hover:bg-[#0071E3]/15'
+                    ? 'bg-[#0071E3]/16 px-6 ring-2 ring-[#0071E3] shadow-xs'
+                    : 'bg-[#0071E3]/10 px-2 ring-1 ring-black/12 hover:bg-[#0071E3]/15'
                 } ${dragOverIdx === index ? 'ring-2 ring-[#FF9F0A]' : ''}`}
               >
                 {/* Live Clip Trim Duration Tooltip (TikTok style) */}
@@ -1051,21 +1043,21 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         <div
           title="Additional media track (videos & images)"
           aria-label="Additional media track"
-          className="flex w-10 shrink-0 items-center justify-center text-[#0A84FF]"
+          className="flex w-9 shrink-0 items-center justify-center text-[#0A84FF]"
         >
-          <Layers className="h-4 w-4" />
+          <Layers className="h-3.5 w-3.5" />
         </div>
 
         {overlayMediaClips.length === 0 ? (
-          <div className="flex h-10 min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-dashed border-black/[0.14] bg-black/[0.03] px-3">
-            <span className="truncate text-xs text-[#6E6E73]">
+          <div className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-dashed border-black/[0.11] bg-white/60 px-2.5">
+            <span className="truncate text-[11px] text-[#8E8E93]">
               Extra video / image row
             </span>
             <button
               type="button"
               data-testid="timeline-quick-add-media-btn"
               onClick={() => onJumpToTab('media')}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[#0A84FF] px-2.5 text-[11px] font-semibold text-white hover:brightness-110 cursor-pointer"
+              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[#0071E3]/25 bg-[#0071E3]/10 px-2 text-[10.5px] font-semibold text-[#0071E3] hover:bg-[#0071E3] hover:text-white transition-colors cursor-pointer"
             >
               <Plus className="h-3 w-3" />
               <span>Add media</span>
@@ -1074,7 +1066,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         ) : (
           <div
             ref={overlayTrackRef}
-            className="relative h-10 min-w-0 flex-1 touch-none select-none overflow-hidden rounded-xl bg-black/[0.05]"
+            className="relative h-9 min-w-0 flex-1 touch-none select-none overflow-hidden rounded-lg bg-black/[0.05]"
           >
             {overlayMediaClips.map((item, idx) => {
               const leftPct = Math.max(0, (item.start / totalDuration) * 100);
@@ -1185,21 +1177,21 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         <div
           title="Text overlays track"
           aria-label="Text overlays track"
-          className="flex w-10 shrink-0 items-center justify-center text-[#AF52DE]"
+          className="flex w-9 shrink-0 items-center justify-center text-[#AF52DE]"
         >
-          <Type className="h-4 w-4" />
+          <Type className="h-3.5 w-3.5" />
         </div>
 
         {textOverlays.length === 0 ? (
-          <div className="flex h-10 min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-dashed border-black/[0.14] bg-black/[0.03] px-3">
-            <span className="truncate text-xs text-[#6E6E73]">
+          <div className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-dashed border-black/[0.11] bg-white/60 px-2.5">
+            <span className="truncate text-[11px] text-[#8E8E93]">
               No text overlays yet
             </span>
             <button
               type="button"
               data-testid="timeline-quick-add-text-btn"
               onClick={onAddText}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[#AF52DE] px-2.5 text-[11px] font-semibold text-white hover:brightness-110 cursor-pointer"
+              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[#AF52DE]/25 bg-[#AF52DE]/10 px-2 text-[10.5px] font-semibold text-[#8944AB] hover:bg-[#AF52DE] hover:text-white transition-colors cursor-pointer"
             >
               <Plus className="h-3 w-3" />
               <span>Add text</span>
@@ -1208,7 +1200,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         ) : (
           <div
             ref={textTrackRef}
-            className="relative h-10 min-w-0 flex-1 touch-none select-none overflow-hidden rounded-xl bg-black/[0.05]"
+            className="relative h-9 min-w-0 flex-1 touch-none select-none overflow-hidden rounded-lg bg-black/[0.05]"
           >
             {textOverlays.map((item, idx) => {
               const leftPct = Math.max(0, (item.start / totalDuration) * 100);
@@ -1297,28 +1289,28 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         <div
           title="Captions track"
           aria-label="Captions track"
-          className="flex w-10 shrink-0 items-center justify-center text-[#248A3D]"
+          className="flex w-9 shrink-0 items-center justify-center text-[#248A3D]"
         >
-          <Captions className="h-4 w-4" />
+          <Captions className="h-3.5 w-3.5" />
         </div>
 
         {segments.length === 0 ? (
-          <div className="flex h-10 min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-dashed border-black/[0.14] bg-black/[0.03] px-3">
-            <span className="truncate text-xs text-[#6E6E73]">
+          <div className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-dashed border-black/[0.11] bg-white/60 px-2.5">
+            <span className="truncate text-[11px] text-[#8E8E93]">
               Caption track empty
             </span>
             <button
               type="button"
               disabled={generatingCaptions}
               onClick={onQuickGenerateCaptions}
-              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-[#0071E3] px-2.5 text-[11px] font-semibold text-white hover:bg-[#0077ED] disabled:opacity-50 cursor-pointer"
+              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[#248A3D]/25 bg-[#248A3D]/10 px-2 text-[10.5px] font-semibold text-[#1F7A35] hover:bg-[#248A3D] hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
             >
               <AudioWaveform className="h-3 w-3" />
               <span>{generatingCaptions ? 'Transcribing...' : 'Auto captions'}</span>
             </button>
           </div>
         ) : (
-          <div className="relative h-10 min-w-0 flex-1 overflow-hidden rounded-xl bg-black/[0.05]">
+          <div className="relative h-9 min-w-0 flex-1 overflow-hidden rounded-lg bg-black/[0.05]">
             {segments.map((seg) => {
               const left = Math.max(0, (seg.start / Math.max(totalDuration, source.duration)) * 100);
               const width = ((seg.end - seg.start) / Math.max(totalDuration, source.duration)) * 100;
@@ -1331,7 +1323,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   onDoubleClick={() => onJumpToTab('captions')}
                   title={seg.text}
                   style={{ left: `${left}%`, width: `${Math.max(3.5, width)}%` }}
-                  className={`absolute inset-y-1 flex items-center overflow-hidden rounded-lg px-1.5 text-left text-[10px] font-semibold transition-colors cursor-pointer ${
+                  className={`absolute inset-y-1 flex items-center overflow-hidden rounded-md px-1.5 text-left text-[10px] font-semibold transition-colors cursor-pointer ${
                     isActive
                       ? 'bg-[#30D158] text-[#09090B] ring-1 ring-white/50'
                       : 'bg-[#30D158]/25 text-[#1D1D1F] hover:bg-[#30D158]/40'
@@ -1350,21 +1342,21 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         <div
           title="Music & SFX track"
           aria-label="Music & SFX track"
-          className="flex w-10 shrink-0 items-center justify-center text-[#FF9F0A]"
+          className="flex w-9 shrink-0 items-center justify-center text-[#FF9F0A]"
         >
-          <Music className="h-4 w-4" />
+          <Music className="h-3.5 w-3.5" />
         </div>
 
         {audioClips.length === 0 ? (
-          <div className="flex h-10 min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-dashed border-black/[0.14] bg-black/[0.03] px-3">
-            <span className="truncate text-xs text-[#6E6E73]">
+          <div className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-dashed border-black/[0.11] bg-white/60 px-2.5">
+            <span className="truncate text-[11px] text-[#8E8E93]">
               Music, melodies &amp; SFX track
             </span>
             <button
               type="button"
               data-testid="timeline-quick-add-audio-btn"
               onClick={() => (onOpenAudioLibrary ? onOpenAudioLibrary() : onJumpToTab('audio'))}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[#FF9F0A] px-2.5 text-[11px] font-semibold text-[#1D1D1F] hover:brightness-105 cursor-pointer"
+              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[#FF9F0A]/35 bg-[#FF9F0A]/14 px-2 text-[10.5px] font-semibold text-[#B25000] hover:bg-[#FF9F0A] hover:text-[#1D1D1F] transition-colors cursor-pointer"
             >
               <Plus className="h-3 w-3" />
               <span>Add audio</span>
@@ -1373,7 +1365,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         ) : (
           <div
             ref={audioTrackRef}
-            className="relative h-11 min-w-0 flex-1 touch-none select-none overflow-hidden rounded-xl bg-black/[0.05]"
+            className="relative h-10 min-w-0 flex-1 touch-none select-none overflow-hidden rounded-lg bg-black/[0.05]"
           >
             {audioClips.map((item, idx) => {
               const leftPct = Math.max(0, (item.start / totalDuration) * 100);

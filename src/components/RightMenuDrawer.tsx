@@ -275,7 +275,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
                 >
                   <div className="flex items-baseline gap-3.5">
                     <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
-                      04
+                      05
                     </span>
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
                       Resolutions &amp; Tools
@@ -291,7 +291,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
                 >
                   <div className="flex items-baseline gap-3.5">
                     <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
-                      05
+                      06
                     </span>
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
                       Workflow &amp; FAQ
@@ -314,7 +314,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
               >
                 <div className="flex items-baseline gap-3.5">
                   <span className="font-mono-tabular text-[11px] font-semibold text-[#0071E3]">
-                    06
+                    07
                   </span>
                   <div className="flex items-center gap-2">
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#0071E3]">

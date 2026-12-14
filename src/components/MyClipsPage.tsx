@@ -5,6 +5,7 @@ import {
   Clock,
   Download,
   Film,
+  Library,
   Loader2,
   Play,
   Plus,
@@ -46,6 +47,8 @@ interface MyClipsPageProps {
   onEditClipInStudio: (clip: AutoClipItem) => void;
   onBackHome: () => void;
   onOpenStudio: () => void;
+  onOpenLibrary?: () => void;
+  libraryUnreadCount?: number;
   onOpenAuth: () => void;
 }
 
@@ -91,6 +94,8 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
   onEditClipInStudio,
   onBackHome,
   onOpenStudio,
+  onOpenLibrary,
+  libraryUnreadCount = 0,
   onOpenAuth,
 }) => {
   const [filterTab, setFilterTab] = useState<ClipFilterTab>('all');
@@ -250,6 +255,22 @@ export const MyClipsPage: React.FC<MyClipsPageProps> = ({
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
+          {onOpenLibrary && (
+            <button
+              type="button"
+              onClick={onOpenLibrary}
+              data-testid="my-clips-library-btn"
+              className="inline-flex h-9 px-2.5 sm:px-3 rounded-lg border border-black/[0.1] bg-white hover:bg-black/[0.03] text-[12px] font-medium text-[#111214] items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Library className="w-3.5 h-3.5 text-[#0071E3]" />
+              <span>Library</span>
+              {libraryUnreadCount > 0 && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#0071E3] px-1 font-mono-tabular text-[10px] font-bold text-white">
+                  {libraryUnreadCount > 9 ? '9+' : libraryUnreadCount}
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenStudio}

@@ -121,6 +121,7 @@ import {
   buildYouTubeStreamRequestHeaders,
   classifyPlayerFailureReason,
   classifyYouTubeExtractionFailure,
+  computeKeyframePreRollTrimSec,
   computeProbeAudioSliceWindow,
   detectAdHoldDelayMs,
   evaluateYouTubePlayerScript,
@@ -129,6 +130,7 @@ import {
   isOAuthTokenNearExpiry,
   mergeOAuthTokensPreservingClient,
   parseYtDlpSingleJson,
+  prependVideoTrimToFilterComplex,
   type TvPlayerVariant,
 } from './src/utils/youtubeAudioSync';
 import {
@@ -8754,7 +8756,13 @@ ${lines}
     outPath: string,
     signal?: AbortSignal,
     options?: { skipSeparateAudio?: boolean }
-  ): Promise<{ ok: boolean; videoOnly: boolean; separateAudioPath?: string | null; audioFailed?: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    videoOnly: boolean;
+    separateAudioPath?: string | null;
+    audioFailed?: boolean;
+    videoTrimLeadSec?: number;
+  }> {
     const safeStart = Math.max(0, startSec);
     const safeDur = Math.max(4, endSec - startSec);
     const cleanupOut = () => safeUnlinkQuiet(outPath);
@@ -8818,6 +8826,7 @@ ${lines}
     // Always slice VIDEO first with 1 single connection so YouTube CDN never throttles or deadlocks!
     let videoProxy: Awaited<ReturnType<typeof createIpv4StreamProxy>> | null = null;
     let videoSliced = false;
+    let videoTrimLeadSec = 0;
     try {
       videoProxy = await createIpv4StreamProxy(source.videoUrl, {
         headers: source.headers,
@@ -8829,6 +8838,7 @@ ${lines}
         if (signal?.aborted) break;
         cleanupOut();
         try {
+          const copyStopPtsSec = safeStart + safeDur + 2.0;
           await execFileAsync(
             'ffmpeg',
             [
@@ -8849,13 +8859,25 @@ ${lines}
               '3',
               '-ss',
               safeStart.toFixed(2),
-              '-t',
-              safeDur.toFixed(2),
-              '-i',
-              videoProxy.proxyUrl,
               ...(mode === 'copy'
-                ? ['-map', '0:v:0', '-map', '0:a?', '-c', 'copy']
+                ? [
+                    '-i',
+                    videoProxy.proxyUrl,
+                    '-to',
+                    copyStopPtsSec.toFixed(2),
+                    '-map',
+                    '0:v:0',
+                    '-map',
+                    '0:a?',
+                    '-c',
+                    'copy',
+                    '-copyts',
+                  ]
                 : [
+                    '-t',
+                    safeDur.toFixed(2),
+                    '-i',
+                    videoProxy.proxyUrl,
                     '-map',
                     '0:v:0',
                     '-an',
@@ -8868,9 +8890,9 @@ ${lines}
                     '-pix_fmt',
                     'yuv420p',
                     ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
+                    '-avoid_negative_ts',
+                    'make_zero',
                   ]),
-              '-avoid_negative_ts',
-              'make_zero',
               '-max_muxing_queue_size',
               '1024',
               '-movflags',
@@ -8880,6 +8902,18 @@ ${lines}
             { timeout: 115_000, signal }
           );
           if (fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000) {
+            if (mode === 'copy') {
+              const copiedOffsets = await probeStreamStartOffsets(outPath, signal);
+              const copiedDur = await probeVideoStreamDuration(outPath, safeDur, signal);
+              videoTrimLeadSec = computeKeyframePreRollTrimSec({
+                requestedStartSec: safeStart,
+                copiedVideoStartPtsSec: copiedOffsets.vStartSec,
+                copiedVideoDurationSec: copiedDur,
+                targetDurationSec: safeDur,
+              });
+            } else {
+              videoTrimLeadSec = 0;
+            }
             videoSliced = true;
             break;
           }
@@ -8893,7 +8927,7 @@ ${lines}
 
     if (!videoSliced || signal?.aborted) {
       cleanupOut();
-      return { ok: false, videoOnly: true };
+      return { ok: false, videoOnly: true, videoTrimLeadSec: 0 };
     }
 
     // Step 2 (strictly OPTIONAL, sequential, never fails the clip!): slice separate audio stream if present
@@ -8966,6 +9000,7 @@ ${lines}
       videoOnly: !separateAudioPath && Boolean(source.audioUrl),
       separateAudioPath,
       audioFailed,
+      videoTrimLeadSec,
     };
   }
 
@@ -9036,6 +9071,7 @@ ${lines}
         'bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]/best',
         '--download-sections',
         sectionExpr,
+        '--force-keyframes-at-cuts',
         '-o',
         outTemplate,
         watchUrl,
@@ -9282,6 +9318,7 @@ ${lines}
 
         let rawPath: string | null = null;
         let separateAudioPath: string | null = null;
+        let videoTrimLeadSec = 0;
         try {
           const rawCandidatePath = path.join(WORK_DIR, `autoclip-raw-${clip.id}-${Date.now()}.mp4`);
           let videoOnly = true;
@@ -9307,6 +9344,7 @@ ${lines}
                 rawPath = rawCandidatePath;
                 videoOnly = sliced.videoOnly;
                 separateAudioPath = sliced.separateAudioPath || null;
+                videoTrimLeadSec = sliced.videoTrimLeadSec ?? 0;
                 break;
               }
               if (attempt === 0 && !signal.aborted) {
@@ -9377,6 +9415,12 @@ ${lines}
           const runClipRender = async (includeAudio: boolean): Promise<void> => {
             safeUnlinkQuiet(outMp4Path);
             const useExtraAudio = includeAudio && Boolean(extraAudioPath && fs.existsSync(extraAudioPath));
+            const rawOffsets = await probeStreamStartOffsets(rawPath!, signal);
+            const extraAudioOffsets =
+              useExtraAudio && extraAudioPath
+                ? await probeStreamStartOffsets(extraAudioPath, signal)
+                : { vStartSec: 0, aStartSec: 0 };
+
             const ffmpegArgs: string[] = [
               '-y',
               '-threads',
@@ -9391,33 +9435,85 @@ ${lines}
             if (useExtraAudio && extraAudioPath) {
               ffmpegArgs.push('-i', extraAudioPath);
             }
+
+            const trimmedVideoFilter = prependVideoTrimToFilterComplex(
+              filterSpec.filterComplex,
+              videoTrimLeadSec,
+              clipDur
+            );
+            let combinedFilter = trimmedVideoFilter;
+            let audioMapArgs: string[];
+            if (useExtraAudio) {
+              const audioFilter = buildSyncedSegmentAudioFilter({
+                inputLabel: '1:a:0',
+                outputLabel: 'aout',
+                videoStartOffsetSec: videoTrimLeadSec > 0 ? 0 : rawOffsets.vStartSec,
+                audioStartOffsetSec: extraAudioOffsets.aStartSec,
+                maxDurationSec: clipDur,
+              });
+              combinedFilter = `${trimmedVideoFilter};${audioFilter}`;
+              audioMapArgs = [
+                '-map',
+                '[aout]',
+                '-c:a',
+                'aac',
+                '-ar',
+                '48000',
+                '-ac',
+                '2',
+                '-b:a',
+                '128k',
+                '-shortest',
+              ];
+            } else if (includeAudio && rawHasAudio) {
+              const audioFilter = buildSyncedSegmentAudioFilter({
+                inputLabel: '0:a:0',
+                outputLabel: 'aout',
+                videoStartOffsetSec: rawOffsets.vStartSec,
+                audioStartOffsetSec: rawOffsets.aStartSec,
+                trimStartSec: videoTrimLeadSec,
+                maxDurationSec: clipDur,
+              });
+              combinedFilter = `${trimmedVideoFilter};${audioFilter}`;
+              audioMapArgs = [
+                '-map',
+                '[aout]',
+                '-c:a',
+                'aac',
+                '-ar',
+                '48000',
+                '-ac',
+                '2',
+                '-b:a',
+                '128k',
+              ];
+            } else {
+              audioMapArgs = ['-an'];
+            }
+
             ffmpegArgs.push(
               '-t',
               clipDur.toFixed(2),
               '-filter_complex',
-              filterSpec.filterComplex,
+              combinedFilter,
               '-map',
-              filterSpec.outputMap
-            );
-            if (useExtraAudio) {
-              ffmpegArgs.push('-map', '1:a:0', '-c:a', 'aac', '-b:a', '128k', '-shortest');
-            } else if (includeAudio) {
-              ffmpegArgs.push('-map', '0:a?', '-c:a', 'aac', '-b:a', '128k');
-            } else {
-              ffmpegArgs.push('-an');
-            }
-            ffmpegArgs.push(
+              filterSpec.outputMap,
+              ...audioMapArgs,
               '-c:v',
               'libx264',
               '-preset',
               SERVER_RESOURCE_PROFILE.x264Preset,
               '-crf',
               SERVER_RESOURCE_PROFILE.isLowResource ? '24' : '23',
+              '-r',
+              '30',
               '-pix_fmt',
               'yuv420p',
               ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
               '-max_muxing_queue_size',
               '1024',
+              '-avoid_negative_ts',
+              'make_zero',
               '-movflags',
               '+faststart',
               outMp4Path
@@ -9890,6 +9986,7 @@ ${lines}
         let rawPath: string | null = null;
         let separateAudioPath: string | null = null;
         let videoOnly = false;
+        let videoTrimLeadSec = 0;
 
         try {
           if (resolved.source) {
@@ -9907,6 +10004,7 @@ ${lines}
               rawPath = candidateRaw;
               videoOnly = sliceRes.videoOnly;
               separateAudioPath = sliceRes.separateAudioPath ?? null;
+              videoTrimLeadSec = sliceRes.videoTrimLeadSec ?? 0;
               if (separateAudioPath) tempPaths.push(separateAudioPath);
               if (sliceRes.audioFailed) skipExtraAudio = true;
             } else if (!signal.aborted) {
@@ -9927,6 +10025,7 @@ ${lines}
                   rawPath = candidateRaw;
                   videoOnly = retryRes.videoOnly;
                   separateAudioPath = retryRes.separateAudioPath ?? null;
+                  videoTrimLeadSec = retryRes.videoTrimLeadSec ?? 0;
                   if (separateAudioPath) tempPaths.push(separateAudioPath);
                   if (retryRes.audioFailed) skipExtraAudio = true;
                 }
@@ -10011,17 +10110,22 @@ ${lines}
               ffmpegArgs.push('-i', extraAudioPath);
             }
 
-            let combinedFilter = filterSpec.filterComplex;
+            const trimmedVideoFilter = prependVideoTrimToFilterComplex(
+              filterSpec.filterComplex,
+              videoTrimLeadSec,
+              segDur
+            );
+            let combinedFilter = trimmedVideoFilter;
             let audioMapArgs: string[];
             if (useExtraAudio) {
               const audioFilter = buildSyncedSegmentAudioFilter({
                 inputLabel: '1:a:0',
                 outputLabel: 'aout',
-                videoStartOffsetSec: rawOffsets.vStartSec,
+                videoStartOffsetSec: videoTrimLeadSec > 0 ? 0 : rawOffsets.vStartSec,
                 audioStartOffsetSec: extraAudioOffsets.aStartSec,
                 maxDurationSec: segDur,
               });
-              combinedFilter = `${filterSpec.filterComplex};${audioFilter}`;
+              combinedFilter = `${trimmedVideoFilter};${audioFilter}`;
               audioMapArgs = ['-map', '[aout]', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k', '-shortest'];
             } else if (includeAudio && rawHasAudio) {
               const audioFilter = buildSyncedSegmentAudioFilter({
@@ -10029,9 +10133,10 @@ ${lines}
                 outputLabel: 'aout',
                 videoStartOffsetSec: rawOffsets.vStartSec,
                 audioStartOffsetSec: rawOffsets.aStartSec,
+                trimStartSec: videoTrimLeadSec,
                 maxDurationSec: segDur,
               });
-              combinedFilter = `${filterSpec.filterComplex};${audioFilter}`;
+              combinedFilter = `${trimmedVideoFilter};${audioFilter}`;
               audioMapArgs = ['-map', '[aout]', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k'];
             } else {
               audioMapArgs = ['-an'];

@@ -4,6 +4,7 @@ import {
   Film,
   Image as ImageIcon,
   Layers,
+  Library,
   Loader2,
   Lock,
   Maximize2,
@@ -51,6 +52,8 @@ interface MediaLibraryPanelProps {
   onOpenAutoClipAsMain?: (clip: AutoClipItem) => void;
   onSyncAutoClipAudio?: (clipId: string) => Promise<{ ok: boolean; error?: string }>;
   onOpenMyClipsPage?: () => void;
+  onOpenLibrary?: () => void;
+  libraryUnreadCount?: number;
 }
 
 const ACCEPTED_MEDIA =
@@ -77,6 +80,8 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
   onOpenAutoClipAsMain,
   onSyncAutoClipAudio,
   onOpenMyClipsPage,
+  onOpenLibrary,
+  libraryUnreadCount = 0,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [activeSubTab, setActiveSubTab] = useState<'project' | 'my-clips'>('project');
@@ -175,6 +180,35 @@ export const MediaLibraryPanel: React.FC<MediaLibraryPanelProps> = ({
               )}
             </div>
           </div>
+
+          {onOpenLibrary && (
+            <button
+              type="button"
+              onClick={onOpenLibrary}
+              data-testid="media-open-library-btn"
+              className="flex items-center justify-between gap-2.5 rounded-2xl border border-black/[0.08] bg-white px-3 py-2.5 text-left hover:bg-black/[0.02] transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#0071E3]/10 text-[#0071E3]">
+                  <Library className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-bold text-[#1D1D1F]">Creator Library</span>
+                    {libraryUnreadCount > 0 && (
+                      <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#0071E3] px-1 font-mono-tabular text-[9.5px] font-bold text-white">
+                        {libraryUnreadCount > 9 ? '9+' : libraryUnreadCount}
+                      </span>
+                    )}
+                  </div>
+                  <p className="truncate text-[11px] text-[#6E6E73]">
+                    Favorite YouTube creators, new uploads &amp; 1-tap clip
+                  </p>
+                </div>
+              </div>
+              <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#86868B]" />
+            </button>
+          )}
 
           {autoClips.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-black/[0.12] bg-white/70 px-4 py-8 text-center">
