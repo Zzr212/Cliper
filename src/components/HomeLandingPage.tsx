@@ -8,6 +8,8 @@ import type { AuthUser } from '../types/studio';
 interface HomeLandingPageProps {
   onCreateClip: () => void;
   onOpenMyClips?: () => void;
+  onOpenLibrary?: () => void;
+  libraryUnreadCount?: number;
   onOpenAuth: (mode: 'login' | 'register') => void;
   authUser: AuthUser | null;
   onSignOut: () => void;
@@ -42,6 +44,8 @@ const FAQ_ITEMS = [
 export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
   onCreateClip,
   onOpenMyClips,
+  onOpenLibrary,
+  libraryUnreadCount = 0,
   onOpenAuth,
   authUser,
   onSignOut,
@@ -173,6 +177,21 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
                 My Clips
               </button>
             )}
+            {onOpenLibrary && (
+              <button
+                type="button"
+                onClick={onOpenLibrary}
+                data-testid="home-nav-library-btn"
+                className="inline-flex items-center gap-1.5 hover:text-[#1D1D1F] transition-colors cursor-pointer"
+              >
+                <span>Library</span>
+                {libraryUnreadCount > 0 && (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#0071E3] px-1 font-mono-tabular text-[10px] font-bold text-white">
+                    {libraryUnreadCount > 9 ? '9+' : libraryUnreadCount}
+                  </span>
+                )}
+              </button>
+            )}
             <a href="#faq" className="hover:text-[#1D1D1F] transition-colors">
               FAQ
             </a>
@@ -182,6 +201,7 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
             <TopMenuTriggerButton
               onClick={() => setMenuOpen(true)}
               authUser={authUser}
+              extraUnreadCount={libraryUnreadCount}
               testId="top-menu-drawer-btn"
             />
           </div>
@@ -198,6 +218,8 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
         onOpenAdmin={onOpenAdmin}
         onCreateClip={onCreateClip}
         onOpenMyClips={onOpenMyClips}
+        onOpenLibrary={onOpenLibrary}
+        libraryUnreadCount={libraryUnreadCount}
         onOpenTerms={() => setShowTermsModal(true)}
         onMarkMessagesRead={onMarkMessagesRead}
         variant="home"
@@ -1511,6 +1533,18 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
             </button>
           </div>
         </div>
+        <div className="max-w-6xl mx-auto mt-4 pt-3 border-t border-black/[0.05] text-center sm:text-left text-[11.5px] text-[#86868B]">
+          By visiting, accessing, or using ClipStudio (clipperbalkan.com), you confirm that you
+          have read and agree to our{' '}
+          <button
+            type="button"
+            onClick={() => setShowTermsModal(true)}
+            className="text-[#4B4B52] underline underline-offset-2 hover:text-[#0071E3] cursor-pointer"
+          >
+            Terms of Use
+          </button>
+          .
+        </div>
       </footer>
 
       {/* Terms of Use Modal */}
@@ -1520,15 +1554,22 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
           aria-modal="true"
           aria-label="Terms of Use"
           data-testid="terms-modal"
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-[130] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setShowTermsModal(false)}
         >
           <div
-            className="w-full max-w-xl bg-white rounded-2xl border border-black/[0.08] shadow-2xl overflow-hidden"
+            className="w-full max-w-2xl bg-white rounded-2xl border border-black/[0.08] shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-6 py-4 border-b border-black/[0.06] flex items-center justify-between">
-              <h3 className="font-ui text-[17px] font-bold text-[#1D1D1F]">Terms of Use</h3>
+              <div>
+                <h3 className="font-ui text-[17px] font-bold text-[#1D1D1F]">
+                  Terms of Use &amp; Privacy Commitment
+                </h3>
+                <p className="text-[11.5px] text-[#86868B]">
+                  ClipStudio · clipperbalkan.com
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowTermsModal(false)}
@@ -1538,39 +1579,78 @@ export const HomeLandingPage: React.FC<HomeLandingPageProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-6 max-h-[70vh] overflow-y-auto space-y-4 text-[13.5px] leading-[1.65] text-[#4B4B52]">
-              <p>
-                <strong>1. Acceptable Content &amp; Rights.</strong> You are solely responsible for all
-                videos, images, audio, and external links you upload or edit through ClipStudio.
-                Only process and export media you own or have permission to use.
+            <div className="p-6 max-h-[72vh] overflow-y-auto space-y-4 text-[13.5px] leading-[1.68] text-[#4B4B52]">
+              <p className="rounded-xl border border-[#0071E3]/20 bg-[#0071E3]/[0.04] px-4 py-3 text-[13px] text-[#1D1D1F]">
+                <strong>1. Binding Acceptance by Visit &amp; Use.</strong> Merely visiting,
+                browsing, registering on, or using any feature of ClipStudio
+                (clipperbalkan.com) constitutes your full and binding acceptance of these Terms of
+                Use. If you do not agree with any provision herein, you must immediately stop
+                accessing and using the platform.
               </p>
+
               <p>
-                <strong>2. Temporary Project Media.</strong> Uploaded clips, overlay images, and
-                rendered exports are handled temporarily for your active editing session and cleared
-                automatically after expiration. Always download and keep a local copy of your
-                finished videos.
+                <strong>2. Copyright Disclaimer &amp; User Responsibility for Content.</strong>{' '}
+                ClipStudio operates strictly as a neutral technical editing and processing tool.
+                We do not select, host, publish, verify, endorse, or distribute third-party media
+                or copyrighted works. You are <strong>solely and exclusively responsible</strong>{' '}
+                for all videos, audio tracks, images, subtitles, creator feeds, and external links
+                (including YouTube URLs) that you import, cut, edit, or export. By processing any
+                material through ClipStudio, you represent and warrant that you own the rights,
+                hold a valid license, or have lawful authorization (such as fair use or creator
+                permission) to do so. ClipStudio and its operators expressly disclaim all
+                liability for copyright infringement, trademark claims, DMCA takedowns, or any
+                unlawful use of third-party content performed by users.
               </p>
+
               <p>
-                <strong>3. Account Responsibility.</strong> You are responsible for keeping your
-                sign-in credentials private and for all activity performed under your account.
+                <strong>3. Encryption &amp; Protection of Personal Data.</strong> We are committed
+                to safeguarding your personal account information. Passwords are protected with
+                salted cryptographic hashing (scrypt) and never stored in plain text, and sensitive
+                account records and integration credentials are encrypted at rest using strong
+                authenticated encryption (AES-256-GCM). We never sell, rent, trade, or disclose
+                your personal information to unauthorized third parties, except where strictly
+                required by applicable law.
               </p>
+
               <p>
-                <strong>4. Fair Usage.</strong> Please use ClipStudio responsibly and refrain from
-                automated scraping, bulk abuse, or attempts to disrupt rendering capacity for other
-                creators.
+                <strong>4. Zero-Inspection Policy &amp; Media Confidentiality.</strong> ClipStudio
+                has <strong>no manual access to, visibility into, or review of</strong> the
+                videos, audio files, clips, or creative projects you upload or generate. All media
+                operations (trimming, audio extraction, captions, rendering, and exports) execute
+                strictly through automated, isolated processing pipelines solely to fulfill your
+                requested action. We never claim ownership of your content, never inspect or
+                monitor your private media, and automatically purge temporary processing files
+                after expiration. Always save a local copy of your finished exports.
               </p>
+
               <p>
-                <strong>5. Service Availability.</strong> ClipStudio is provided &ldquo;as is&rdquo;
-                without warranty of uninterrupted availability.
+                <strong>5. Account Security &amp; Fair Usage.</strong> You are responsible for
+                maintaining the confidentiality of your login credentials and all actions taken
+                under your account. Heavy rendering, upload, and extraction tasks are managed
+                through a shared server queue to ensure stability for all creators. Automated
+                abuse, denial-of-service attempts, or circumvention of platform limits may result
+                in immediate account suspension.
+              </p>
+
+              <p>
+                <strong>6. Limitation of Liability &amp; Service Availability.</strong> ClipStudio
+                is provided &ldquo;as is&rdquo; and &ldquo;as available&rdquo; without warranty of
+                uninterrupted operation or third-party platform compatibility. To the maximum
+                extent permitted by law, ClipStudio and its operators shall not be liable for any
+                indirect, incidental, or consequential damages arising from your use of the
+                service or any content you process.
               </p>
             </div>
-            <div className="px-6 py-3.5 border-t border-black/[0.06] flex justify-end bg-[#FAFAFC]">
+            <div className="px-6 py-3.5 border-t border-black/[0.06] flex items-center justify-between gap-3 bg-[#FAFAFC]">
+              <span className="text-[11.5px] text-[#6E6E73]">
+                Continued use of ClipStudio confirms acceptance of these terms.
+              </span>
               <button
                 type="button"
                 onClick={() => setShowTermsModal(false)}
-                className="h-9 px-5 rounded-lg bg-[#1D1D1F] text-white text-[13px] font-semibold cursor-pointer"
+                className="h-9 px-5 rounded-lg bg-[#1D1D1F] text-white text-[13px] font-semibold hover:bg-[#0071E3] transition-colors cursor-pointer shrink-0"
               >
-                Close
+                I Understand
               </button>
             </div>
           </div>

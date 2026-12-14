@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Link2,
+  Loader2,
   Music,
   Pause,
   Play,
@@ -33,6 +35,12 @@ interface AudioLibraryPanelProps {
   uploading: boolean;
   uploadError: string | null;
   onUploadAudioFile: (file: File) => Promise<void>;
+  onImportYouTubeAudio?: (params: {
+    url: string;
+    startSec?: number;
+    durationSec?: number;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  ytAudioImporting?: boolean;
   audioClips: TimelineAudioClip[];
   selectedAudioClipId: string | null;
   totalDuration: number;
@@ -57,6 +65,8 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
   uploading,
   uploadError,
   onUploadAudioFile,
+  onImportYouTubeAudio,
+  ytAudioImporting = false,
   audioClips,
   selectedAudioClipId,
   totalDuration,
@@ -71,6 +81,10 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
   const [selectedGenre, setSelectedGenre] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [previewId, setPreviewId] = useState<string | null>(null);
+  const [ytAudioUrl, setYtAudioUrl] = useState('');
+  const [ytStartSec, setYtStartSec] = useState('0');
+  const [ytDurationSec, setYtDurationSec] = useState('60');
+  const [ytLocalError, setYtLocalError] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -203,7 +217,7 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
             }`}
           >
             <Upload className="h-3.5 w-3.5" />
-            <span>Import Audio</span>
+            <span>Import &amp; YouTube</span>
           </button>
         </div>
 
@@ -212,6 +226,17 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
             Playhead: {formatTimecode(currentTime)} · {audioClips.length} track
             {audioClips.length === 1 ? '' : 's'}
           </span>
+          {onImportYouTubeAudio && (
+            <button
+              type="button"
+              data-testid="quick-yt-audio-btn"
+              onClick={() => setSubTab('import')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F5F5F7] px-3 text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] cursor-pointer"
+            >
+              <Link2 className="h-3.5 w-3.5 text-[#0071E3]" />
+              <span>YouTube Audio</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="quick-import-audio-btn"
@@ -397,14 +422,130 @@ export const AudioLibraryPanel: React.FC<AudioLibraryPanelProps> = ({
         </div>
       )}
 
-      {/* Import Audio View */}
+      {/* Import Audio & YouTube Audio-Only Extractor View */}
       {subTab === 'import' ? (
         <div className="flex flex-col gap-3">
+          {onImportYouTubeAudio && (
+            <form
+              data-testid="youtube-audio-import-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setYtLocalError(null);
+                const cleanUrl = ytAudioUrl.trim();
+                if (!cleanUrl) {
+                  setYtLocalError('Paste a YouTube link to extract its audio track.');
+                  return;
+                }
+                const startVal = Math.max(0, Number(ytStartSec) || 0);
+                const durVal = Math.max(5, Math.min(240, Number(ytDurationSec) || 60));
+                const res = await onImportYouTubeAudio({
+                  url: cleanUrl,
+                  startSec: startVal,
+                  durationSec: durVal,
+                });
+                if (res.ok) {
+                  setYtAudioUrl('');
+                } else if (res.error) {
+                  setYtLocalError(res.error);
+                }
+              }}
+              className="rounded-2xl border border-black/[0.08] bg-white p-3.5 space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#0071E3]/10 text-[#0071E3]">
+                    <Link2 className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <p className="text-xs font-bold text-[#1D1D1F]">
+                      Extract Audio Only from YouTube Link
+                    </p>
+                    <p className="text-[11px] text-[#6E6E73]">
+                      Pull a song, beat, speech, or sound effect directly onto your audio track
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <input
+                  type="url"
+                  data-testid="youtube-audio-url-input"
+                  value={ytAudioUrl}
+                  onChange={(e) => {
+                    setYtAudioUrl(e.target.value);
+                    if (ytLocalError) setYtLocalError(null);
+                  }}
+                  placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
+                  disabled={ytAudioImporting}
+                  className="h-9 w-full rounded-xl border border-black/[0.12] bg-[#F9F9FB] px-3 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:border-[#0071E3] focus:bg-white focus:outline-none"
+                />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <label className="flex items-center gap-1 rounded-xl border border-black/[0.08] bg-[#F5F5F7] px-2.5 h-9 text-[11px] text-[#6E6E73]">
+                    <span>Start</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={7200}
+                      step={1}
+                      aria-label="YouTube audio start seconds"
+                      value={ytStartSec}
+                      onChange={(e) => setYtStartSec(e.target.value)}
+                      className="w-10 bg-transparent font-mono-tabular font-semibold text-[#1D1D1F] focus:outline-none"
+                    />
+                    <span>s</span>
+                  </label>
+                  <label className="flex items-center gap-1 rounded-xl border border-black/[0.08] bg-[#F5F5F7] px-2.5 h-9 text-[11px] text-[#6E6E73]">
+                    <span>Len</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={240}
+                      step={5}
+                      aria-label="YouTube audio duration seconds"
+                      value={ytDurationSec}
+                      onChange={(e) => setYtDurationSec(e.target.value)}
+                      className="w-10 bg-transparent font-mono-tabular font-semibold text-[#1D1D1F] focus:outline-none"
+                    />
+                    <span>s</span>
+                  </label>
+                  <button
+                    type="submit"
+                    data-testid="youtube-audio-extract-btn"
+                    disabled={ytAudioImporting}
+                    className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#0071E3] px-3 text-xs font-semibold text-white hover:bg-[#0077ED] disabled:opacity-55 cursor-pointer whitespace-nowrap"
+                  >
+                    {ytAudioImporting ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Extracting...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Music className="h-3.5 w-3.5" />
+                        <span>Extract Audio</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {ytLocalError && (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-red-500/20 bg-red-500/[0.07] px-3 py-1.5 text-[11px] font-medium text-[#DC2626]"
+                >
+                  {ytLocalError}
+                </p>
+              )}
+            </form>
+          )}
+
           <button
             type="button"
             disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-black/[0.18] bg-white py-7 px-4 text-center hover:border-[#0071E3] hover:bg-[#0071E3]/[0.02] transition-colors cursor-pointer disabled:opacity-50"
+            className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-black/[0.18] bg-white py-6 px-4 text-center hover:border-[#0071E3] hover:bg-[#0071E3]/[0.02] transition-colors cursor-pointer disabled:opacity-50"
           >
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#0071E3]/10 text-[#0071E3]">
               <Upload className="h-5 w-5" />

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyDecipheredUrlClientVersion,
+  buildMultiSegmentSyncAudioFilterGraph,
+  buildSyncedSegmentAudioFilter,
   buildTvPlayerRequest,
   buildYouTubeStreamRequestHeaders,
   classifyPlayerFailureReason,
@@ -225,3 +227,40 @@ test('computeProbeAudioSliceWindow pads start and end safely within [0, 240]', (
     durationSec: 13,
   });
 });
+
+test('buildSyncedSegmentAudioFilter compensates positive and negative stream start offsets', () => {
+  const delayed = buildSyncedSegmentAudioFilter({
+    inputLabel: '1:a:0',
+    outputLabel: 'aout',
+    videoStartOffsetSec: 0.14,
+    audioStartOffsetSec: 0,
+    maxDurationSec: 12.5,
+  });
+  assert.match(delayed, /adelay=140\|140/);
+  assert.match(delayed, /aresample=async=1:first_pts=0/);
+  assert.match(delayed, /atrim=0:12\.5000/);
+
+  const trimmed = buildSyncedSegmentAudioFilter({
+    inputLabel: '1:a:0',
+    outputLabel: 'aout',
+    videoStartOffsetSec: 0,
+    audioStartOffsetSec: 0.08,
+  });
+  assert.match(trimmed, /atrim=start=0\.0800/);
+  assert.doesNotMatch(trimmed, /adelay=/);
+});
+
+test('buildMultiSegmentSyncAudioFilterGraph locks every segment audio duration to video duration and pads silent clips', () => {
+  const graph = buildMultiSegmentSyncAudioFilterGraph([
+    { hasAudio: true, videoDurationSec: 10.0333 },
+    { hasAudio: false, videoDurationSec: 6.5 },
+    { hasAudio: true, videoDurationSec: 8.2 },
+  ]);
+  assert.equal(graph.hasAnyAudio, true);
+  assert.equal(graph.outputMap, '[aout]');
+  assert.match(graph.filterComplex, /\[1:a\]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0.*atrim=0:10\.0333.*\[sa0\]/);
+  assert.match(graph.filterComplex, /anullsrc=r=48000:cl=stereo,atrim=0:6\.5000,asetpts=PTS-STARTPTS\[sa1\]/);
+  assert.match(graph.filterComplex, /\[3:a\].*atrim=0:8\.2000.*\[sa2\]/);
+  assert.match(graph.filterComplex, /\[sa0\]\[sa1\]\[sa2\]concat=n=3:v=0:a=1\[aout\]$/);
+});
+

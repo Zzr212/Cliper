@@ -502,3 +502,94 @@ export function computeProbeAudioSliceWindow(
     durationSec: paddedDur,
   };
 }
+
+/**
+ * Builds a sample-accurate FFmpeg audio filter chain for syncing a separate YouTube audio stream
+ * (or embedded audio stream) to a sliced video segment whose video start_time may be slightly offset
+ * due to keyframe alignment on remote CDN HTTP seeking.
+ */
+export function buildSyncedSegmentAudioFilter(opts: {
+  inputLabel: string;
+  outputLabel: string;
+  videoStartOffsetSec: number;
+  audioStartOffsetSec?: number;
+  maxDurationSec?: number;
+  padTailSec?: number;
+}): string {
+  const vStart = Number.isFinite(opts.videoStartOffsetSec) ? opts.videoStartOffsetSec : 0;
+  const aStart = Number.isFinite(opts.audioStartOffsetSec ?? 0) ? (opts.audioStartOffsetSec ?? 0) : 0;
+  // Relative lead/lag between video start PTS and audio start PTS
+  const relOffsetSec = vStart - aStart;
+  const chain: string[] = ['asetpts=PTS-STARTPTS'];
+
+  if (relOffsetSec > 0.012 && relOffsetSec < 2.5) {
+    // Video starts slightly later than audio (or keyframe shifted forward): delay audio to match
+    const delayMs = Math.round(relOffsetSec * 1000);
+    chain.push(`adelay=${delayMs}|${delayMs}`);
+  } else if (relOffsetSec < -0.012 && relOffsetSec > -2.5) {
+    // Audio starts ahead of video: trim leading audio samples so first audible frame aligns with frame 0
+    const trimSec = Math.abs(relOffsetSec);
+    chain.push(`atrim=start=${trimSec.toFixed(4)}`, 'asetpts=PTS-STARTPTS');
+  }
+
+  chain.push('aresample=async=1:first_pts=0:min_hard_comp=0.100');
+
+  if (typeof opts.padTailSec === 'number' && opts.padTailSec > 0) {
+    chain.push(`apad=pad_dur=${opts.padTailSec.toFixed(2)}`);
+  }
+  if (typeof opts.maxDurationSec === 'number' && opts.maxDurationSec > 0.2) {
+    chain.push(`atrim=0:${opts.maxDurationSec.toFixed(4)}`, 'asetpts=PTS-STARTPTS');
+  }
+
+  return `[${opts.inputLabel}]${chain.join(',')}[${opts.outputLabel}]`;
+}
+
+/**
+ * Builds an FFmpeg filter_complex that stitches N segments' audio streams while locking
+ * EVERY segment's audio duration to its exact probed video duration.
+ * This prevents AAC priming/encoder padding (~23-60ms per segment) from accumulating into
+ * noticeable lip-sync delay when stitching multiple YouTube clips together.
+ *
+ * Input index 0 is assumed to be the video concat demuxer (`-f concat -i list.txt`);
+ * segment files are passed as inputs `1..N`.
+ */
+export function buildMultiSegmentSyncAudioFilterGraph(
+  segments: Array<{ hasAudio: boolean; videoDurationSec: number }>
+): { filterComplex: string; outputMap: string; hasAnyAudio: boolean } {
+  const hasAnyAudio = segments.some((s) => s.hasAudio);
+  if (!hasAnyAudio || segments.length === 0) {
+    return { filterComplex: '', outputMap: '', hasAnyAudio: false };
+  }
+
+  const parts: string[] = [];
+  const concatInputs: string[] = [];
+
+  segments.forEach((seg, idx) => {
+    const inputIdx = idx + 1; // 0 is the video concat list
+    const safeDur = Math.max(0.2, Number.isFinite(seg.videoDurationSec) ? seg.videoDurationSec : 1);
+    const durStr = safeDur.toFixed(4);
+    const label = `sa${idx}`;
+
+    if (seg.hasAudio) {
+      parts.push(
+        `[${inputIdx}:a]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:${durStr},asetpts=PTS-STARTPTS[${label}]`
+      );
+    } else {
+      parts.push(
+        `anullsrc=r=48000:cl=stereo,atrim=0:${durStr},asetpts=PTS-STARTPTS[${label}]`
+      );
+    }
+    concatInputs.push(`[${label}]`);
+  });
+
+  parts.push(
+    `${concatInputs.join('')}concat=n=${segments.length}:v=0:a=1[aout]`
+  );
+
+  return {
+    filterComplex: parts.join(';'),
+    outputMap: '[aout]',
+    hasAnyAudio: true,
+  };
+}
+

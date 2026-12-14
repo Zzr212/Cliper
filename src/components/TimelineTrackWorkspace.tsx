@@ -42,6 +42,12 @@ import {
   isOutroClip,
 } from '../utils/timelineEngine';
 import { formatTimecode } from '../utils/youtube';
+import {
+  PLAYHEAD_HOLD_DELAY_MS,
+  computeTimelineTimeFromClientX,
+  evaluateTimelinePointerDown,
+  exceededHoldDriftTolerance,
+} from '../utils/timelineTouch';
 import type { DockTab } from './IconDockBar';
 
 interface TimelineTrackWorkspaceProps {
@@ -130,6 +136,9 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
   const [drawer, setDrawer] = useState<ClipSubDrawer>('none');
   const [vfxCategory, setVfxCategory] = useState<VfxCategory>('All');
   const [draggingPlayhead, setDraggingPlayhead] = useState(false);
+  const [holdScrubArmed, setHoldScrubArmed] = useState(false);
+  const playheadHoldTimerRef = useRef<number | null>(null);
+  const activePointerIdsRef = useRef<Set<number>>(new Set());
   const [dragReorderIdx, setDragReorderIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
@@ -153,25 +162,131 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
     ? activeClipIsOutro || mainVideoClipCount > 1
     : false;
 
-  // Playhead scrubbing
+  // Cleanup any pending playhead long-press timer on unmount
+  useEffect(() => {
+    return () => {
+      if (playheadHoldTimerRef.current !== null) {
+        window.clearTimeout(playheadHoldTimerRef.current);
+        playheadHoldTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Playhead scrubbing (active ONLY after direct handle grab OR deliberate long-press hold)
   useEffect(() => {
     if (!draggingPlayhead) return;
     const seekFromClientX = (clientX: number) => {
       const el = trackRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-      onSeekTo(Math.round(ratio * totalDuration * 100) / 100);
+      onSeekTo(computeTimelineTimeFromClientX(clientX, rect.left, rect.width, totalDuration));
     };
-    const onMove = (e: PointerEvent) => seekFromClientX(e.clientX);
-    const onUp = () => setDraggingPlayhead(false);
+    const onMove = (e: PointerEvent) => {
+      if (activePointerIdsRef.current.size > 1) {
+        setDraggingPlayhead(false);
+        setHoldScrubArmed(false);
+        return;
+      }
+      seekFromClientX(e.clientX);
+    };
+    const onUp = (e: PointerEvent) => {
+      activePointerIdsRef.current.delete(e.pointerId);
+      setDraggingPlayhead(false);
+      setHoldScrubArmed(false);
+    };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
   }, [draggingPlayhead, totalDuration, onSeekTo]);
+
+  const handleVideoTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    activePointerIdsRef.current.add(e.pointerId);
+    const targetEl = e.target as HTMLElement;
+    const isTrimHandle = Boolean(targetEl.closest('[data-trim-handle="true"]'));
+    const isPlayheadHandle = Boolean(targetEl.closest('[data-playhead-handle="true"]'));
+    const isInteractiveControl = Boolean(
+      targetEl.closest('button:not([data-playhead-handle="true"])')
+    );
+
+    const action = evaluateTimelinePointerDown({
+      pointerType: e.pointerType || 'mouse',
+      isPlayheadHandle,
+      isTrimHandle,
+      isInteractiveControl,
+      isMultiTouch: activePointerIdsRef.current.size > 1,
+    });
+
+    if (action === 'ignore') return;
+
+    const el = trackRef.current;
+    if (!el) return;
+
+    if (action === 'scrub-immediate') {
+      e.stopPropagation();
+      const rect = el.getBoundingClientRect();
+      onSeekTo(computeTimelineTimeFromClientX(e.clientX, rect.left, rect.width, totalDuration));
+      setDraggingPlayhead(true);
+      setHoldScrubArmed(true);
+      return;
+    }
+
+    // Hold-to-scrub: prevents accidental playhead teleport on tap, clip selection, trim-miss, or swipe
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let latestX = startX;
+    let cancelled = false;
+
+    const cleanupPendingHold = () => {
+      cancelled = true;
+      if (playheadHoldTimerRef.current !== null) {
+        window.clearTimeout(playheadHoldTimerRef.current);
+        playheadHoldTimerRef.current = null;
+      }
+      window.removeEventListener('pointermove', onPendingMove);
+      window.removeEventListener('pointerup', onPendingEnd);
+      window.removeEventListener('pointercancel', onPendingEnd);
+    };
+
+    const onPendingMove = (ev: PointerEvent) => {
+      latestX = ev.clientX;
+      if (
+        activePointerIdsRef.current.size > 1 ||
+        exceededHoldDriftTolerance(startX, startY, ev.clientX, ev.clientY)
+      ) {
+        cleanupPendingHold();
+      }
+    };
+
+    const onPendingEnd = (ev: PointerEvent) => {
+      activePointerIdsRef.current.delete(ev.pointerId);
+      cleanupPendingHold();
+    };
+
+    window.addEventListener('pointermove', onPendingMove);
+    window.addEventListener('pointerup', onPendingEnd);
+    window.addEventListener('pointercancel', onPendingEnd);
+
+    if (playheadHoldTimerRef.current !== null) {
+      window.clearTimeout(playheadHoldTimerRef.current);
+    }
+    playheadHoldTimerRef.current = window.setTimeout(() => {
+      if (cancelled || activePointerIdsRef.current.size > 1) return;
+      playheadHoldTimerRef.current = null;
+      window.removeEventListener('pointermove', onPendingMove);
+      window.removeEventListener('pointerup', onPendingEnd);
+      window.removeEventListener('pointercancel', onPendingEnd);
+      const rect = trackRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      onSeekTo(computeTimelineTimeFromClientX(latestX, rect.left, rect.width, totalDuration));
+      setDraggingPlayhead(true);
+      setHoldScrubArmed(true);
+    }, PLAYHEAD_HOLD_DELAY_MS);
+  };
 
   // Clip trim, Overlay media drag/trim & Text overlay timing drag/trim
   useEffect(() => {
@@ -552,14 +667,8 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
         <div
           ref={trackRef}
           data-testid="timeline-video-track"
-          onPointerDown={(e) => {
-            if ((e.target as HTMLElement).closest('button[data-trim-handle="true"]')) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-            onSeekTo(Math.round(ratio * totalDuration * 100) / 100);
-            setDraggingPlayhead(true);
-          }}
-          className="relative flex h-14 flex-1 touch-none select-none items-center gap-[2px] overflow-visible rounded-l-xl bg-black/[0.06] px-[2px] cursor-pointer"
+          onPointerDown={handleVideoTrackPointerDown}
+          className="relative flex h-14 flex-1 select-none items-center gap-[2px] overflow-visible rounded-l-xl bg-black/[0.06] px-[2px]"
         >
           {spans.map((span) => {
             const { clip, index, duration } = span;
@@ -687,7 +796,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                   )}
                 </div>
 
-                {/* Selected Clip Trim Handles */}
+                {/* Selected Clip Trim Handles (Enlarged Touch Hit Targets so trimming never teleports playhead) */}
                 {isSelected && (
                   <>
                     <button
@@ -696,6 +805,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                       aria-label={`Trim clip ${index + 1} start`}
                       onPointerDown={(e) => {
                         e.stopPropagation();
+                        e.preventDefault();
                         setTrimState({
                           kind: 'clip',
                           id: clip.id,
@@ -706,7 +816,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                           lastClientX: e.clientX,
                         });
                       }}
-                      className="absolute inset-y-0 left-0 z-20 flex w-3 items-center justify-center bg-[#0071E3] cursor-ew-resize"
+                      className="absolute inset-y-0 left-0 z-20 flex w-4 touch-none items-center justify-center bg-[#0071E3] cursor-ew-resize before:absolute before:-left-2 before:-right-2 before:inset-y-0 before:content-['']"
                     >
                       <span className="h-4 w-0.5 rounded-full bg-white" />
                     </button>
@@ -716,6 +826,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                       aria-label={`Trim clip ${index + 1} end`}
                       onPointerDown={(e) => {
                         e.stopPropagation();
+                        e.preventDefault();
                         setTrimState({
                           kind: 'clip',
                           id: clip.id,
@@ -726,7 +837,7 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
                           lastClientX: e.clientX,
                         });
                       }}
-                      className="absolute inset-y-0 right-0 z-20 flex w-3 items-center justify-center bg-[#0071E3] cursor-ew-resize"
+                      className="absolute inset-y-0 right-0 z-20 flex w-4 touch-none items-center justify-center bg-[#0071E3] cursor-ew-resize before:absolute before:-left-2 before:-right-2 before:inset-y-0 before:content-['']"
                     >
                       <span className="h-4 w-0.5 rounded-full bg-white" />
                     </button>
@@ -736,12 +847,36 @@ export const TimelineTrackWorkspace: React.FC<TimelineTrackWorkspaceProps> = ({
             );
           })}
 
-          {/* Continuous Red Playhead across all tracks */}
+          {/* Continuous Red Playhead across all tracks with dedicated draggable top handle */}
           <div
-            className="pointer-events-none absolute -top-1 bottom-[-196px] z-30 w-0.5 bg-[#FF3B30]"
+            className="pointer-events-none absolute -top-2 bottom-[-196px] z-30 w-0.5 bg-[#FF3B30]"
             style={{ left: `clamp(2px, ${playheadPct}%, calc(100% - 2px))` }}
           >
-            <span className="absolute -top-1 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full bg-[#FF3B30]" />
+            <button
+              type="button"
+              data-playhead-handle="true"
+              data-testid="timeline-playhead-handle"
+              aria-label="Drag playhead to scrub timeline"
+              title="Hold & drag to scrub timeline"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                const el = trackRef.current;
+                if (!el) return;
+                const rect = el.getBoundingClientRect();
+                onSeekTo(computeTimelineTimeFromClientX(e.clientX, rect.left, rect.width, totalDuration));
+                setDraggingPlayhead(true);
+                setHoldScrubArmed(true);
+              }}
+              className={`pointer-events-auto absolute -top-2.5 left-1/2 flex h-7 w-7 -translate-x-1/2 touch-none items-center justify-center rounded-full cursor-ew-resize transition-transform ${
+                holdScrubArmed ? 'scale-110' : 'hover:scale-110'
+              }`}
+            >
+              <span
+                className={`h-3.5 w-3.5 rounded-full bg-[#FF3B30] ring-2 ring-white shadow-sm ${
+                  holdScrubArmed ? 'ring-[#FF3B30]/35' : ''
+                }`}
+              />
+            </button>
           </div>
         </div>
       </div>

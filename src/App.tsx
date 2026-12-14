@@ -21,6 +21,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { CaptionsHubPanel, type CaptionsSubTab } from './components/CaptionsHubPanel';
 import { ClipStudioLogo } from './components/ClipStudioLogo';
 import { CookieConsentBanner } from './components/CookieConsentBanner';
+import { CreatorLibraryScreen } from './components/CreatorLibraryScreen';
 import { FullscreenExportModal } from './components/FullscreenExportModal';
 import { GroqApiKeyModal } from './components/GroqApiKeyModal';
 import { HomeLandingPage } from './components/HomeLandingPage';
@@ -92,7 +93,14 @@ import {
   computeLassoRegionFromPoints,
   createBlurRegion,
   detectObjectRegionFromRgba,
+  extractObjectTemplateFromRgba,
+  trackObjectTemplateNccFromRgba,
 } from './utils/smartVideoBlur';
+import type {
+  CreatorNotificationItem,
+  CreatorVideoEntry,
+  FavoriteYouTubeCreator,
+} from './utils/creatorLibrary';
 import {
   createInitialTimelineClipsWithOutro,
   deleteTimelineClip,
@@ -115,6 +123,7 @@ type StudioPhase =
   | 'auth'
   | 'admin'
   | 'my-clips'
+  | 'library'
   | 'landing'
   | 'yt-capture'
   | 'uploading'
@@ -200,11 +209,19 @@ export default function App() {
   const [autoOpenFilePickerSignal, setAutoOpenFilePickerSignal] = useState(0);
   const [supportOpen, setSupportOpen] = useState(false);
 
-  // My Clips (VPS Auto-Clipper) & Studio Pro Layout State
+  // My Clips (Auto-Clipper) & Favorite YouTube Creators Library State
   const [myClipsJobs, setMyClipsJobs] = useState<AutoClipBatchJob[]>([]);
   const [myClipsItems, setMyClipsItems] = useState<AutoClipItem[]>([]);
   const [myClipsLoading, setMyClipsLoading] = useState(false);
   const [myClipsReturnPhase, setMyClipsReturnPhase] = useState<'home' | 'landing' | 'studio'>('home');
+  const [libraryCreators, setLibraryCreators] = useState<FavoriteYouTubeCreator[]>([]);
+  const [libraryVideos, setLibraryVideos] = useState<CreatorVideoEntry[]>([]);
+  const [libraryNotifications, setLibraryNotifications] = useState<CreatorNotificationItem[]>([]);
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const [libraryRefreshing, setLibraryRefreshing] = useState(false);
+  const [libraryAdding, setLibraryAdding] = useState(false);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [libraryReturnPhase, setLibraryReturnPhase] = useState<'home' | 'landing' | 'studio'>('home');
   const [desktopLayoutMode, setDesktopLayoutMode] = useState<DesktopEditorLayoutMode>(() =>
     readStoredDesktopLayout()
   );
@@ -339,6 +356,7 @@ export default function App() {
   const [audioClips, setAudioClips] = useState<TimelineAudioClip[]>([]);
   const [selectedAudioClipId, setSelectedAudioClipId] = useState<string | null>(null);
   const [audioUploading, setAudioUploading] = useState(false);
+  const [ytAudioImporting, setYtAudioImporting] = useState(false);
   const [audioUploadError, setAudioUploadError] = useState<string | null>(null);
 
   // Automatic Movable/Resizable/Deletable ClipStudio Watermark
@@ -360,10 +378,15 @@ export default function App() {
 
   // Smart Video Object & Region Blur Tool (3 Modes: Hold-to-Detect, Lasso, Frame Zone)
   const [blurRegions, setBlurRegions] = useState<VideoBlurRegion[]>([]);
+  const blurRegionsRef = useRef<VideoBlurRegion[]>([]);
+  useEffect(() => {
+    blurRegionsRef.current = blurRegions;
+  }, [blurRegions]);
   const [selectedBlurId, setSelectedBlurId] = useState<string | null>(null);
   const [activeBlurMode, setActiveBlurMode] = useState<VideoBlurMode>('detect');
   const [blurInteractiveEnabled, setBlurInteractiveEnabled] = useState<boolean>(false);
   const [blurDefaultDurationSec, setBlurDefaultDurationSec] = useState<number>(3.0);
+  const [trackingBlurId, setTrackingBlurId] = useState<string | null>(null);
   const [captionError, setCaptionError] = useState<string | null>(null);
   const [hasServerGroqKey, setHasServerGroqKey] = useState(false);
   const [userGroqKey, setUserGroqKey] = useState<string>(() => readStoredGroqKey());
@@ -1219,6 +1242,189 @@ export default function App() {
     [studioPhase, refreshMyClips]
   );
 
+  // ── Favorite YouTube Creators Library (Alerts + Auto-Clipper Automation) ──
+  const refreshCreatorLibrary = useCallback(
+    async (overrideToken?: string | null) => {
+      setLibraryLoading(true);
+      setLibraryError(null);
+      try {
+        const res = await fetch('/api/library/creators', {
+          headers: buildAutoClipHeaders(overrideToken),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          creators?: FavoriteYouTubeCreator[];
+          videos?: CreatorVideoEntry[];
+          notifications?: CreatorNotificationItem[];
+        };
+        if (Array.isArray(data.creators)) setLibraryCreators(data.creators);
+        if (Array.isArray(data.videos)) setLibraryVideos(data.videos);
+        if (Array.isArray(data.notifications)) setLibraryNotifications(data.notifications);
+      } catch {
+        // Ignore transient network errors
+      } finally {
+        setLibraryLoading(false);
+      }
+    },
+    [buildAutoClipHeaders]
+  );
+
+  const handleOpenLibrary = useCallback(
+    (returnTo?: 'home' | 'landing' | 'studio') => {
+      const fallbackReturn: 'home' | 'landing' | 'studio' =
+        returnTo ??
+        (studioPhase === 'studio'
+          ? 'studio'
+          : studioPhase === 'landing'
+            ? 'landing'
+            : 'home');
+      setLibraryReturnPhase(fallbackReturn);
+      setStudioPhase('library');
+      void refreshCreatorLibrary();
+    },
+    [studioPhase, refreshCreatorLibrary]
+  );
+
+  const handleCheckNewCreatorVideos = useCallback(async () => {
+    setLibraryRefreshing(true);
+    setLibraryError(null);
+    try {
+      const res = await fetch('/api/library/refresh', {
+        method: 'POST',
+        headers: buildAutoClipHeaders(),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        creators?: FavoriteYouTubeCreator[];
+        videos?: CreatorVideoEntry[];
+        notifications?: CreatorNotificationItem[];
+        autoTriggeredJobs?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        setLibraryError(data.error || 'Could not check creator uploads.');
+        return;
+      }
+      if (Array.isArray(data.creators)) setLibraryCreators(data.creators);
+      if (Array.isArray(data.videos)) setLibraryVideos(data.videos);
+      if (Array.isArray(data.notifications)) setLibraryNotifications(data.notifications);
+      if ((data.autoTriggeredJobs ?? 0) > 0) {
+        void refreshMyClips();
+      }
+    } catch {
+      setLibraryError('Network error while checking for new videos.');
+    } finally {
+      setLibraryRefreshing(false);
+    }
+  }, [buildAutoClipHeaders, refreshMyClips]);
+
+  const handleAddCreatorToLibrary = useCallback(
+    async (input: string): Promise<{ ok: boolean; error?: string }> => {
+      setLibraryAdding(true);
+      setLibraryError(null);
+      try {
+        const res = await fetch('/api/library/creators', {
+          method: 'POST',
+          headers: buildAutoClipHeaders(),
+          body: JSON.stringify({ input }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          creators?: FavoriteYouTubeCreator[];
+          videos?: CreatorVideoEntry[];
+          notifications?: CreatorNotificationItem[];
+          error?: string;
+        };
+        if (!res.ok) {
+          const msg = data.error || 'Could not add creator.';
+          setLibraryError(msg);
+          return { ok: false, error: msg };
+        }
+        if (Array.isArray(data.creators)) setLibraryCreators(data.creators);
+        if (Array.isArray(data.videos)) setLibraryVideos(data.videos);
+        if (Array.isArray(data.notifications)) setLibraryNotifications(data.notifications);
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error adding creator.';
+        setLibraryError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setLibraryAdding(false);
+      }
+    },
+    [buildAutoClipHeaders]
+  );
+
+  const handleUpdateCreatorSettings = useCallback(
+    async (
+      channelId: string,
+      patch: Partial<Pick<FavoriteYouTubeCreator, 'autoClipEnabled' | 'autoClipCount' | 'autoClipDurationSec' | 'autoClipAspect' | 'autoClipFitMode'>>
+    ) => {
+      // Optimistic update
+      setLibraryCreators((prev) =>
+        prev.map((c) => (c.channelId === channelId ? { ...c, ...patch } : c))
+      );
+      try {
+        const res = await fetch(`/api/library/creators/${encodeURIComponent(channelId)}`, {
+          method: 'PATCH',
+          headers: buildAutoClipHeaders(),
+          body: JSON.stringify(patch),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          creators?: FavoriteYouTubeCreator[];
+        };
+        if (res.ok && Array.isArray(data.creators)) {
+          setLibraryCreators(data.creators);
+        }
+      } catch {
+        // Keep optimistic state; next refresh reconciles
+      }
+    },
+    [buildAutoClipHeaders]
+  );
+
+  const handleRemoveCreator = useCallback(
+    async (channelId: string) => {
+      setLibraryCreators((prev) => prev.filter((c) => c.channelId !== channelId));
+      setLibraryVideos((prev) => prev.filter((v) => v.channelId !== channelId));
+      setLibraryNotifications((prev) => prev.filter((n) => n.channelId !== channelId));
+      try {
+        const res = await fetch(`/api/library/creators/${encodeURIComponent(channelId)}`, {
+          method: 'DELETE',
+          headers: buildAutoClipHeaders(),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          creators?: FavoriteYouTubeCreator[];
+          videos?: CreatorVideoEntry[];
+          notifications?: CreatorNotificationItem[];
+        };
+        if (res.ok) {
+          if (Array.isArray(data.creators)) setLibraryCreators(data.creators);
+          if (Array.isArray(data.videos)) setLibraryVideos(data.videos);
+          if (Array.isArray(data.notifications)) setLibraryNotifications(data.notifications);
+        }
+      } catch {
+        // Ignore
+      }
+    },
+    [buildAutoClipHeaders]
+  );
+
+  const handleMarkLibraryNotificationsRead = useCallback(async () => {
+    setLibraryNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    try {
+      await fetch('/api/library/notifications/read', {
+        method: 'POST',
+        headers: buildAutoClipHeaders(),
+      });
+    } catch {
+      // Ignore
+    }
+  }, [buildAutoClipHeaders]);
+
+  const libraryUnreadCount = useMemo(
+    () => libraryNotifications.filter((n) => !n.read).length,
+    [libraryNotifications]
+  );
+
   const handleStartAutoClipBatch = useCallback(
     async (
       request: AutoClipCreateRequest,
@@ -1388,10 +1594,19 @@ export default function App() {
     [activateSource]
   );
 
-  // Initial load + live polling every 2.5s while any VPS Auto-Clipper batch is active
+  // Initial load + live polling every 2.5s while any Auto-Clipper batch is active
   useEffect(() => {
     void refreshMyClips();
-  }, [authToken, refreshMyClips]);
+    void refreshCreatorLibrary();
+  }, [authToken, refreshMyClips, refreshCreatorLibrary]);
+
+  // Periodically check Creator Library badge count every 2 minutes
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void refreshCreatorLibrary();
+    }, 120_000);
+    return () => window.clearInterval(timer);
+  }, [refreshCreatorLibrary]);
 
   const hasActiveAutoClipJob = useMemo(
     () =>
@@ -1433,12 +1648,22 @@ export default function App() {
       } else if (pending.kind === 'my-clips') {
         setStudioPhase('my-clips');
         void refreshMyClips(token);
+      } else if (pending.kind === 'library') {
+        setStudioPhase('library');
+        void refreshCreatorLibrary(token);
       } else if (pending.kind === 'upload-click') {
         setStudioPhase('landing');
         setAutoOpenFilePickerSignal((s) => s + 1);
       }
     },
-    [pendingAuthAction, authReturnPhase, handleClipYouTube, handleStartAutoClipBatch, refreshMyClips]
+    [
+      pendingAuthAction,
+      authReturnPhase,
+      handleClipYouTube,
+      handleStartAutoClipBatch,
+      refreshMyClips,
+      refreshCreatorLibrary,
+    ]
   );
 
   // Probe local file's native pixel dimensions so overlays open with exact resolution aspect ratio
@@ -1807,6 +2032,54 @@ export default function App() {
     [handleAddAudioSource]
   );
 
+  const handleImportYouTubeAudio = useCallback(
+    async (opts: {
+      url: string;
+      startSec?: number;
+      durationSec?: number;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      setYtAudioImporting(true);
+      setAudioUploadError(null);
+      try {
+        const res = await fetch('/api/audio/from-youtube', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: opts.url,
+            startSec: opts.startSec ?? 0,
+            durationSec: opts.durationSec ?? 60,
+          }),
+        });
+        const data = await safeJson<{ asset?: CustomAudioAsset; error?: string }>(res);
+        if (!res.ok || !data.asset) {
+          const msg = data.error || 'Could not extract audio from YouTube link.';
+          setAudioUploadError(msg);
+          return { ok: false, error: msg };
+        }
+        setCustomAudioAssets((prev) => [data.asset!, ...prev]);
+        handleAddAudioSource(
+          {
+            sourceId: data.asset.sourceId,
+            kind: 'custom',
+            title: data.asset.title,
+            url: data.asset.url,
+            durationSec: data.asset.duration,
+            defaultVolume: 70,
+          },
+          'at-playhead'
+        );
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to import YouTube audio.';
+        setAudioUploadError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setYtAudioImporting(false);
+      }
+    },
+    [handleAddAudioSource]
+  );
+
   const handleUpdateAudioClip = useCallback((id: string, patch: Partial<TimelineAudioClip>) => {
     setAudioClips((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
   }, []);
@@ -1927,6 +2200,216 @@ export default function App() {
   }, [segments, timelineClips, source?.transcriptHint, source?.clipStartOffset]);
 
   // Smart Video Blur Tool Actions (Mode 1 Hold-to-Detect, Mode 2 Lasso, Mode 3 Frame Zone)
+  // Real multi-frame NCC visual patch object tracker so blur stays locked onto moving vehicles/people/objects
+  const handleTrackBlurRegionMotion = useCallback(
+    async (regionId: string, overrideRegion?: VideoBlurRegion) => {
+      const target =
+        overrideRegion ?? blurRegionsRef.current.find((r) => r.id === regionId);
+      if (!target || !source?.streamUrl) return;
+
+      const duration = Math.max(0.4, target.end - target.start);
+      const spans = getClipTimelineSpans(timelineClips);
+      const mapTimelineToSourceSec = (tTimeline: number): number => {
+        for (const sp of spans) {
+          if (tTimeline >= sp.timelineStart - 0.01 && tTimeline <= sp.timelineEnd + 0.01) {
+            if (sp.clip.kind === 'outro') return sp.clip.sourceStart;
+            const local = Math.max(0, tTimeline - sp.timelineStart);
+            return sp.clip.sourceStart + local * (sp.clip.speed || 1);
+          }
+        }
+        return Math.max(0, tTimeline);
+      };
+
+      setTrackingBlurId(regionId);
+      const offscreenVideo = document.createElement('video');
+      offscreenVideo.muted = true;
+      offscreenVideo.playsInline = true;
+      offscreenVideo.crossOrigin = 'anonymous';
+      offscreenVideo.preload = 'auto';
+      offscreenVideo.src = source.streamUrl;
+
+      const seekVideoTo = (sec: number): Promise<boolean> =>
+        new Promise((resolve) => {
+          const clamped = Math.max(
+            0,
+            Math.min(
+              Number.isFinite(offscreenVideo.duration) && offscreenVideo.duration > 0
+                ? offscreenVideo.duration - 0.05
+                : sec,
+              sec
+            )
+          );
+          if (Math.abs(offscreenVideo.currentTime - clamped) < 0.04 && offscreenVideo.readyState >= 2) {
+            resolve(true);
+            return;
+          }
+          let done = false;
+          const finish = (ok: boolean) => {
+            if (done) return;
+            done = true;
+            window.clearTimeout(timer);
+            offscreenVideo.removeEventListener('seeked', onSeeked);
+            offscreenVideo.removeEventListener('error', onErr);
+            resolve(ok);
+          };
+          const onSeeked = () => finish(true);
+          const onErr = () => finish(false);
+          const timer = window.setTimeout(() => finish(false), 1800);
+          offscreenVideo.addEventListener('seeked', onSeeked, { once: true });
+          offscreenVideo.addEventListener('error', onErr, { once: true });
+          try {
+            offscreenVideo.currentTime = clamped;
+          } catch {
+            finish(false);
+          }
+        });
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = window.setTimeout(() => reject(new Error('timeout')), 5000);
+          offscreenVideo.onloadeddata = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          offscreenVideo.onerror = () => {
+            window.clearTimeout(timer);
+            reject(new Error('load error'));
+          };
+        });
+
+        const probeW = 128;
+        const probeH = 96;
+        const canvas = document.createElement('canvas');
+        canvas.width = probeW;
+        canvas.height = probeH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+
+        // Capture initial object appearance template at region.start
+        const okStart = await seekVideoTo(mapTimelineToSourceSec(target.start));
+        if (!okStart) return;
+        ctx.drawImage(offscreenVideo, 0, 0, probeW, probeH);
+        const startImg = ctx.getImageData(0, 0, probeW, probeH);
+
+        let curX = target.x;
+        let curY = target.y;
+        const curW = target.widthPct;
+        const curH = target.heightPct;
+        let template = extractObjectTemplateFromRgba(startImg.data, probeW, probeH, {
+          x: curX,
+          y: curY,
+          widthPct: curW,
+          heightPct: curH,
+        });
+        if (!template) return;
+
+        const maxSamples = 28;
+        const stepSec = Math.max(0.28, duration / maxSamples);
+        const sampleTimes: number[] = [target.start];
+        for (let t = target.start + stepSec; t < target.end - 0.1; t += stepSec) {
+          sampleTimes.push(Math.round(t * 100) / 100);
+        }
+        sampleTimes.push(Math.round(target.end * 100) / 100);
+
+        const trackedKeyframes = [
+          {
+            time: sampleTimes[0],
+            x: curX,
+            y: curY,
+            widthPct: curW,
+            heightPct: curH,
+          },
+        ];
+
+        let vx = 0;
+        let vy = 0;
+
+        for (let i = 1; i < sampleTimes.length; i += 1) {
+          const tSample = sampleTimes[i];
+          const sought = await seekVideoTo(mapTimelineToSourceSec(tSample));
+          if (!sought) continue;
+          ctx.drawImage(offscreenVideo, 0, 0, probeW, probeH);
+          const frameData = ctx.getImageData(0, 0, probeW, probeH).data;
+
+          const matched = trackObjectTemplateNccFromRgba(
+            frameData,
+            probeW,
+            probeH,
+            { x: curX, y: curY, widthPct: curW, heightPct: curH },
+            template,
+            tSample,
+            { vx, vy }
+          );
+
+          if (matched.score >= 0.32) {
+            curX = matched.keyframe.x;
+            curY = matched.keyframe.y;
+            vx = matched.velocityX;
+            vy = matched.velocityY;
+
+            // Gently adapt appearance template when match is strong (handles lighting/angle turns)
+            if (matched.score >= 0.62) {
+              const refreshed = extractObjectTemplateFromRgba(frameData, probeW, probeH, {
+                x: curX,
+                y: curY,
+                widthPct: curW,
+                heightPct: curH,
+              });
+              if (refreshed) template = refreshed;
+            }
+          } else {
+            // Brief occlusion: damp velocity gently so blur stays near last known trajectory
+            vx *= 0.35;
+            vy *= 0.35;
+          }
+
+          trackedKeyframes.push({
+            time: tSample,
+            x: curX,
+            y: curY,
+            widthPct: curW,
+            heightPct: curH,
+          });
+        }
+
+        if (trackedKeyframes.length >= 2) {
+          setBlurRegions((prev) =>
+            prev.map((r) =>
+              r.id === regionId
+                ? {
+                    ...r,
+                    confirmed: true,
+                    keyframes: trackedKeyframes,
+                  }
+                : r
+            )
+          );
+        }
+      } catch {
+        // Cross-origin or stream seek fallback: keep static/existing keyframes cleanly
+      } finally {
+        offscreenVideo.pause();
+        offscreenVideo.removeAttribute('src');
+        offscreenVideo.load();
+        setTrackingBlurId((curr) => (curr === regionId ? null : curr));
+      }
+    },
+    [source?.streamUrl, timelineClips]
+  );
+
+  const handleConfirmBlurRegion = useCallback(
+    (regionId: string) => {
+      const existing = blurRegionsRef.current.find((r) => r.id === regionId);
+      setBlurRegions((prev) =>
+        prev.map((r) => (r.id === regionId ? { ...r, confirmed: true } : r))
+      );
+      if (existing) {
+        void handleTrackBlurRegionMotion(regionId, { ...existing, confirmed: true });
+      }
+    },
+    [handleTrackBlurRegionMotion]
+  );
+
   const handleHoldDetectObjectAtPoint = useCallback(
     (xPct: number, yPct: number, videoEl: HTMLVideoElement | null) => {
       let diagnosis = {
@@ -1942,13 +2425,15 @@ export default function App() {
       if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
         try {
           const probeCanvas = document.createElement('canvas');
-          probeCanvas.width = 64;
-          probeCanvas.height = 64;
+          const probeW = 128;
+          const probeH = 96;
+          probeCanvas.width = probeW;
+          probeCanvas.height = probeH;
           const pCtx = probeCanvas.getContext('2d');
           if (pCtx) {
-            pCtx.drawImage(videoEl, 0, 0, 64, 64);
-            const imgData = pCtx.getImageData(0, 0, 64, 64);
-            diagnosis = detectObjectRegionFromRgba(imgData.data, 64, 64, xPct, yPct);
+            pCtx.drawImage(videoEl, 0, 0, probeW, probeH);
+            const imgData = pCtx.getImageData(0, 0, probeW, probeH);
+            diagnosis = detectObjectRegionFromRgba(imgData.data, probeW, probeH, xPct, yPct);
           }
         } catch {
           // Cross-origin fallback uses geometric diagnosis around seed point
@@ -1972,7 +2457,7 @@ export default function App() {
         heightPct: diagnosis.heightPct,
         intensity: 24,
         feather: 12,
-        confirmed: false, // Ask user to confirm detection first!
+        confirmed: false, // Ask user to confirm or adjust before locking motion track
         label: `${diagnosis.objectCategoryHint} (${Math.round(diagnosis.confidence * 100)}%)`,
         keyframes: [
           {
@@ -2015,13 +2500,15 @@ export default function App() {
         intensity: 24,
         feather: 14,
         confirmed: true,
-        label: 'Circled Object (Lasso)',
+        label: 'Circled Object (Tracked)',
         polygonPoints: fitted.polygonPoints,
       });
       setBlurRegions((prev) => [...prev, newRegion]);
       setSelectedBlurId(newRegion.id);
+      // Automatically track circled objects across video motion
+      void handleTrackBlurRegionMotion(newRegion.id, newRegion);
     },
-    [currentTime, blurDefaultDurationSec, totalTimelineDuration]
+    [currentTime, blurDefaultDurationSec, totalTimelineDuration, handleTrackBlurRegionMotion]
   );
 
   const handleCreateFrameZoneBox = useCallback(
@@ -2725,6 +3212,8 @@ export default function App() {
         <HomeLandingPage
           onCreateClip={() => setStudioPhase('landing')}
           onOpenMyClips={() => handleOpenMyClips('home')}
+          onOpenLibrary={() => handleOpenLibrary('home')}
+          libraryUnreadCount={libraryUnreadCount}
           onOpenAuth={(mode) => {
             setPendingAuthAction(null);
             setAuthMode(mode);
@@ -2752,7 +3241,48 @@ export default function App() {
     );
   }
 
-  // Dedicated "My Clips" VPS Auto-Clipper Library & Background Batch Queue
+  // Dedicated Favorite YouTube Creators Library (New Video Alerts & Unattended Auto-Clipper)
+  if (studioPhase === 'library') {
+    return (
+      <CreatorLibraryScreen
+        authUser={authUser}
+        creators={libraryCreators}
+        videos={libraryVideos}
+        notifications={libraryNotifications}
+        loading={libraryLoading}
+        refreshing={libraryRefreshing}
+        addingCreator={libraryAdding}
+        error={libraryError}
+        onBack={() =>
+          setStudioPhase(
+            libraryReturnPhase === 'studio' && source
+              ? 'studio'
+              : libraryReturnPhase === 'landing'
+                ? 'landing'
+                : 'home'
+          )
+        }
+        onOpenMyClips={() => handleOpenMyClips('home')}
+        onOpenAuth={() => {
+          setPendingAuthAction({ kind: 'library' });
+          setAuthMode('login');
+          setAuthReturnPhase('home');
+          setStudioPhase('auth');
+        }}
+        onRefresh={handleCheckNewCreatorVideos}
+        onAddCreator={handleAddCreatorToLibrary}
+        onUpdateCreator={handleUpdateCreatorSettings}
+        onRemoveCreator={handleRemoveCreator}
+        onMarkNotificationsRead={handleMarkLibraryNotificationsRead}
+        onTakeClipFromVideo={(video) => {
+          handleClipYouTube(video.url, 0, 60);
+        }}
+        onStartAutoClipFromVideo={(req) => handleStartAutoClipBatch(req)}
+      />
+    );
+  }
+
+  // Dedicated "My Clips" Auto-Clipper Library & Background Batch Queue
   if (studioPhase === 'my-clips') {
     return (
       <MyClipsPage
@@ -2870,6 +3400,8 @@ export default function App() {
           onClipYouTube={handleClipYouTube}
           onStartAutoClipBatch={(req) => handleStartAutoClipBatch(req)}
           onOpenMyClips={() => handleOpenMyClips('landing')}
+          onOpenLibrary={() => handleOpenLibrary('landing')}
+          libraryUnreadCount={libraryUnreadCount}
           myClipsReadyCount={myClipsReadyCount}
           onEnterStudio={handleEnterStudio}
           onResetUpload={handleResetUpload}
@@ -2968,6 +3500,7 @@ export default function App() {
       onUpdateBlurRegion={(id, patch) =>
         setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
       }
+      onConfirmBlurRegion={handleConfirmBlurRegion}
       onDeleteBlurRegion={(id) =>
         setBlurRegions((prev) => prev.filter((r) => r.id !== id))
       }
@@ -3166,8 +3699,10 @@ export default function App() {
             onRetryLoadLibrary={() => void loadAudioLibrary()}
             customAudioAssets={customAudioAssets}
             uploading={audioUploading}
+            ytAudioImporting={ytAudioImporting}
             uploadError={audioUploadError}
             onUploadAudioFile={handleUploadCustomAudio}
+            onImportYouTubeAudio={handleImportYouTubeAudio}
             audioClips={audioClips}
             selectedAudioClipId={selectedAudioClipId}
             totalDuration={totalTimelineDuration}
@@ -3296,6 +3831,9 @@ export default function App() {
             onUpdateBlurRegion={(id, patch) =>
               setBlurRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
             }
+            onConfirmBlurRegion={handleConfirmBlurRegion}
+            onTrackBlurRegionMotion={(id) => void handleTrackBlurRegionMotion(id)}
+            trackingBlurId={trackingBlurId}
             onDeleteBlurRegion={(id) =>
               setBlurRegions((prev) => prev.filter((r) => r.id !== id))
             }

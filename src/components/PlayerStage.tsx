@@ -292,6 +292,7 @@ interface PlayerStageProps {
   activeBlurMode?: VideoBlurMode;
   onSelectBlurId?: (id: string | null) => void;
   onUpdateBlurRegion?: (id: string, patch: Partial<VideoBlurRegion>) => void;
+  onConfirmBlurRegion?: (id: string) => void;
   onDeleteBlurRegion?: (id: string) => void;
   onHoldDetectObjectAtPoint?: (
     xPct: number,
@@ -351,6 +352,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   activeBlurMode = 'detect',
   onSelectBlurId,
   onUpdateBlurRegion,
+  onConfirmBlurRegion,
   onDeleteBlurRegion,
   onHoldDetectObjectAtPoint,
   onFinishLassoPoints,
@@ -1889,13 +1891,13 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                         width: `${interp.widthPct}%`,
                         height: `${interp.heightPct}%`,
                         transform: 'translate(-50%, -50%)',
-                        borderRadius: reg.shape === 'rect' ? '10px' : '9999px',
+                        borderRadius: reg.shape === 'rect' ? '10px' : '16px',
                         backdropFilter: `blur(${blurPx}px) ${
                           reg.style === 'frosted' ? 'saturate(1.35) brightness(1.08)' : ''
                         }`,
                         WebkitBackdropFilter: `blur(${blurPx}px)`,
                         backgroundColor: !reg.confirmed
-                          ? 'rgba(56, 189, 248, 0.18)'
+                          ? 'rgba(56, 189, 248, 0.16)'
                           : reg.style === 'pixelate'
                             ? 'rgba(15, 23, 42, 0.25)'
                             : reg.style === 'frosted'
@@ -1906,26 +1908,30 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                             ? 'repeating-linear-gradient(0deg, rgba(255,255,255,0.08) 0px, rgba(255,255,255,0.08) 6px, transparent 6px, transparent 12px), repeating-linear-gradient(90deg, rgba(0,0,0,0.14) 0px, rgba(0,0,0,0.14) 6px, transparent 6px, transparent 12px)'
                             : undefined,
                       }}
-                      className={`z-[19] select-none touch-none cursor-grab active:cursor-grabbing ${
+                      className={`z-[21] select-none touch-none cursor-grab active:cursor-grabbing ${
                         !reg.confirmed
-                          ? 'ring-2 ring-amber-400 shadow-[0_0_24px_rgba(251,191,36,0.5)]'
+                          ? 'ring-2 ring-amber-400 shadow-[0_0_24px_rgba(251,191,36,0.45)]'
                           : isSelected
                             ? 'ring-2 ring-sky-400 shadow-lg'
                             : ''
                       }`}
                     >
                       {!reg.confirmed && (
-                        <div className="absolute -top-8 left-1/2 -translate-x-1/2 flex items-center gap-1 whitespace-nowrap rounded-lg bg-slate-950/95 px-2 py-1 text-[9px] font-bold text-amber-300 border border-amber-400/50 shadow-lg">
-                          <span>Detected!</span>
+                        <div className="absolute -top-8 left-1/2 -translate-x-1/2 flex items-center gap-1 whitespace-nowrap rounded-lg bg-slate-950/95 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 border border-amber-400/50 shadow-lg">
+                          <span className="hidden sm:inline">Detected</span>
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onUpdateBlurRegion?.(reg.id, { confirmed: true });
+                              if (onConfirmBlurRegion) {
+                                onConfirmBlurRegion(reg.id);
+                              } else {
+                                onUpdateBlurRegion?.(reg.id, { confirmed: true });
+                              }
                             }}
-                            className="rounded bg-emerald-400 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-950 hover:bg-emerald-300"
+                            className="rounded bg-emerald-400 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-950 hover:bg-emerald-300 cursor-pointer"
                           >
-                            Confirm
+                            ✓ Confirm &amp; Track
                           </button>
                           <button
                             type="button"
@@ -1933,11 +1939,45 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                               e.stopPropagation();
                               onDeleteBlurRegion?.(reg.id);
                             }}
-                            className="rounded bg-rose-500/30 px-1 py-0.5 text-[9px] text-rose-200 hover:bg-rose-500/50"
+                            className="rounded bg-rose-500/30 px-1 py-0.5 text-[9.5px] text-rose-200 hover:bg-rose-500/50 cursor-pointer"
                           >
                             ✕
                           </button>
                         </div>
+                      )}
+
+                      {/* Corner resize handle when selected or awaiting confirmation */}
+                      {(isSelected || !reg.confirmed) && onUpdateBlurRegion && (
+                        <button
+                          type="button"
+                          aria-label="Resize blur area"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            if (!frameElRef.current) return;
+                            const rect = frameElRef.current.getBoundingClientRect();
+                            const startX = e.clientX;
+                            const startY = e.clientY;
+                            const origW = reg.widthPct;
+                            const origH = reg.heightPct;
+                            const onMove = (ev: PointerEvent) => {
+                              const dw = ((ev.clientX - startX) / Math.max(1, rect.width)) * 200;
+                              const dh = ((ev.clientY - startY) / Math.max(1, rect.height)) * 200;
+                              onUpdateBlurRegion(reg.id, {
+                                widthPct: Math.round(Math.max(6, Math.min(92, origW + dw)) * 10) / 10,
+                                heightPct: Math.round(Math.max(6, Math.min(92, origH + dh)) * 10) / 10,
+                              });
+                            };
+                            const onUp = () => {
+                              window.removeEventListener('pointermove', onMove);
+                              window.removeEventListener('pointerup', onUp);
+                              window.removeEventListener('pointercancel', onUp);
+                            };
+                            window.addEventListener('pointermove', onMove);
+                            window.addEventListener('pointerup', onUp);
+                            window.addEventListener('pointercancel', onUp);
+                          }}
+                          className="absolute -bottom-2 -right-2 h-5 w-5 rounded-full border-2 border-white bg-[#0071E3] shadow-md cursor-nwse-resize"
+                        />
                       )}
                     </div>
                   );

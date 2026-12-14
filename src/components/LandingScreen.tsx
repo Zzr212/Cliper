@@ -19,7 +19,8 @@ export type PendingAuthAction =
   | { kind: 'upload-file'; file: File }
   | { kind: 'youtube-clip'; url: string; startSec: number; endSec: number }
   | { kind: 'youtube-autoclip'; request: AutoClipCreateRequest }
-  | { kind: 'my-clips' };
+  | { kind: 'my-clips' }
+  | { kind: 'library' };
 
 interface LandingScreenProps {
   phase: 'idle' | 'uploading' | 'ready';
@@ -31,6 +32,8 @@ interface LandingScreenProps {
   onClipYouTube: (url: string, startSec: number, endSec: number) => void | Promise<void>;
   onStartAutoClipBatch?: (request: AutoClipCreateRequest) => Promise<{ ok: boolean; error?: string }>;
   onOpenMyClips?: () => void;
+  onOpenLibrary?: () => void;
+  libraryUnreadCount?: number;
   myClipsReadyCount?: number;
   onEnterStudio: () => void;
   onResetUpload: () => void;
@@ -70,6 +73,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   onClipYouTube,
   onStartAutoClipBatch,
   onOpenMyClips,
+  onOpenLibrary,
+  libraryUnreadCount = 0,
   myClipsReadyCount = 0,
   onEnterStudio,
   onResetUpload,
@@ -281,6 +286,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
               <TopMenuTriggerButton
                 onClick={() => setMenuOpen(true)}
                 authUser={authUser}
+                extraUnreadCount={libraryUnreadCount}
                 testId="top-menu-drawer-btn"
               />
             </div>
@@ -291,6 +297,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
             onClose={() => setMenuOpen(false)}
             authUser={authUser}
             onOpenMyClips={onOpenMyClips}
+            onOpenLibrary={onOpenLibrary}
+            libraryUnreadCount={libraryUnreadCount}
             onOpenAuth={
               onRequireAuth
                 ? () => {

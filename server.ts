@@ -115,6 +115,8 @@ import {
 } from './src/utils/resilientFetch';
 import {
   applyDecipheredUrlClientVersion,
+  buildMultiSegmentSyncAudioFilterGraph,
+  buildSyncedSegmentAudioFilter,
   buildTvPlayerRequest,
   buildYouTubeStreamRequestHeaders,
   classifyPlayerFailureReason,
@@ -129,6 +131,17 @@ import {
   parseYtDlpSingleJson,
   type TvPlayerVariant,
 } from './src/utils/youtubeAudioSync';
+import {
+  CHANNEL_ID_REGEX,
+  detectNewlyPublishedCreatorVideos,
+  extractChannelMetaFromYouTubeHtml,
+  parseYouTubeAtomFeedXml,
+  parseYouTubeCreatorInput,
+  type CreatorNotificationItem,
+  type CreatorVideoEntry,
+  type FavoriteYouTubeCreator,
+  type UserCreatorLibraryData,
+} from './src/utils/creatorLibrary';
 import {
   EncryptedUserStore,
   SlidingWindowRateLimiter,
@@ -156,8 +169,10 @@ const SERVER_RESOURCE_PROFILE = computeFfmpegResourceProfile({
     : 1,
 });
 
-// Strictly one upload/export job processed at a time to protect low-spec VPS stability
+// Strictly serialize heavy upload/export/audio/caption jobs so concurrent users never choke the server
 const ffmpegQueue = new AsyncTaskQueue(SERVER_RESOURCE_PROFILE.maxConcurrency);
+// Dedicated queue for multi-segment manual YouTube clip capture jobs
+const manualClipQueue = new AsyncTaskQueue(1);
 
 function resolveMediaBinary(
   binaryName: 'ffmpeg' | 'ffprobe',
@@ -1014,6 +1029,37 @@ async function probeStreamStartOffsets(
   } catch {
     return { vStartSec: 0, aStartSec: 0 };
   }
+}
+
+async function probeVideoStreamDuration(
+  filePath: string,
+  fallbackSec: number,
+  signal?: AbortSignal
+): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        filePath,
+      ],
+      { timeout: 10000, signal }
+    );
+    const parsed = Number.parseFloat(stdout.trim());
+    if (Number.isFinite(parsed) && parsed > 0.2) {
+      return parsed;
+    }
+  } catch {
+    // Fallback to container duration probe
+  }
+  return probeDuration(filePath, fallbackSec);
 }
 
 async function probeDuration(filePath: string, fallbackSec = 15): Promise<number> {
@@ -2596,17 +2642,19 @@ async function startServer() {
         return;
       }
 
-      const result = await synthesizeNeuralVoiceOver({
-        scriptText,
-        voiceId,
-        speed: Number.isFinite(speed) ? speed : 1.0,
-        pitchShiftPct: Number.isFinite(pitchShiftPct) ? pitchShiftPct : 0,
-        preferredEngine,
-        isPreview,
-        mediaDir: MEDIA_DIR,
-        ffmpegBin: FFMPEG_BIN,
-        ffmpegThreads: SERVER_RESOURCE_PROFILE.ffmpegThreads,
-      });
+      const result = await ffmpegQueue.enqueue(() =>
+        synthesizeNeuralVoiceOver({
+          scriptText,
+          voiceId,
+          speed: Number.isFinite(speed) ? speed : 1.0,
+          pitchShiftPct: Number.isFinite(pitchShiftPct) ? pitchShiftPct : 0,
+          preferredEngine,
+          isPreview,
+          mediaDir: MEDIA_DIR,
+          ffmpegBin: FFMPEG_BIN,
+          ffmpegThreads: SERVER_RESOURCE_PROFILE.ffmpegThreads,
+        })
+      );
 
       mediaFileRegistry.set(result.fileName, result.filePath);
 
@@ -2655,28 +2703,30 @@ async function startServer() {
 
       try {
         fs.writeFileSync(rawPath, buffer);
-        await execFileAsync(
-          'ffmpeg',
-          [
-            '-y',
-            '-threads',
-            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
-            '-i',
-            rawPath,
-            '-vn',
-            '-c:a',
-            'aac',
-            '-ar',
-            '44100',
-            '-ac',
-            '2',
-            '-b:a',
-            '160k',
-            '-movflags',
-            '+faststart',
-            finalPath,
-          ],
-          { timeout: 60000 }
+        await ffmpegQueue.enqueue(() =>
+          execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-threads',
+              String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+              '-i',
+              rawPath,
+              '-vn',
+              '-c:a',
+              'aac',
+              '-ar',
+              '48000',
+              '-ac',
+              '2',
+              '-b:a',
+              '160k',
+              '-movflags',
+              '+faststart',
+              finalPath,
+            ],
+            { timeout: 60000 }
+          )
         );
         safeUnlinkQuiet(rawPath);
         if (!fs.existsSync(finalPath) || fs.statSync(finalPath).size < 256) {
@@ -2704,6 +2754,114 @@ async function startServer() {
     }
   );
 
+  // Extract audio-only track (song, beat, speech, SFX) from a YouTube URL into the editor's Audio track
+  app.post('/api/audio/from-youtube', async (req, res) => {
+    const rawUrl = String(req.body?.url ?? '').trim();
+    const videoId = extractYouTubeId(rawUrl);
+    if (!videoId) {
+      res.status(400).json({ error: 'Please paste a valid YouTube link (youtube.com or youtu.be).' });
+      return;
+    }
+
+    const rawStart = Number(req.body?.startSec ?? 0);
+    const startSec = Math.max(0, Math.min(7200, Number.isFinite(rawStart) ? rawStart : 0));
+    const rawDuration = Number(req.body?.durationSec ?? 60);
+    const durationSec = Math.max(5, Math.min(240, Number.isFinite(rawDuration) ? rawDuration : 60));
+
+    const id = `yt-aud-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const finalFileName = `${id}.m4a`;
+    const finalPath = path.join(MEDIA_DIR, finalFileName);
+
+    try {
+      // Fetch clean display title via YouTube oEmbed (best-effort, non-blocking)
+      let displayTitle = `YouTube Audio (${videoId})`;
+      try {
+        const oembedRes = await resilientServerFetch(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+          { signal: AbortSignal.timeout(4500) }
+        );
+        if (oembedRes.ok) {
+          const meta = (await oembedRes.json()) as { title?: string };
+          if (typeof meta.title === 'string' && meta.title.trim()) {
+            displayTitle = meta.title.trim().slice(0, 96);
+          }
+        }
+      } catch {
+        // Fallback to default displayTitle
+      }
+
+      const extractedPath = await ffmpegQueue.enqueue(async () => {
+        const slicePath = await extractYouTubeAudioSlice(videoId, startSec, durationSec);
+        if (!slicePath || !fs.existsSync(slicePath)) {
+          return null;
+        }
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-threads',
+            String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
+            '-i',
+            slicePath,
+            '-vn',
+            '-af',
+            'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0',
+            '-c:a',
+            'aac',
+            '-ar',
+            '48000',
+            '-ac',
+            '2',
+            '-b:a',
+            '160k',
+            '-movflags',
+            '+faststart',
+            finalPath,
+          ],
+          { timeout: 90_000 }
+        );
+        return finalPath;
+      });
+
+      if (!extractedPath || !fs.existsSync(finalPath) || fs.statSync(finalPath).size < 1024) {
+        safeUnlinkQuiet(finalPath);
+        res.status(502).json({
+          error: 'Could not extract audio from this YouTube video. Try another link or check YouTube Audio Sync.',
+        });
+        return;
+      }
+
+      mediaFileRegistry.set(finalFileName, finalPath);
+      mediaFileRegistry.set(id, finalPath);
+      const duration = await probeDuration(finalPath, durationSec);
+
+      res.json({
+        asset: {
+          id,
+          sourceId: `media:${finalFileName}`,
+          title: displayTitle,
+          duration,
+          url: `/api/media/${finalFileName}`,
+        },
+      });
+    } catch (err) {
+      safeUnlinkQuiet(finalPath);
+      res.status(502).json({
+        error: extractCleanErrorMessage(err) || 'Failed to extract audio from YouTube.',
+      });
+    }
+  });
+
+  app.get('/api/queue/status', (_req, res) => {
+    res.json({
+      active: ffmpegQueue.activeCount + autoClipQueue.activeCount + manualClipQueue.activeCount,
+      pending: ffmpegQueue.pendingCount + autoClipQueue.pendingCount + manualClipQueue.pendingCount,
+      ffmpeg: { active: ffmpegQueue.activeCount, pending: ffmpegQueue.pendingCount },
+      autoClip: { active: autoClipQueue.activeCount, pending: autoClipQueue.pendingCount },
+      manualClip: { active: manualClipQueue.activeCount, pending: manualClipQueue.pendingCount },
+    });
+  });
+
   app.get('/api/health', (_req, res) => {
     const hasGroqKey = Boolean(process.env.GROQ_API_KEY?.trim());
     res.json({
@@ -2712,8 +2870,8 @@ async function startServer() {
       hasAiCaptions: hasGroqKey,
       lowResourceMode: SERVER_RESOURCE_PROFILE.isLowResource,
       maxConcurrency: SERVER_RESOURCE_PROFILE.maxConcurrency,
-      queueActive: ffmpegQueue.activeCount,
-      queuePending: ffmpegQueue.pendingCount,
+      queueActive: ffmpegQueue.activeCount + autoClipQueue.activeCount + manualClipQueue.activeCount,
+      queuePending: ffmpegQueue.pendingCount + autoClipQueue.pendingCount + manualClipQueue.pendingCount,
     });
   });
 
@@ -6209,17 +6367,19 @@ async function startServer() {
       const start = Math.max(0, Number(startTime) || 0);
       const end = Math.max(start + 1, Number(endTime) || start + 10);
 
-      const result = await runLocalVoiceDetection({
-        videoId,
-        youtubeId,
-        clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
-        start,
-        end,
-        pace,
-        language,
-        scriptText,
-        transcriptHint,
-      });
+      const result = await ffmpegQueue.enqueue(() =>
+        runLocalVoiceDetection({
+          videoId,
+          youtubeId,
+          clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
+          start,
+          end,
+          pace,
+          language,
+          scriptText,
+          transcriptHint,
+        })
+      );
       if (result.error && result.segments.length === 0) {
         res.status(422).json(result);
         return;
@@ -6302,15 +6462,22 @@ async function startServer() {
         return;
       }
 
-      const { audioPath, hasAudio } = await resolveCaptionsAudioSource({
-        videoId,
-        youtubeId,
-        clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
-        end,
+      const { audioPath, hasAudio, pcmResult } = await ffmpegQueue.enqueue(async () => {
+        const resolvedAudio = await resolveCaptionsAudioSource({
+          videoId,
+          youtubeId,
+          clipStartOffset: Math.max(0, Number(clipStartOffset) || 0),
+          end,
+        });
+        if (resolvedAudio.audioPath && resolvedAudio.hasAudio) {
+          const pcm = await extractPcm16kMono(resolvedAudio.audioPath, start, end, true);
+          return { ...resolvedAudio, pcmResult: pcm };
+        }
+        return { ...resolvedAudio, pcmResult: null };
       });
 
-      if (audioPath && hasAudio) {
-        const { samples, rmsFrames, overallRms } = await extractPcm16kMono(audioPath, start, end, true);
+      if (audioPath && hasAudio && pcmResult) {
+        const { samples, rmsFrames, overallRms } = pcmResult;
         if (samples.length >= 400 && overallRms >= 0.0025) {
           const speechWindows = splitAudioIntoSpeechWindows(rmsFrames, start, end, 0.05, 18, 9, 22)
             .filter((w) => w.hasSpeech);
@@ -8764,14 +8931,18 @@ ${lines}
             '-i',
             audioProxy.proxyUrl,
             '-vn',
+            '-af',
+            'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0',
             '-c:a',
             'aac',
             '-ar',
-            '44100',
+            '48000',
             '-ac',
             '2',
             '-b:a',
             '128k',
+            '-avoid_negative_ts',
+            'make_zero',
             audioOut,
           ],
           { timeout: 55_000, signal }
@@ -8904,6 +9075,18 @@ ${lines}
 
     const tempMuxPath = path.join(MEDIA_DIR, `autoclip-mux-${clip.id}-${Date.now()}.mp4`);
     try {
+      const videoOffsets = await probeStreamStartOffsets(videoPath, signal);
+      const audioOffsets = await probeStreamStartOffsets(ytAudioPath, signal);
+      const exactVideoDur = await probeVideoStreamDuration(videoPath, dur, signal);
+      const syncAudioFilter = buildSyncedSegmentAudioFilter({
+        inputLabel: '1:a:0',
+        outputLabel: 'aout',
+        videoStartOffsetSec: videoOffsets.vStartSec,
+        audioStartOffsetSec: audioOffsets.aStartSec,
+        padTailSec: 0.25,
+        maxDurationSec: exactVideoDur,
+      });
+
       await execFileAsync(
         'ffmpeg',
         [
@@ -8914,17 +9097,25 @@ ${lines}
           videoPath,
           '-i',
           ytAudioPath,
+          '-filter_complex',
+          syncAudioFilter,
           '-map',
           '0:v:0',
           '-map',
-          '1:a:0',
+          '[aout]',
           '-c:v',
           'copy',
           '-c:a',
           'aac',
+          '-ar',
+          '48000',
+          '-ac',
+          '2',
           '-b:a',
           '128k',
           '-shortest',
+          '-avoid_negative_ts',
+          'make_zero',
           '-movflags',
           '+faststart',
           tempMuxPath,
@@ -9360,59 +9551,51 @@ ${lines}
     });
   });
 
-  app.post('/api/autoclips/jobs', (req, res) => {
-    const ownerId = resolveAutoClipOwnerId(req);
-    if (!ownerId) {
-      res.status(401).json({ error: 'Sign in to start generating clips.' });
-      return;
+  function createAutoClipJobForUser(
+    ownerId: string,
+    opts: {
+      youtubeUrl: string;
+      clipCount?: number;
+      targetClipDurationSec?: number;
+      aspect?: AutoClipAspect;
+      fitMode?: AutoClipFitMode;
+      selectionMode?: AutoClipSelectionMode;
+      manualSegments?: AutoClipManualSegmentInput[];
+      sourceTitleOverride?: string;
+      allowBypassConcurrentLimit?: boolean;
     }
-
-    const rawUrl = String(req.body?.youtubeUrl ?? req.body?.url ?? '').trim();
+  ): { ok: true; job: AutoClipBatchJob } | { ok: false; status: number; error: string } {
+    const rawUrl = String(opts.youtubeUrl ?? '').trim();
     const youtubeId = extractYouTubeId(rawUrl);
     if (!youtubeId) {
-      res.status(400).json({ error: 'Enter a valid YouTube link (youtube.com/watch?v=... or youtu.be/...).' });
-      return;
+      return {
+        ok: false,
+        status: 400,
+        error: 'Enter a valid YouTube link (youtube.com/watch?v=... or youtu.be/...).',
+      };
     }
 
-    const rawCount = Number(req.body?.clipCount ?? 5);
+    const rawCount = Number(opts.clipCount ?? 5);
     const clipCount = Math.max(1, Math.min(10, Number.isFinite(rawCount) ? Math.round(rawCount) : 5));
-
-    const rawDur = Number(req.body?.targetClipDurationSec ?? 35);
+    const rawDur = Number(opts.targetClipDurationSec ?? 35);
     const targetClipDurationSec = Math.max(15, Math.min(90, Number.isFinite(rawDur) ? Math.round(rawDur) : 35));
-
     const allowedAspects: AutoClipAspect[] = ['9:16', '4:5', '1:1', '16:9'];
-    const aspect: AutoClipAspect = allowedAspects.includes(req.body?.aspect) ? req.body.aspect : '9:16';
+    const aspect: AutoClipAspect = opts.aspect && allowedAspects.includes(opts.aspect) ? opts.aspect : '9:16';
+    const fitMode: AutoClipFitMode = opts.fitMode === 'crop' ? 'crop' : 'blur';
+    const selectionMode: AutoClipSelectionMode = opts.selectionMode === 'manual' ? 'manual' : 'auto';
+    const manualSegments = opts.manualSegments;
 
-    const fitMode: AutoClipFitMode =
-      req.body?.fitMode === 'crop' || req.body?.fitMode === 'cover' ? 'crop' : 'blur';
-    const selectionMode: AutoClipSelectionMode = req.body?.selectionMode === 'manual' ? 'manual' : 'auto';
-
-    let manualSegments: AutoClipManualSegmentInput[] | undefined;
-    if (selectionMode === 'manual' && Array.isArray(req.body?.manualSegments)) {
-      const parsedSegments: AutoClipManualSegmentInput[] = req.body.manualSegments
-        .slice(0, 10)
-        .map((m: Record<string, unknown>, idx: number) => ({
-          startSec: Math.max(0, Number(m?.startSec) || 0),
-          endSec: Math.max(5, Number(m?.endSec) || 35),
-          label: typeof m?.label === 'string' && m.label.trim() ? m.label.trim().slice(0, 64) : `Clip #${idx + 1}`,
-        }))
-        .filter((m: AutoClipManualSegmentInput) => m.endSec > m.startSec + 2);
-      if (parsedSegments.length === 0) {
-        res.status(400).json({ error: 'Add at least one valid timestamp range (End must be greater than Start).' });
-        return;
+    if (!opts.allowBypassConcurrentLimit) {
+      const userActiveJobs = autoClipStore
+        .listJobsForUser(ownerId)
+        .filter((j) => j.status === 'queued' || j.status === 'analyzing' || j.status === 'processing');
+      if (userActiveJobs.length >= 2) {
+        return {
+          ok: false,
+          status: 429,
+          error: 'You already have 2 active Auto-Clipper batches running. Wait for one to finish or cancel it first.',
+        };
       }
-      manualSegments = parsedSegments;
-    }
-
-    // Prevent one user from flooding VPS with > 2 concurrent active batches
-    const userActiveJobs = autoClipStore
-      .listJobsForUser(ownerId)
-      .filter((j) => j.status === 'queued' || j.status === 'analyzing' || j.status === 'processing');
-    if (userActiveJobs.length >= 2) {
-      res.status(429).json({
-        error: 'You already have 2 active Auto-Clipper batches running. Wait for one to finish or cancel it first.',
-      });
-      return;
     }
 
     const now = Date.now();
@@ -9425,7 +9608,7 @@ ${lines}
       youtubeId,
       youtubeUrl: rawUrl,
       sourceUrl: rawUrl,
-      sourceTitle: `YouTube Video (${youtubeId})`,
+      sourceTitle: opts.sourceTitleOverride?.trim() || `YouTube Video (${youtubeId})`,
       sourceThumbnailUrl: thumb,
       thumbnailUrl: thumb,
       clipCount: resolvedCount,
@@ -9437,7 +9620,7 @@ ${lines}
       manualSegments,
       status: 'queued',
       progressPct: 0,
-      statusMessage: 'Preparing your clips...',
+      statusMessage: 'Queued for processing...',
       completedClips: 0,
       failedClips: 0,
       clips: [],
@@ -9457,7 +9640,52 @@ ${lines}
         console.error('[AutoClipper] Queue error:', err);
       });
 
-    res.status(201).json({ job: newJob });
+    return { ok: true, job: newJob };
+  }
+
+  app.post('/api/autoclips/jobs', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Sign in to start generating clips.' });
+      return;
+    }
+
+    const rawUrl = String(req.body?.youtubeUrl ?? req.body?.url ?? '').trim();
+    const selectionMode: AutoClipSelectionMode = req.body?.selectionMode === 'manual' ? 'manual' : 'auto';
+
+    let manualSegments: AutoClipManualSegmentInput[] | undefined;
+    if (selectionMode === 'manual' && Array.isArray(req.body?.manualSegments)) {
+      const parsedSegments: AutoClipManualSegmentInput[] = req.body.manualSegments
+        .slice(0, 10)
+        .map((m: Record<string, unknown>, idx: number) => ({
+          startSec: Math.max(0, Number(m?.startSec) || 0),
+          endSec: Math.max(5, Number(m?.endSec) || 35),
+          label: typeof m?.label === 'string' && m.label.trim() ? m.label.trim().slice(0, 64) : `Clip #${idx + 1}`,
+        }))
+        .filter((m: AutoClipManualSegmentInput) => m.endSec > m.startSec + 2);
+      if (parsedSegments.length === 0) {
+        res.status(400).json({ error: 'Add at least one valid timestamp range (End must be greater than Start).' });
+        return;
+      }
+      manualSegments = parsedSegments;
+    }
+
+    const created = createAutoClipJobForUser(ownerId, {
+      youtubeUrl: rawUrl,
+      clipCount: Number(req.body?.clipCount ?? 5),
+      targetClipDurationSec: Number(req.body?.targetClipDurationSec ?? 35),
+      aspect: req.body?.aspect,
+      fitMode: req.body?.fitMode === 'crop' || req.body?.fitMode === 'cover' ? 'crop' : 'blur',
+      selectionMode,
+      manualSegments,
+    });
+
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error });
+      return;
+    }
+
+    res.status(201).json({ job: created.job });
   });
 
   app.post('/api/autoclips/jobs/:jobId/cancel', (req, res) => {
@@ -9540,7 +9768,7 @@ ${lines}
       res.status(404).json({ error: 'Clip not found.' });
       return;
     }
-    const result = await remuxYouTubeAudioIntoAutoClip(found.clip);
+    const result = await ffmpegQueue.enqueue(() => remuxYouTubeAudioIntoAutoClip(found.clip));
     if (!result.ok) {
       res.status(502).json({ error: result.error || 'Could not sync YouTube audio.' });
       return;
@@ -9559,7 +9787,7 @@ ${lines}
     let synced = 0;
     let failed = 0;
     for (const clip of targets) {
-      const r = await remuxYouTubeAudioIntoAutoClip(clip);
+      const r = await ffmpegQueue.enqueue(() => remuxYouTubeAudioIntoAutoClip(clip));
       if (r.ok) synced += 1;
       else failed += 1;
     }
@@ -9639,7 +9867,7 @@ ${lines}
         return;
       }
 
-      const renderedSegmentPaths: Array<{ path: string; hasAudio: boolean }> = [];
+      const renderedSegmentPaths: Array<{ path: string; hasAudio: boolean; videoDurationSec: number }> = [];
       let skipExtraAudio = false;
       const totalSegs = opts.segments.length;
       const filterSpec = buildAutoClipFfmpegFilter(opts.frameMode, opts.fitMode);
@@ -9762,6 +9990,12 @@ ${lines}
           const renderSegment = async (includeAudio: boolean): Promise<void> => {
             safeUnlinkQuiet(segOutPath);
             const useExtraAudio = includeAudio && Boolean(extraAudioPath && fs.existsSync(extraAudioPath));
+            const rawOffsets = await probeStreamStartOffsets(rawPath!, signal);
+            const extraAudioOffsets =
+              useExtraAudio && extraAudioPath
+                ? await probeStreamStartOffsets(extraAudioPath, signal)
+                : { vStartSec: 0, aStartSec: 0 };
+
             const ffmpegArgs: string[] = [
               '-y',
               '-threads',
@@ -9776,22 +10010,41 @@ ${lines}
             if (useExtraAudio && extraAudioPath) {
               ffmpegArgs.push('-i', extraAudioPath);
             }
+
+            let combinedFilter = filterSpec.filterComplex;
+            let audioMapArgs: string[];
+            if (useExtraAudio) {
+              const audioFilter = buildSyncedSegmentAudioFilter({
+                inputLabel: '1:a:0',
+                outputLabel: 'aout',
+                videoStartOffsetSec: rawOffsets.vStartSec,
+                audioStartOffsetSec: extraAudioOffsets.aStartSec,
+                maxDurationSec: segDur,
+              });
+              combinedFilter = `${filterSpec.filterComplex};${audioFilter}`;
+              audioMapArgs = ['-map', '[aout]', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k', '-shortest'];
+            } else if (includeAudio && rawHasAudio) {
+              const audioFilter = buildSyncedSegmentAudioFilter({
+                inputLabel: '0:a:0',
+                outputLabel: 'aout',
+                videoStartOffsetSec: rawOffsets.vStartSec,
+                audioStartOffsetSec: rawOffsets.aStartSec,
+                maxDurationSec: segDur,
+              });
+              combinedFilter = `${filterSpec.filterComplex};${audioFilter}`;
+              audioMapArgs = ['-map', '[aout]', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k'];
+            } else {
+              audioMapArgs = ['-an'];
+            }
+
             ffmpegArgs.push(
               '-t',
               segDur.toFixed(2),
               '-filter_complex',
-              filterSpec.filterComplex,
+              combinedFilter,
               '-map',
-              filterSpec.outputMap
-            );
-            if (useExtraAudio) {
-              ffmpegArgs.push('-map', '1:a:0', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k', '-shortest');
-            } else if (includeAudio) {
-              ffmpegArgs.push('-map', '0:a?', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '128k');
-            } else {
-              ffmpegArgs.push('-an');
-            }
-            ffmpegArgs.push(
+              filterSpec.outputMap,
+              ...audioMapArgs,
               '-c:v',
               'libx264',
               '-preset',
@@ -9805,6 +10058,8 @@ ${lines}
               ...SERVER_RESOURCE_PROFILE.x264MemoryArgs,
               '-max_muxing_queue_size',
               '1024',
+              '-avoid_negative_ts',
+              'make_zero',
               '-movflags',
               '+faststart',
               segOutPath
@@ -9829,7 +10084,12 @@ ${lines}
           }
 
           const segHasAudio = await probeHasAudio(segOutPath);
-          renderedSegmentPaths.push({ path: segOutPath, hasAudio: segHasAudio });
+          const segVideoDur = await probeVideoStreamDuration(segOutPath, segDur, signal);
+          renderedSegmentPaths.push({
+            path: segOutPath,
+            hasAudio: segHasAudio,
+            videoDurationSec: segVideoDur,
+          });
         } finally {
           if (rawPath) safeUnlinkQuiet(rawPath);
           if (separateAudioPath) safeUnlinkQuiet(separateAudioPath);
@@ -9854,32 +10114,69 @@ ${lines}
       } else {
         patchJob({
           progressPct: 90,
-          message: `Stitching ${renderedSegmentPaths.length} segments into one MP4...`,
+          message: `Stitching ${renderedSegmentPaths.length} segments with tight A/V sync...`,
         });
 
         const concatListPath = path.join(MEDIA_DIR, `vps-concat-${jobId}.txt`);
         tempPaths.push(concatListPath);
-        const allHaveAudio = renderedSegmentPaths.every((s) => s.hasAudio);
         const listLines = renderedSegmentPaths
           .map((s) => `file '${s.path.replace(/'/g, "'\\''")}'`)
           .join('\n');
         fs.writeFileSync(concatListPath, listLines, 'utf-8');
 
-        const concatArgs = [
+        // Lock every segment's audio to its exact probed video stream duration before a single clean AAC encode
+        // so AAC priming padding never accumulates into audio lag across multi-clip YouTube stitches.
+        const syncGraph = buildMultiSegmentSyncAudioFilterGraph(renderedSegmentPaths);
+        const concatArgs: string[] = [
           '-y',
+          '-threads',
+          String(SERVER_RESOURCE_PROFILE.ffmpegThreads),
           '-f',
           'concat',
           '-safe',
           '0',
           '-i',
           concatListPath,
-          '-map',
-          '0:v:0',
-          ...(allHaveAudio ? ['-map', '0:a:0', '-c', 'copy'] : ['-an', '-c:v', 'copy']),
-          '-movflags',
-          '+faststart',
-          finalMp4Path,
         ];
+        if (syncGraph.hasAnyAudio) {
+          for (const seg of renderedSegmentPaths) {
+            concatArgs.push('-i', seg.path);
+          }
+          concatArgs.push(
+            '-filter_complex',
+            syncGraph.filterComplex,
+            '-map',
+            '0:v:0',
+            '-map',
+            syncGraph.outputMap,
+            '-c:v',
+            'copy',
+            '-c:a',
+            'aac',
+            '-ar',
+            '48000',
+            '-ac',
+            '2',
+            '-b:a',
+            '128k',
+            '-avoid_negative_ts',
+            'make_zero',
+            '-movflags',
+            '+faststart',
+            finalMp4Path
+          );
+        } else {
+          concatArgs.push(
+            '-map',
+            '0:v:0',
+            '-an',
+            '-c:v',
+            'copy',
+            '-movflags',
+            '+faststart',
+            finalMp4Path
+          );
+        }
 
         await ffmpegQueue.enqueue(
           () => execFileAsync('ffmpeg', concatArgs, { timeout: 120_000, signal }),
@@ -9991,31 +10288,49 @@ ${lines}
 
     const jobId = crypto.randomBytes(8).toString('hex');
     const now = Date.now();
+    const queuePosBefore = manualClipQueue.totalCount;
     const job: VpsManualClipJob = {
       id: jobId,
       videoId,
       title: cleanTitle,
       status: 'queued',
       progressPct: 5,
-      message: 'Preparing clip...',
+      message:
+        queuePosBefore > 0
+          ? `Waiting in queue (#${queuePosBefore + 1})...`
+          : 'Preparing clip...',
       createdAt: now,
       updatedAt: now,
     };
     vpsManualClipJobs.set(jobId, job);
 
-    void runVpsManualClipJob(jobId, {
-      videoId,
-      title: cleanTitle,
-      frameMode,
-      fitMode,
-      segments: validSegments,
-    });
+    void manualClipQueue
+      .enqueueWithId(
+        jobId,
+        () =>
+          runVpsManualClipJob(jobId, {
+            videoId,
+            title: cleanTitle,
+            frameMode,
+            fitMode,
+            segments: validSegments,
+          }),
+        {
+          onAbort: () => {
+            vpsManualClipControllers.get(jobId)?.abort();
+          },
+        }
+      )
+      .catch(() => {
+        // Handled inside runVpsManualClipJob or cancelled before start
+      });
 
     res.json({
       jobId,
       status: job.status,
       progressPct: job.progressPct,
       message: job.message,
+      queuePosition: manualClipQueue.getQueuePosition(jobId),
     });
   });
 
@@ -10026,11 +10341,17 @@ ${lines}
       res.status(404).json({ error: 'Clip job not found.' });
       return;
     }
+    const qPos = manualClipQueue.getQueuePosition(jobId);
+    const liveMessage =
+      job.status === 'queued' && qPos?.waiting
+        ? `Waiting in queue (position #${qPos.position} of ${qPos.total})...`
+        : job.message;
     res.json({
       id: job.id,
       status: job.status,
       progressPct: job.progressPct,
-      message: job.message,
+      message: liveMessage,
+      queuePosition: qPos,
       source: job.source,
       error: job.error,
     });
@@ -10038,6 +10359,7 @@ ${lines}
 
   app.post('/api/youtube/vps-clip/:jobId/cancel', (req, res) => {
     const jobId = String(req.params.jobId || '').trim();
+    manualClipQueue.cancel(jobId);
     const ctrl = vpsManualClipControllers.get(jobId);
     if (ctrl) {
       ctrl.abort();
@@ -10053,6 +10375,457 @@ ${lines}
     }
     res.json({ ok: true });
   });
+
+  // ── Favorite YouTube Creators Library (Alerts + Automatic Background Auto-Clipper) ──
+  const CREATOR_LIBRARY_FILE = path.join(WORK_DIR, 'creator-library.json');
+  let creatorLibraryMap: Record<string, UserCreatorLibraryData> = {};
+
+  function loadCreatorLibraryFromDisk(): void {
+    try {
+      if (!fs.existsSync(CREATOR_LIBRARY_FILE)) return;
+      const raw = fs.readFileSync(CREATOR_LIBRARY_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as Record<string, UserCreatorLibraryData>;
+      if (parsed && typeof parsed === 'object') {
+        creatorLibraryMap = parsed;
+      }
+    } catch {
+      creatorLibraryMap = {};
+    }
+  }
+
+  function saveCreatorLibraryToDisk(): void {
+    try {
+      const tmp = `${CREATOR_LIBRARY_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(creatorLibraryMap, null, 2), 'utf-8');
+      fs.renameSync(tmp, CREATOR_LIBRARY_FILE);
+    } catch (err) {
+      console.error('[CreatorLibrary] Failed to persist library:', err);
+    }
+  }
+
+  function getUserCreatorLibrary(userId: string): UserCreatorLibraryData {
+    if (!creatorLibraryMap[userId]) {
+      creatorLibraryMap[userId] = { creators: [], videos: [], notifications: [] };
+    }
+    return creatorLibraryMap[userId];
+  }
+
+  loadCreatorLibraryFromDisk();
+
+  async function fetchYouTubeCreatorAtomFeed(
+    channelId: string,
+    fallbackTitle = 'YouTube Creator',
+    handle?: string
+  ): Promise<{ channelTitle: string; videos: CreatorVideoEntry[] }> {
+    if (!CHANNEL_ID_REGEX.test(channelId)) {
+      throw new Error('Invalid YouTube channel ID.');
+    }
+    const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
+    const res = await resilientServerFetch(feedUrl, {
+      signal: AbortSignal.timeout(12_000),
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; ClipStudioBot/1.0)',
+        Accept: 'application/atom+xml, application/xml, text/xml',
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`YouTube channel feed returned HTTP ${res.status}.`);
+    }
+    const xml = await res.text();
+    return parseYouTubeAtomFeedXml(xml, channelId, fallbackTitle, handle);
+  }
+
+  async function resolveYouTubeCreatorChannel(rawInput: string): Promise<{
+    channelId: string;
+    title: string;
+    handle?: string;
+    channelUrl: string;
+    avatarUrl?: string;
+    videos: CreatorVideoEntry[];
+  }> {
+    const parsed = parseYouTubeCreatorInput(rawInput);
+    if (!parsed) {
+      throw new Error(
+        'Enter a valid YouTube channel URL (e.g. youtube.com/@Creator), @handle, channel ID, or video URL.'
+      );
+    }
+
+    let channelId: string | null = parsed.kind === 'channel-id' ? parsed.value : null;
+    let title: string | null = null;
+    let handle: string | undefined = parsed.kind === 'handle' ? parsed.value : undefined;
+    let avatarUrl: string | undefined;
+
+    // Fetch SSRF-safe YouTube page to resolve channelId / avatar / handle
+    try {
+      const pageRes = await resilientServerFetch(parsed.safeFetchUrl, {
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      });
+      if (pageRes.ok) {
+        const html = await pageRes.text();
+        const meta = extractChannelMetaFromYouTubeHtml(html);
+        if (!channelId && meta.channelId) channelId = meta.channelId;
+        if (meta.title) title = meta.title;
+        if (!handle && meta.handle) handle = meta.handle;
+        if (meta.avatarUrl) avatarUrl = meta.avatarUrl;
+      }
+    } catch {
+      // If page fetch failed and we already have a UC... channel ID, RSS feed alone still succeeds
+    }
+
+    if (!channelId || !CHANNEL_ID_REGEX.test(channelId)) {
+      throw new Error(
+        'Could not locate that YouTube channel. Try pasting the channel URL (youtube.com/@handle) or a video link from that creator.'
+      );
+    }
+
+    const feed = await fetchYouTubeCreatorAtomFeed(channelId, title || 'YouTube Creator', handle);
+    const resolvedTitle = feed.channelTitle || title || 'YouTube Creator';
+    const channelUrl = handle
+      ? `https://www.youtube.com/${handle}`
+      : `https://www.youtube.com/channel/${channelId}`;
+
+    return {
+      channelId,
+      title: resolvedTitle,
+      handle,
+      channelUrl,
+      avatarUrl,
+      videos: feed.videos,
+    };
+  }
+
+  async function pollCreatorLibraryForUser(userId: string): Promise<{
+    newUploadsCount: number;
+    autoTriggeredJobs: number;
+  }> {
+    const lib = getUserCreatorLibrary(userId);
+    if (lib.creators.length === 0) {
+      return { newUploadsCount: 0, autoTriggeredJobs: 0 };
+    }
+
+    let newUploadsCount = 0;
+    let autoTriggeredJobs = 0;
+    const allFreshVideos: CreatorVideoEntry[] = [];
+    const now = Date.now();
+
+    for (const creator of lib.creators) {
+      try {
+        const feed = await fetchYouTubeCreatorAtomFeed(
+          creator.channelId,
+          creator.title,
+          creator.handle
+        );
+        creator.lastCheckedAt = now;
+        if (feed.channelTitle && feed.channelTitle !== 'YouTube Creator') {
+          creator.title = feed.channelTitle;
+        }
+
+        const newlyPublished = detectNewlyPublishedCreatorVideos(creator, feed.videos);
+        const newlyPublishedSet = new Set(newlyPublished.map((v) => v.videoId));
+
+        for (const vid of newlyPublished) {
+          newUploadsCount += 1;
+          let autoClipJobId: string | undefined;
+
+          if (
+            creator.autoClipEnabled &&
+            !creator.autoClippedVideoIds.includes(vid.videoId)
+          ) {
+            const jobRes = createAutoClipJobForUser(userId, {
+              youtubeUrl: vid.url,
+              clipCount: creator.autoClipCount,
+              targetClipDurationSec: creator.autoClipDurationSec,
+              aspect: creator.autoClipAspect,
+              fitMode: creator.autoClipFitMode,
+              selectionMode: 'auto',
+              sourceTitleOverride: `${creator.title}: ${vid.title}`,
+              allowBypassConcurrentLimit: true,
+            });
+            if (jobRes.ok) {
+              autoClipJobId = jobRes.job.id;
+              autoTriggeredJobs += 1;
+              creator.autoClippedVideoIds = [
+                vid.videoId,
+                ...creator.autoClippedVideoIds,
+              ].slice(0, 80);
+            }
+          }
+
+          lib.notifications.unshift({
+            id: `cnotif-${crypto.randomBytes(5).toString('hex')}`,
+            channelId: creator.channelId,
+            channelTitle: creator.title,
+            videoId: vid.videoId,
+            videoTitle: vid.title,
+            videoUrl: vid.url,
+            thumbnailUrl: vid.thumbnailUrl,
+            publishedAt: vid.publishedAt,
+            createdAt: now,
+            read: false,
+            autoClipJobId,
+            autoClipCount: autoClipJobId ? creator.autoClipCount : undefined,
+          });
+        }
+
+        // Record all seen IDs so they never alert twice
+        const mergedKnown = new Set([...creator.knownVideoIds, ...feed.videos.map((v) => v.videoId)]);
+        creator.knownVideoIds = Array.from(mergedKnown).slice(-120);
+
+        for (const v of feed.videos) {
+          allFreshVideos.push({
+            ...v,
+            channelTitle: creator.title,
+            channelHandle: creator.handle,
+            isNew: newlyPublishedSet.has(v.videoId) || now - v.publishedAt < 24 * 60 * 60 * 1000,
+            autoClipTriggered: creator.autoClippedVideoIds.includes(v.videoId),
+          });
+        }
+      } catch {
+        // Preserve previously cached videos for this creator on transient feed failure
+        const existingForCreator = lib.videos.filter((v) => v.channelId === creator.channelId);
+        allFreshVideos.push(...existingForCreator);
+      }
+    }
+
+    // Deduplicate videos and keep newest 90 across followed creators
+    const dedupMap = new Map<string, CreatorVideoEntry>();
+    for (const v of allFreshVideos) {
+      if (!dedupMap.has(v.videoId)) {
+        dedupMap.set(v.videoId, v);
+      }
+    }
+    lib.videos = Array.from(dedupMap.values())
+      .sort((a, b) => b.publishedAt - a.publishedAt)
+      .slice(0, 90);
+    lib.notifications = lib.notifications.slice(0, 60);
+    saveCreatorLibraryToDisk();
+
+    return { newUploadsCount, autoTriggeredJobs };
+  }
+
+  app.get('/api/library/creators', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Sign in to access your Creator Library.' });
+      return;
+    }
+    const lib = getUserCreatorLibrary(ownerId);
+    const unreadCount = lib.notifications.filter((n) => !n.read).length;
+    res.json({
+      creators: lib.creators,
+      videos: lib.videos,
+      notifications: lib.notifications,
+      unreadCount,
+    });
+  });
+
+  app.post('/api/library/creators', async (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Sign in to follow favorite creators.' });
+      return;
+    }
+    const rawInput = String(req.body?.input ?? req.body?.url ?? '').trim();
+    const lib = getUserCreatorLibrary(ownerId);
+    if (lib.creators.length >= 25) {
+      res.status(400).json({ error: 'You can follow up to 25 creators in your Library.' });
+      return;
+    }
+
+    try {
+      const resolved = await resolveYouTubeCreatorChannel(rawInput);
+      const existing = lib.creators.find((c) => c.channelId === resolved.channelId);
+      if (existing) {
+        res.status(409).json({ error: `${existing.title} is already in your Library.` });
+        return;
+      }
+
+      const rawCount = Number(req.body?.autoClipCount ?? 3);
+      const autoClipCount = Math.max(1, Math.min(10, Number.isFinite(rawCount) ? Math.round(rawCount) : 3));
+      const allowedAspects: AutoClipAspect[] = ['9:16', '4:5', '1:1', '16:9'];
+      const autoClipAspect: AutoClipAspect = allowedAspects.includes(req.body?.autoClipAspect)
+        ? req.body.autoClipAspect
+        : '9:16';
+      const autoClipFitMode: AutoClipFitMode = req.body?.autoClipFitMode === 'crop' ? 'crop' : 'blur';
+      const autoClipEnabled = Boolean(req.body?.autoClipEnabled);
+      const now = Date.now();
+
+      const newCreator: FavoriteYouTubeCreator = {
+        channelId: resolved.channelId,
+        title: resolved.title,
+        handle: resolved.handle,
+        channelUrl: resolved.channelUrl,
+        avatarUrl: resolved.avatarUrl,
+        addedAt: now,
+        lastCheckedAt: now,
+        autoClipEnabled,
+        autoClipCount,
+        autoClipDurationSec: 35,
+        autoClipAspect,
+        autoClipFitMode,
+        knownVideoIds: resolved.videos.map((v) => v.videoId),
+        autoClippedVideoIds: [],
+      };
+
+      lib.creators.unshift(newCreator);
+
+      const freshEntries: CreatorVideoEntry[] = resolved.videos.map((v) => ({
+        ...v,
+        channelTitle: newCreator.title,
+        channelHandle: newCreator.handle,
+        isNew: now - v.publishedAt < 24 * 60 * 60 * 1000,
+      }));
+      const mergedMap = new Map<string, CreatorVideoEntry>();
+      for (const v of [...freshEntries, ...lib.videos]) {
+        if (!mergedMap.has(v.videoId)) mergedMap.set(v.videoId, v);
+      }
+      lib.videos = Array.from(mergedMap.values())
+        .sort((a, b) => b.publishedAt - a.publishedAt)
+        .slice(0, 90);
+
+      saveCreatorLibraryToDisk();
+      res.status(201).json({
+        creator: newCreator,
+        creators: lib.creators,
+        videos: lib.videos,
+        notifications: lib.notifications,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not add YouTube creator.',
+      });
+    }
+  });
+
+  app.patch('/api/library/creators/:channelId', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const channelId = String(req.params.channelId || '').trim();
+    if (!CHANNEL_ID_REGEX.test(channelId)) {
+      res.status(400).json({ error: 'Invalid channel ID.' });
+      return;
+    }
+    const lib = getUserCreatorLibrary(ownerId);
+    const creator = lib.creators.find((c) => c.channelId === channelId);
+    if (!creator) {
+      res.status(404).json({ error: 'Creator not found in your Library.' });
+      return;
+    }
+
+    if (typeof req.body?.autoClipEnabled === 'boolean') {
+      creator.autoClipEnabled = req.body.autoClipEnabled;
+    }
+    if (req.body?.autoClipCount !== undefined) {
+      const n = Number(req.body.autoClipCount);
+      if (Number.isFinite(n)) {
+        creator.autoClipCount = Math.max(1, Math.min(10, Math.round(n)));
+      }
+    }
+    if (req.body?.autoClipDurationSec !== undefined) {
+      const d = Number(req.body.autoClipDurationSec);
+      if (Number.isFinite(d)) {
+        creator.autoClipDurationSec = Math.max(15, Math.min(90, Math.round(d)));
+      }
+    }
+    const allowedAspects: AutoClipAspect[] = ['9:16', '4:5', '1:1', '16:9'];
+    if (allowedAspects.includes(req.body?.autoClipAspect)) {
+      creator.autoClipAspect = req.body.autoClipAspect;
+    }
+    if (req.body?.autoClipFitMode === 'crop' || req.body?.autoClipFitMode === 'blur') {
+      creator.autoClipFitMode = req.body.autoClipFitMode;
+    }
+
+    saveCreatorLibraryToDisk();
+    res.json({ ok: true, creator, creators: lib.creators });
+  });
+
+  app.delete('/api/library/creators/:channelId', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const channelId = String(req.params.channelId || '').trim();
+    const lib = getUserCreatorLibrary(ownerId);
+    const before = lib.creators.length;
+    lib.creators = lib.creators.filter((c) => c.channelId !== channelId);
+    if (lib.creators.length === before) {
+      res.status(404).json({ error: 'Creator not found.' });
+      return;
+    }
+    lib.videos = lib.videos.filter((v) => v.channelId !== channelId);
+    lib.notifications = lib.notifications.filter((n) => n.channelId !== channelId);
+    saveCreatorLibraryToDisk();
+    res.json({ ok: true, creators: lib.creators, videos: lib.videos, notifications: lib.notifications });
+  });
+
+  app.post('/api/library/refresh', async (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    try {
+      const summary = await pollCreatorLibraryForUser(ownerId);
+      const lib = getUserCreatorLibrary(ownerId);
+      res.json({
+        ok: true,
+        ...summary,
+        creators: lib.creators,
+        videos: lib.videos,
+        notifications: lib.notifications,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to check creator uploads.',
+      });
+    }
+  });
+
+  app.post('/api/library/notifications/read', (req, res) => {
+    const ownerId = resolveAutoClipOwnerId(req);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const lib = getUserCreatorLibrary(ownerId);
+    lib.notifications.forEach((n) => {
+      n.read = true;
+    });
+    saveCreatorLibraryToDisk();
+    res.json({ ok: true, notifications: lib.notifications });
+  });
+
+  // Unattended background Creator Library monitor (checks for new uploads every 5 min and triggers 1-10 Auto-Clips automatically)
+  let creatorLibraryPollInFlight = false;
+  const creatorLibraryInterval = setInterval(async () => {
+    if (creatorLibraryPollInFlight) return;
+    const userIds = Object.keys(creatorLibraryMap).filter(
+      (uid) => (creatorLibraryMap[uid]?.creators?.length ?? 0) > 0
+    );
+    if (userIds.length === 0) return;
+    creatorLibraryPollInFlight = true;
+    try {
+      for (const uid of userIds) {
+        await pollCreatorLibraryForUser(uid);
+      }
+    } catch (err) {
+      console.error('[CreatorLibrary] Background poll error:', err);
+    } finally {
+      creatorLibraryPollInFlight = false;
+    }
+  }, 5 * 60 * 1000);
+  if (typeof creatorLibraryInterval.unref === 'function') {
+    creatorLibraryInterval.unref();
+  }
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');

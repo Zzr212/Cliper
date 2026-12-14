@@ -41,6 +41,9 @@ interface VideoBlurPanelProps {
   onDeleteBlurRegion: (id: string) => void;
   onClearAllBlurRegions: () => void;
   onTriggerAutoDetectAtCenter: () => void;
+  onConfirmBlurRegion?: (id: string) => void;
+  onTrackBlurRegionMotion?: (id: string) => void;
+  trackingBlurId?: string | null;
   onSeekTimeline?: (time: number) => void;
 }
 
@@ -61,6 +64,9 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
   onDeleteBlurRegion,
   onClearAllBlurRegions,
   onTriggerAutoDetectAtCenter,
+  onConfirmBlurRegion,
+  onTrackBlurRegionMotion,
+  trackingBlurId = null,
   onSeekTimeline,
 }) => {
   const [selectedZonePreset, setSelectedZonePreset] = useState<FrameZonePresetId>('bottom-plate');
@@ -208,7 +214,7 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
         </div>
 
         {/* 3 Mode Selector Cards */}
-        <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="mt-3 grid grid-cols-1 gap-2">
           {/* Mode 1: Hold-to-Detect */}
           <button
             type="button"
@@ -387,12 +393,16 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onUpdateBlurRegion(pending.id, { confirmed: true })}
+              onClick={() =>
+                onConfirmBlurRegion
+                  ? onConfirmBlurRegion(pending.id)
+                  : onUpdateBlurRegion(pending.id, { confirmed: true })
+              }
               data-testid="confirm-blur-detection-btn"
               className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-[11.5px] font-bold text-white hover:bg-emerald-700 transition shadow-xs cursor-pointer"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Confirm Detection
+              Confirm &amp; Track Object
             </button>
             <button
               type="button"
@@ -561,34 +571,50 @@ export const VideoBlurPanel: React.FC<VideoBlurPanelProps> = ({
               </div>
             </div>
 
-            {/* Object Motion Trajectory (Stationary vs Moving Vehicle) */}
+            {/* Object Motion Trajectory (Real Visual Auto-Tracking + Manual Fallback) */}
             <div>
               <label className="block text-[10.5px] font-semibold text-[#6E6E73] mb-1">
                 <Move className="inline h-3 w-3 text-[#0071E3] mr-1" />
                 Object Motion Tracking
               </label>
-              <div className="grid grid-cols-3 gap-1">
-                <button
-                  type="button"
-                  onClick={() => handleSetMovingTrajectory(selectedRegion, 'stationary')}
-                  className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
-                >
-                  Static
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSetMovingTrajectory(selectedRegion, 'left-to-right')}
-                  className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
-                >
-                  Right →
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSetMovingTrajectory(selectedRegion, 'right-to-left')}
-                  className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
-                >
-                  ← Left
-                </button>
+              <div className="space-y-1.5">
+                {onTrackBlurRegionMotion && (
+                  <button
+                    type="button"
+                    data-testid="auto-track-blur-motion-btn"
+                    disabled={trackingBlurId === selectedRegion.id}
+                    onClick={() => onTrackBlurRegionMotion(selectedRegion.id)}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0071E3] py-1.5 px-2 text-[10.5px] font-bold text-white hover:bg-[#0077ED] disabled:opacity-60 transition cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    {trackingBlurId === selectedRegion.id
+                      ? 'Tracking object across frames...'
+                      : `Auto-Track Motion (${selectedRegion.keyframes?.length ?? 0} pts)`}
+                  </button>
+                )}
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleSetMovingTrajectory(selectedRegion, 'stationary')}
+                    className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
+                  >
+                    Static
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetMovingTrajectory(selectedRegion, 'left-to-right')}
+                    className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
+                  >
+                    Right →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetMovingTrajectory(selectedRegion, 'right-to-left')}
+                    className="rounded-lg bg-[#F5F5F7] border border-black/[0.08] py-1 text-[10px] font-bold text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
+                  >
+                    ← Left
+                  </button>
+                </div>
               </div>
             </div>
           </div>

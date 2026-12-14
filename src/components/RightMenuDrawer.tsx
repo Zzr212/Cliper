@@ -13,6 +13,8 @@ interface RightMenuDrawerProps {
   onOpenAdmin?: () => void;
   onCreateClip?: () => void;
   onOpenMyClips?: () => void;
+  onOpenLibrary?: () => void;
+  libraryUnreadCount?: number;
   onOpenTerms?: () => void;
   onMarkMessagesRead?: () => void;
   variant?: 'home' | 'landing';
@@ -21,11 +23,12 @@ interface RightMenuDrawerProps {
 export const TopMenuTriggerButton: React.FC<{
   onClick: () => void;
   authUser: AuthUser | null;
+  extraUnreadCount?: number;
   testId?: string;
-}> = ({ onClick, authUser, testId = 'top-menu-drawer-btn' }) => {
+}> = ({ onClick, authUser, extraUnreadCount = 0, testId = 'top-menu-drawer-btn' }) => {
   const isAdmin = authUser?.role === 'admin';
   const unreadMessagesCount =
-    authUser?.messages?.filter((m) => !m.read).length ?? 0;
+    (authUser?.messages?.filter((m) => !m.read).length ?? 0) + Math.max(0, extraUnreadCount);
 
   return (
     <button
@@ -77,6 +80,8 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
   onOpenAdmin,
   onCreateClip,
   onOpenMyClips,
+  onOpenLibrary,
+  libraryUnreadCount = 0,
   onOpenTerms,
   onMarkMessagesRead,
   variant = 'home',
@@ -200,6 +205,40 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
               </button>
             )}
 
+            {onOpenLibrary && (
+              <button
+                type="button"
+                data-testid="drawer-library-btn"
+                onClick={() => {
+                  onClose();
+                  onOpenLibrary();
+                }}
+                className="group flex w-full items-center justify-between py-4 text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-baseline gap-3.5">
+                  <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
+                    03
+                  </span>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
+                        Library
+                      </span>
+                      {libraryUnreadCount > 0 && (
+                        <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[#0071E3] px-1.5 font-mono-tabular text-[10px] font-bold text-white">
+                          {libraryUnreadCount > 9 ? '9+' : libraryUnreadCount}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[#86868B]">
+                      Favorite YouTube creators &amp; auto-clip alerts
+                    </p>
+                  </div>
+                </div>
+                <ArrowUpRight className="h-4 w-4 text-[#86868B] transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#0071E3]" />
+              </button>
+            )}
+
             {onOpenSupport && (
               <button
                 type="button"
@@ -212,7 +251,7 @@ export const RightMenuDrawer: React.FC<RightMenuDrawerProps> = ({
               >
                 <div className="flex items-baseline gap-3.5">
                   <span className="font-mono-tabular text-[11px] font-medium text-[#86868B]">
-                    03
+                    04
                   </span>
                   <div>
                     <span className="font-ui text-[19px] font-bold tracking-tight text-[#1D1D1F] transition-colors group-hover:text-[#0071E3]">
