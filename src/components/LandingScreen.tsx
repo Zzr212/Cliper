@@ -24,7 +24,12 @@ export type PendingAuthAction =
 
 interface LandingScreenProps {
   phase: 'idle' | 'uploading' | 'ready';
-  uploadStatus: { pct: number; label: string; queue?: QueueStatusInfo | null } | null;
+  uploadStatus: {
+    pct: number;
+    label: string;
+    queue?: QueueStatusInfo | null;
+    uploadedToServer?: boolean;
+  } | null;
   uploadingFileName: string | null;
   readySource: VideoSource | null;
   error: string | null;
@@ -744,10 +749,15 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
 
           <p
             data-testid="upload-wait-disclaimer"
-            className="absolute bottom-6 inset-x-6 text-center text-[11px] text-[#86868B]"
+            className={`absolute bottom-6 inset-x-6 text-center text-[11px] font-medium ${
+              uploadStatus?.uploadedToServer || isQueued
+                ? 'text-emerald-700'
+                : 'text-[#86868B]'
+            }`}
           >
-            This process may take some time depending on video length and server load. Please keep
-            this page open.
+            {uploadStatus?.uploadedToServer || isQueued
+              ? 'Uploaded to server — you can safely leave this page. Processing continues in the background and will open automatically when you return.'
+              : 'Uploading your video to the server — please keep this page open until the upload finishes. Once uploaded, server processing continues in the background.'}
           </p>
         </>
       )}

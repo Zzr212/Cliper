@@ -150,7 +150,7 @@ interface YouTubeCaptureScreenProps {
   target: YouTubeCaptureTarget;
   authToken?: string | null;
   onCancel: () => void;
-  onVpsClipReady: (source: VideoSource, frameMode: CaptureFrameMode) => void;
+  onVpsClipReady: (source: VideoSource, frameMode: CaptureFrameMode, jobId?: string) => void;
 }
 
 type VpsCaptureStatus = 'idle' | 'processing';
@@ -594,7 +594,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
           if (pollData.status === 'ready' && pollData.source) {
             activeJobIdRef.current = null;
             setStatus('idle');
-            onVpsClipReady(pollData.source, frameMode);
+            onVpsClipReady(pollData.source, frameMode, jobId);
             return;
           }
 
@@ -990,6 +990,10 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
                     style={{ width: `${Math.max(5, Math.min(100, vpsProgressPct))}%` }}
                   />
                 </div>
+
+                <p className="mt-2 text-left text-[11px] font-medium text-emerald-700">
+                  Processing on server — you can safely leave this page and it will open automatically when you return.
+                </p>
 
                 <button
                   type="button"

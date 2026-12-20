@@ -82,6 +82,13 @@ import {
 import { PLATFORM_SPECS, generateSrt } from './utils/captionTiming';
 import type { BackgroundJobClientView } from './utils/backgroundJobStore';
 import {
+  compactSegmentsForHandoff,
+  resolveUploadJobStatusUrl,
+  selectPrimaryPendingJob,
+  shouldPreserveUploadOnPageLeave,
+  type CompactExportHandoffRecipe,
+} from './utils/backgroundJobResume';
+import {
   applyCaptionPositionWithScope,
   applyEditChangeWithScope,
   isTimelineSplit,
@@ -214,6 +221,8 @@ export default function App() {
   const [studioPhase, setStudioPhase] = useState<StudioPhase>('home');
   // In-memory auth session only (never stored in localStorage / sessionStorage)
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const authUserRef = useRef<AuthUser | null>(null);
+  authUserRef.current = authUser;
   const [authToken, setAuthToken] = useState<string | null>(null);
   const authTokenRef = useRef<string | null>(null);
   authTokenRef.current = authToken;
@@ -271,37 +280,52 @@ export default function App() {
     pct: number;
     label: string;
     queue?: QueueStatusInfo | null;
+    uploadedToServer?: boolean;
   } | null>(null);
   const [sourceError, setSourceError] = useState<string | null>(null);
 
   // Track active upload / extra-media upload / export jobs.
   // Explicit Cancel buttons kill server work via /api/jobs/cancel.
-  // For signed-in users leaving/closing the page, server-side upload & export jobs CONTINUE in the background
-  // (and mid-canvas exports seamlessly hand off to /api/export-server?handoff=1 via sendBeacon)
-  // so returning and signing in automatically opens the ready/progress screen!
+  // For signed-in users leaving/closing the page:
+  // - Upload: once file bytes finish uploading to the server, server optimization continues in background!
+  // - Export: server export continues in background (and mid-canvas browser renders hand off to /api/export-server?handoff=1)
+  // Returning to the site (reload, login, tab switch, or BFCache) automatically opens the ready/progress screen!
   type ActiveServerJobRef = {
     controller: AbortController;
     uploadId?: string;
     jobId?: string;
+    uploadedToServer?: boolean;
+    handoffSent?: boolean;
+    handoffId?: string;
   };
   const activeUploadRef = useRef<ActiveServerJobRef | null>(null);
   const activeMediaUploadRef = useRef<ActiveServerJobRef | null>(null);
   const activeExportRef = useRef<ActiveServerJobRef | null>(null);
   const activeSyncRef = useRef<ActiveServerJobRef | null>(null);
-  const activeExportRecipeRef = useRef<Record<string, unknown> | null>(null);
+  const activeExportRecipeRef = useRef<CompactExportHandoffRecipe | null>(null);
   const resumedUploadJobIdRef = useRef<string | null>(null);
   const resumedExportJobIdRef = useRef<string | null>(null);
-  const checkedPendingJobsKeyRef = useRef<string | null>(null);
+  const pendingCheckInFlightRef = useRef<boolean>(false);
+  const resumePollTimerRef = useRef<number | null>(null);
+  const exportHiddenHandoffTimerRef = useRef<number | null>(null);
+  const appUnmountedRef = useRef<boolean>(false);
   const [resumedExportTitle, setResumedExportTitle] = useState<string | null>(null);
 
+  const clearResumePollTimer = useCallback(() => {
+    if (resumePollTimerRef.current !== null) {
+      window.clearTimeout(resumePollTimerRef.current);
+      resumePollTimerRef.current = null;
+    }
+  }, []);
+
   const acknowledgeBackgroundJob = useCallback((jobId: string | null | undefined) => {
+    if (!jobId) return;
     const tok = authTokenRef.current;
-    if (!jobId || !tok) return;
     void fetch(`/api/jobs/${encodeURIComponent(jobId)}/ack`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${tok}`,
+        ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
       },
       keepalive: true,
     }).catch(() => {});
@@ -335,20 +359,80 @@ export default function App() {
     []
   );
 
+  const dispatchExportServerHandoff = useCallback(
+    (current: ActiveServerJobRef, useBeacon: boolean) => {
+      if (current.jobId || current.handoffSent) return;
+      const recipe = activeExportRecipeRef.current;
+      const signedInToken = authTokenRef.current;
+      const isSignedIn = Boolean(authUserRef.current || signedInToken);
+      if (!recipe || !isSignedIn) return;
+
+      current.handoffSent = true;
+      const handoffPayload = JSON.stringify({
+        ...recipe,
+        ...(signedInToken ? { authToken: signedInToken } : {}),
+        async: true,
+        handoff: true,
+      });
+
+      if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          const sent = navigator.sendBeacon(
+            '/api/export-server?async=1&handoff=1',
+            new Blob([handoffPayload], { type: 'text/plain;charset=UTF-8' })
+          );
+          if (sent) return;
+        } catch {
+          // Fall through to keepalive fetch
+        }
+      }
+
+      void fetch('/api/export-server?async=1&handoff=1', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(signedInToken ? { Authorization: `Bearer ${signedInToken}` } : {}),
+        },
+        body: handoffPayload,
+        keepalive: true,
+      })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const data = (await res.json().catch(() => ({}))) as { jobId?: string };
+          if (data.jobId) {
+            current.jobId = data.jobId;
+          }
+        })
+        .catch(() => {});
+    },
+    []
+  );
+
   const handlePageLeaveContinuity = useCallback(
     (useBeacon: boolean) => {
-      const signedInToken = authTokenRef.current;
+      if (exportHiddenHandoffTimerRef.current !== null) {
+        window.clearTimeout(exportHiddenHandoffTimerRef.current);
+        exportHiddenHandoffTimerRef.current = null;
+      }
 
-      // 1. Primary Upload: if already processing on server for a signed-in user, let it finish in background!
+      const isSignedIn = Boolean(authUserRef.current || authTokenRef.current);
+
+      // 1. Primary Upload: only cancel while file bytes are still transferring to the server.
+      // Once uploaded to server (or server job started), NEVER cancel — let it finish in background!
       if (activeUploadRef.current) {
         const current = activeUploadRef.current;
+        const preserveOnServer = shouldPreserveUploadOnPageLeave({
+          isSignedIn,
+          uploadedToServer: Boolean(current.uploadedToServer),
+          jobId: current.jobId,
+        });
         activeUploadRef.current = null;
-        try {
-          current.controller.abort();
-        } catch {
-          // Ignore
-        }
-        if (!(signedInToken && current.jobId)) {
+        if (!preserveOnServer) {
+          try {
+            current.controller.abort();
+          } catch {
+            // Ignore
+          }
           notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, useBeacon);
         }
       }
@@ -362,40 +446,11 @@ export default function App() {
         } catch {
           // Ignore
         }
-        if (signedInToken) {
-          if (current.jobId) {
-            // Already running on server — do NOT cancel!
-          } else if (activeExportRecipeRef.current) {
-            const handoffPayload = JSON.stringify({
-              ...activeExportRecipeRef.current,
-              authToken: signedInToken,
-              async: true,
-              handoff: true,
-            });
-            activeExportRecipeRef.current = null;
-            let sent = false;
-            if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-              try {
-                sent = navigator.sendBeacon(
-                  '/api/export-server?async=1&handoff=1',
-                  new Blob([handoffPayload], { type: 'text/plain;charset=UTF-8' })
-                );
-              } catch {
-                sent = false;
-              }
-            }
-            if (!sent) {
-              void fetch('/api/export-server?async=1&handoff=1', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${signedInToken}`,
-                },
-                body: handoffPayload,
-                keepalive: true,
-              }).catch(() => {});
-            }
+        if (isSignedIn) {
+          if (!current.jobId && activeExportRecipeRef.current) {
+            dispatchExportServerHandoff(current, useBeacon);
           }
+          activeExportRecipeRef.current = null;
         } else {
           notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, useBeacon);
         }
@@ -414,21 +469,71 @@ export default function App() {
         notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, useBeacon);
       }
     },
-    [notifyServerCancel]
+    [notifyServerCancel, dispatchExportServerHandoff]
   );
 
   useEffect(() => {
+    appUnmountedRef.current = false;
     const handlePageLeave = () => {
       handlePageLeaveContinuity(true);
     };
+    // On mobile Safari / Android Chrome (and backgrounded desktop tabs), MediaRecorder pauses when hidden.
+    // Proactively hand off an in-progress canvas export to /api/export-server so it finishes reliably on the server!
+    const handleVisibilityHandoff = () => {
+      if (document.visibilityState === 'visible') {
+        if (exportHiddenHandoffTimerRef.current !== null) {
+          window.clearTimeout(exportHiddenHandoffTimerRef.current);
+          exportHiddenHandoffTimerRef.current = null;
+        }
+        return;
+      }
+      const currentExport = activeExportRef.current;
+      const isSignedIn = Boolean(authUserRef.current || authTokenRef.current);
+      if (!currentExport || !isSignedIn || currentExport.jobId || currentExport.handoffSent) return;
+      if (!activeExportRecipeRef.current) return;
+
+      const isMobileLike =
+        typeof window !== 'undefined' &&
+        (window.innerWidth < 1024 ||
+          (typeof window.matchMedia === 'function' &&
+            window.matchMedia('(pointer: coarse)').matches));
+      const delayMs = isMobileLike ? 400 : 2500;
+      if (exportHiddenHandoffTimerRef.current !== null) {
+        window.clearTimeout(exportHiddenHandoffTimerRef.current);
+      }
+      exportHiddenHandoffTimerRef.current = window.setTimeout(() => {
+        exportHiddenHandoffTimerRef.current = null;
+        if (document.visibilityState !== 'hidden') return;
+        const latestExport = activeExportRef.current;
+        if (!latestExport || latestExport.jobId || latestExport.handoffSent) return;
+        dispatchExportServerHandoff(latestExport, true);
+        // Stop frozen browser canvas recording cleanly; returning to tab will auto-resume the server job!
+        activeExportRef.current = null;
+        activeExportRecipeRef.current = null;
+        try {
+          latestExport.controller.abort();
+        } catch {
+          // Ignore
+        }
+      }, delayMs);
+    };
+
     window.addEventListener('pagehide', handlePageLeave);
     window.addEventListener('beforeunload', handlePageLeave);
+    document.addEventListener('visibilitychange', handleVisibilityHandoff);
     return () => {
+      appUnmountedRef.current = true;
       window.removeEventListener('pagehide', handlePageLeave);
       window.removeEventListener('beforeunload', handlePageLeave);
+      document.removeEventListener('visibilitychange', handleVisibilityHandoff);
+      if (exportHiddenHandoffTimerRef.current !== null) {
+        window.clearTimeout(exportHiddenHandoffTimerRef.current);
+        exportHiddenHandoffTimerRef.current = null;
+      }
+      clearResumePollTimer();
       handlePageLeaveContinuity(true);
     };
-  }, [handlePageLeaveContinuity]);
+  }, [handlePageLeaveContinuity, dispatchExportServerHandoff, clearResumePollTimer]);
 
   const [timeRange, setTimeRange] = useState<TimeRange>({ start: 0, end: 15 });
   const [timelineClips, setTimelineClips] = useState<VideoTimelineClip[]>(() =>
@@ -881,54 +986,45 @@ export default function App() {
     };
   }, []);
 
-  // Auto-resume any background upload or export when the user returns and signs in (or session restores)
-  useEffect(() => {
-    if (!authUser?.id || !authToken) {
-      checkedPendingJobsKeyRef.current = null;
-      return;
-    }
-    const checkKey = `${authUser.id}:${authToken.slice(0, 16)}`;
-    if (checkedPendingJobsKeyRef.current === checkKey) return;
-    checkedPendingJobsKeyRef.current = checkKey;
+  // Auto-resume any background upload or export when the user returns, signs in, or switches back to the tab
+  const checkAndResumePendingJobs = useCallback(
+    async (tokenOverride?: string | null) => {
+      const tok = tokenOverride ?? authTokenRef.current;
+      if (!authUserRef.current && !tok) return;
+      // Don't interrupt an actively running upload or export in this tab
+      if (activeUploadRef.current || activeExportRef.current) return;
+      if (pendingCheckInFlightRef.current) return;
+      pendingCheckInFlightRef.current = true;
 
-    // Don't interrupt an actively running upload or export in this tab
-    if (activeUploadRef.current || activeExportRef.current) return;
-
-    let cancelled = false;
-    const pollTimers: number[] = [];
-
-    const checkPendingJobs = async () => {
       try {
         const res = await fetch('/api/jobs/pending', {
           cache: 'no-store',
-          headers: { Authorization: `Bearer ${authToken}` },
+          headers: tok ? { Authorization: `Bearer ${tok}` } : {},
         });
-        if (!res.ok || cancelled) return;
+        if (!res.ok || appUnmountedRef.current) return;
         const data = (await res.json().catch(() => ({}))) as {
           jobs?: BackgroundJobClientView[];
         };
         const jobs = Array.isArray(data.jobs) ? data.jobs : [];
-        if (jobs.length === 0 || cancelled) return;
-
-        // Prioritize newest completed or in-progress export, otherwise newest upload
-        const exportJob = jobs.find((j) => j.kind === 'export');
-        const uploadJob = jobs.find((j) => j.kind === 'upload');
-        const primary =
-          exportJob && uploadJob
-            ? exportJob.updatedAt >= uploadJob.updatedAt
-              ? exportJob
-              : uploadJob
-            : exportJob ?? uploadJob;
-
-        if (!primary || cancelled) return;
+        const primary = selectPrimaryPendingJob(jobs);
+        if (!primary || appUnmountedRef.current) return;
 
         if (primary.kind === 'export') {
+          const alreadyShowingReady =
+            resumedExportJobIdRef.current === primary.id &&
+            primary.status === 'ready' &&
+            exportModalOpen &&
+            !exporting &&
+            Boolean(downloadResult?.backgroundResumed);
+          if (alreadyShowingReady) return;
+
           resumedExportJobIdRef.current = primary.id;
           setResumedExportTitle(primary.title || 'Exported Video');
           setExportError(null);
           setExportModalOpen(true);
 
           if (primary.status === 'ready' && primary.exportResult) {
+            clearResumePollTimer();
             setExporting(false);
             setExportProgress({
               phase: 'done',
@@ -961,18 +1057,24 @@ export default function App() {
                 : null,
             });
 
+            clearResumePollTimer();
             const pollResumedExport = async () => {
-              if (cancelled || resumedExportJobIdRef.current !== primary.id) return;
+              if (appUnmountedRef.current || resumedExportJobIdRef.current !== primary.id) return;
               try {
+                const liveTok = authTokenRef.current;
                 const stRes = await fetch(
                   `/api/export/status/${encodeURIComponent(primary.id)}`,
-                  { cache: 'no-store' }
+                  {
+                    cache: 'no-store',
+                    headers: liveTok ? { Authorization: `Bearer ${liveTok}` } : {},
+                  }
                 );
-                if (cancelled || resumedExportJobIdRef.current !== primary.id) return;
+                if (appUnmountedRef.current || resumedExportJobIdRef.current !== primary.id) return;
                 const st = (await stRes.json().catch(() => ({}))) as {
                   status?: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
                   progressPct?: number;
                   message?: string;
+                  filename?: string;
                   audioStatus?: 'included' | 'missing';
                   queueWaiting?: boolean;
                   queuePosition?: number;
@@ -980,6 +1082,7 @@ export default function App() {
                   error?: string;
                 };
                 if (st.status === 'ready') {
+                  clearResumePollTimer();
                   setExporting(false);
                   setExportProgress({
                     phase: 'done',
@@ -989,18 +1092,21 @@ export default function App() {
                   });
                   setDownloadResult({
                     url: `/api/export/download/${encodeURIComponent(primary.id)}`,
-                    filename: primary.exportResult?.filename || 'clipstudio-export.mp4',
+                    filename:
+                      st.filename || primary.exportResult?.filename || 'clipstudio-export.mp4',
                     audioStatus: st.audioStatus === 'missing' ? 'missing' : 'included',
                     backgroundResumed: true,
                   });
                   return;
                 }
                 if (st.status === 'error' || st.status === 'canceled') {
+                  clearResumePollTimer();
                   setExporting(false);
                   if (st.status === 'error') {
                     setExportError(st.error || 'Background export failed.');
                   }
                   acknowledgeBackgroundJob(primary.id);
+                  resumedExportJobIdRef.current = null;
                   return;
                 }
                 setExportProgress({
@@ -1018,24 +1124,30 @@ export default function App() {
               } catch {
                 // Retry on transient network hiccup
               }
-              const t = window.setTimeout(() => void pollResumedExport(), 1400);
-              pollTimers.push(t);
+              resumePollTimerRef.current = window.setTimeout(() => void pollResumedExport(), 1400);
             };
-            const firstT = window.setTimeout(() => void pollResumedExport(), 1000);
-            pollTimers.push(firstT);
+            resumePollTimerRef.current = window.setTimeout(() => void pollResumedExport(), 900);
           }
           return;
         }
 
-        // Background Upload Resume
+        // Background Upload / YouTube Clip Resume
         if (primary.kind === 'upload') {
+          const alreadyShowingReady =
+            resumedUploadJobIdRef.current === primary.id &&
+            primary.status === 'ready' &&
+            studioPhase === 'ready' &&
+            Boolean(readySource);
+          if (alreadyShowingReady) return;
+
           resumedUploadJobIdRef.current = primary.id;
           setSourceError(null);
           setUploadingFileName(primary.title || 'Uploaded Video');
 
           if (primary.status === 'ready' && primary.uploadSource) {
+            clearResumePollTimer();
             setReadySource(primary.uploadSource);
-            setUploadStatus({ pct: 100, label: 'Ready' });
+            setUploadStatus({ pct: 100, label: 'Ready', uploadedToServer: true });
             setStudioPhase('ready');
             return;
           }
@@ -1044,7 +1156,8 @@ export default function App() {
             setReadySource(null);
             setUploadStatus({
               pct: Math.max(15, primary.progressPct || 65),
-              label: primary.message || 'Finishing background upload...',
+              label: primary.message || 'Finishing background processing on server...',
+              uploadedToServer: true,
               queue: primary.queueWaiting
                 ? {
                     waiting: true,
@@ -1055,16 +1168,17 @@ export default function App() {
             });
             setStudioPhase('uploading');
 
-            const isYtClip = primary.id.startsWith('ytclip-');
-            const statusUrl = isYtClip
-              ? `/api/youtube/vps-clip/${encodeURIComponent(primary.id)}`
-              : `/api/upload/status/${encodeURIComponent(primary.id)}`;
-
+            const statusUrl = resolveUploadJobStatusUrl(primary.id);
+            clearResumePollTimer();
             const pollResumedUpload = async () => {
-              if (cancelled || resumedUploadJobIdRef.current !== primary.id) return;
+              if (appUnmountedRef.current || resumedUploadJobIdRef.current !== primary.id) return;
               try {
-                const stRes = await fetch(statusUrl, { cache: 'no-store' });
-                if (cancelled || resumedUploadJobIdRef.current !== primary.id) return;
+                const liveTok = authTokenRef.current;
+                const stRes = await fetch(statusUrl, {
+                  cache: 'no-store',
+                  headers: liveTok ? { Authorization: `Bearer ${liveTok}` } : {},
+                });
+                if (appUnmountedRef.current || resumedUploadJobIdRef.current !== primary.id) return;
                 const st = (await stRes.json().catch(() => ({}))) as {
                   status?: string;
                   progressPct?: number;
@@ -1076,23 +1190,32 @@ export default function App() {
                   error?: string;
                 };
                 if (st.status === 'ready' && st.source) {
+                  clearResumePollTimer();
                   setReadySource(st.source);
-                  setUploadStatus({ pct: 100, label: 'Ready' });
+                  setUploadStatus({ pct: 100, label: 'Ready', uploadedToServer: true });
                   setStudioPhase('ready');
                   return;
                 }
-                if (st.status === 'error' || st.status === 'failed' || st.status === 'canceled' || st.status === 'cancelled') {
+                if (
+                  st.status === 'error' ||
+                  st.status === 'failed' ||
+                  st.status === 'canceled' ||
+                  st.status === 'cancelled'
+                ) {
+                  clearResumePollTimer();
                   if (st.status === 'error' || st.status === 'failed') {
                     setSourceError(st.error || 'Background upload failed.');
                   }
                   setUploadStatus(null);
                   setStudioPhase('landing');
                   acknowledgeBackgroundJob(primary.id);
+                  resumedUploadJobIdRef.current = null;
                   return;
                 }
                 setUploadStatus({
                   pct: Math.min(97, Math.max(15, st.progressPct ?? 75)),
-                  label: st.message || 'Finishing background upload...',
+                  label: st.message || 'Finishing background processing on server...',
+                  uploadedToServer: true,
                   queue: st.queueWaiting
                     ? {
                         waiting: true,
@@ -1104,24 +1227,54 @@ export default function App() {
               } catch {
                 // Retry on transient error
               }
-              const t = window.setTimeout(() => void pollResumedUpload(), 1300);
-              pollTimers.push(t);
+              resumePollTimerRef.current = window.setTimeout(() => void pollResumedUpload(), 1300);
             };
-            const firstT = window.setTimeout(() => void pollResumedUpload(), 900);
-            pollTimers.push(firstT);
+            resumePollTimerRef.current = window.setTimeout(() => void pollResumedUpload(), 800);
           }
         }
       } catch {
-        // Ignore network errors during initial pending-job probe
+        // Ignore transient network errors during pending-job probe
+      } finally {
+        pendingCheckInFlightRef.current = false;
+      }
+    },
+    [
+      acknowledgeBackgroundJob,
+      clearResumePollTimer,
+      downloadResult?.backgroundResumed,
+      exportModalOpen,
+      exporting,
+      readySource,
+      studioPhase,
+    ]
+  );
+
+  // Trigger pending-job auto-resume on initial session hydration / sign-in
+  useEffect(() => {
+    if (!authUser?.id) return;
+    void checkAndResumePendingJobs(authToken);
+  }, [authUser?.id, authToken, checkAndResumePendingJobs]);
+
+  // Also re-check whenever user returns to the tab (mobile Safari/Chrome switch, BFCache pageshow, window focus)
+  useEffect(() => {
+    if (!authUser?.id) return;
+    const onReturn = () => {
+      if (document.visibilityState === 'visible') {
+        void checkAndResumePendingJobs();
       }
     };
-
-    void checkPendingJobs();
-    return () => {
-      cancelled = true;
-      for (const t of pollTimers) window.clearTimeout(t);
+    const onPageShow = () => {
+      void checkAndResumePendingJobs();
     };
-  }, [authUser?.id, authToken, acknowledgeBackgroundJob]);
+    document.addEventListener('visibilitychange', onReturn);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('focus', onReturn);
+    return () => {
+      document.removeEventListener('visibilitychange', onReturn);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('focus', onReturn);
+    };
+  }, [authUser?.id, checkAndResumePendingJobs]);
 
   const handleLoadSample = useCallback(
     async (sample: SampleClip) => {
@@ -1249,6 +1402,7 @@ export default function App() {
   }
 
   const handleCancelUpload = useCallback(() => {
+    clearResumePollTimer();
     const current = activeUploadRef.current;
     activeUploadRef.current = null;
     if (current) {
@@ -1259,12 +1413,25 @@ export default function App() {
       }
       notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, false);
     }
+    if (resumedUploadJobIdRef.current) {
+      const resumedId = resumedUploadJobIdRef.current;
+      resumedUploadJobIdRef.current = null;
+      if (resumedId.startsWith('ytclip-')) {
+        const rawYtId = resumedId.slice('ytclip-'.length);
+        void fetch(`/api/youtube/vps-clip/${encodeURIComponent(rawYtId)}/cancel`, {
+          method: 'POST',
+        }).catch(() => {});
+      } else {
+        notifyServerCancel({ jobId: resumedId }, false);
+      }
+      acknowledgeBackgroundJob(resumedId);
+    }
     setUploadStatus(null);
     setUploadingFileName(null);
     setReadySource(null);
     setSourceError(null);
     setStudioPhase('landing');
-  }, [notifyServerCancel]);
+  }, [notifyServerCancel, acknowledgeBackgroundJob, clearResumePollTimer]);
 
   const handleUploadFile = async (
     file: File,
@@ -1355,7 +1522,11 @@ export default function App() {
         throw initErr || new Error('Could not initialize upload.');
       }
       jobState.uploadId = uploadId;
-      setUploadStatus({ pct: 6, label: 'Uploading video (0%)...' });
+      setUploadStatus({
+        pct: 6,
+        label: 'Uploading video to server (0%)...',
+        uploadedToServer: false,
+      });
 
       await uploadBlobInParallelChunks({
         blob: file,
@@ -1369,10 +1540,18 @@ export default function App() {
           const clampedFrac = Math.max(0, Math.min(1, fraction));
           const displayUploadPct = Math.round(clampedFrac * 100);
           const pct = Math.min(82, Math.max(6, Math.round(6 + clampedFrac * 76)));
-          setUploadStatus({ pct, label: `Uploading video (${displayUploadPct}%)...` });
+          setUploadStatus({
+            pct,
+            label: `Uploading video to server (${displayUploadPct}%)...`,
+            uploadedToServer: false,
+          });
         },
       });
       if (signal.aborted) throw createAbortError('Upload canceled.');
+
+      // Video file is now 100% uploaded to the server — from this point onward, leaving the site
+      // will NOT interrupt server processing!
+      jobState.uploadedToServer = true;
 
       const defaultOptimizeLabel =
         youtubeAudio && !youtubeAudio.hasCapturedAudio
@@ -1382,15 +1561,17 @@ export default function App() {
       setUploadStatus({
         pct: 86,
         label: defaultOptimizeLabel,
+        uploadedToServer: true,
       });
 
+      const liveAuthTok = authTokenRef.current;
       const completeRes = await fetch('/api/upload/complete?async=1', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          ...(liveAuthTok ? { Authorization: `Bearer ${liveAuthTok}` } : {}),
         },
-        signal,
+        keepalive: true,
         body: JSON.stringify({
           uploadId,
           filename: file.name || 'video.mp4',
@@ -1431,6 +1612,7 @@ export default function App() {
         setUploadStatus({
           pct: 86,
           label: 'Waiting in queue...',
+          uploadedToServer: true,
           queue: {
             waiting: true,
             position: Math.max(1, completeData.queuePosition ?? 1),
@@ -1519,6 +1701,7 @@ export default function App() {
           setUploadStatus({
             pct: visualPct,
             label: statusData.message || defaultOptimizeLabel,
+            uploadedToServer: true,
             queue: queueInfo,
           });
         }
@@ -1539,7 +1722,7 @@ export default function App() {
       if (jobState.jobId) {
         resumedUploadJobIdRef.current = jobState.jobId;
       }
-      setUploadStatus({ pct: 100, label: 'Ready' });
+      setUploadStatus({ pct: 100, label: 'Ready', uploadedToServer: true });
       setReadySource(finalSource);
       setStudioPhase('ready');
     } catch (err) {
@@ -1552,7 +1735,12 @@ export default function App() {
         setUploadStatus(null);
         return;
       }
-      if (jobState.uploadId || jobState.jobId) {
+      const preserveOnServer = shouldPreserveUploadOnPageLeave({
+        isSignedIn: Boolean(authUserRef.current || authTokenRef.current),
+        uploadedToServer: Boolean(jobState.uploadedToServer),
+        jobId: jobState.jobId,
+      });
+      if (!preserveOnServer && (jobState.uploadId || jobState.jobId)) {
         notifyServerCancel({ uploadId: jobState.uploadId, jobId: jobState.jobId }, false);
       }
       setSourceError(err instanceof Error ? err.message : 'Failed to upload video.');
@@ -1600,15 +1788,20 @@ export default function App() {
 
   // Auth gate helpers (Full-screen cardless register/login before upload or YouTube capture)
   const handleSignOut = useCallback(() => {
+    clearResumePollTimer();
+    resumedUploadJobIdRef.current = null;
+    resumedExportJobIdRef.current = null;
     if (authToken) {
       void fetch('/api/auth/logout', {
         method: 'POST',
         headers: { Authorization: `Bearer ${authToken}` },
       }).catch(() => {});
     }
+    authUserRef.current = null;
+    authTokenRef.current = null;
     setAuthUser(null);
     setAuthToken(null);
-  }, [authToken]);
+  }, [authToken, clearResumePollTimer]);
 
   const handleRequireAuthForAction = useCallback(
     (action: PendingAuthAction): boolean => {
@@ -2064,6 +2257,8 @@ export default function App() {
 
   const handleAuthSuccess = useCallback(
     (user: AuthUser, token: string) => {
+      authUserRef.current = user;
+      authTokenRef.current = token;
       setAuthUser(user);
       setAuthToken(token);
       const pending = pendingAuthAction;
@@ -2071,6 +2266,7 @@ export default function App() {
 
       if (!pending) {
         setStudioPhase(authReturnPhase);
+        void checkAndResumePendingJobs(token);
         return;
       }
 
@@ -2094,6 +2290,7 @@ export default function App() {
     [
       pendingAuthAction,
       authReturnPhase,
+      checkAndResumePendingJobs,
       handleClipYouTube,
       handleStartAutoClipBatch,
       refreshMyClips,
@@ -3326,17 +3523,19 @@ export default function App() {
       acknowledgeBackgroundJob(resumedExportJobIdRef.current);
       resumedExportJobIdRef.current = null;
     }
+    const handoffId = `h-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const controller = new AbortController();
-    const jobState: ActiveServerJobRef = { controller };
+    const jobState: ActiveServerJobRef = { controller, handoffId };
     activeExportRef.current = jobState;
 
-    // Save a server-export handoff recipe so if a signed-in user closes the page during
-    // browser frame rendering, sendBeacon hands the export straight to /api/export-server!
+    // Save a compact server-export handoff recipe (< 12KB) so if a signed-in user closes the page or
+    // switches apps on mobile during browser rendering, sendBeacon / keepalive hands off cleanly to /api/export-server!
     const audioVideoClipsForRecipe = timelineClips.filter((c) => !isOutroClip(c));
     const outroDurForRecipe = timelineClips
       .filter((c) => isOutroClip(c))
       .reduce((sum, c) => sum + Math.max(0.5, c.sourceEnd - c.sourceStart), 0);
     activeExportRecipeRef.current = {
+      handoffId,
       videoId: source.id,
       videoTitle: source.title,
       youtubeId: source.youtubeId,
@@ -3361,9 +3560,10 @@ export default function App() {
       platform: exportSettings.platform,
       quality: exportSettings.quality,
       format: exportSettings.format,
+      fitMode: exportSettings.fitMode,
       fps: exportSettings.fps,
       burnSubtitles: exportSettings.burnSubtitles,
-      segments,
+      segments: compactSegmentsForHandoff(segments),
       textColor: overrides.textColorOverride ?? activeStyle.textColor,
       highlightColor: overrides.highlightColorOverride ?? activeStyle.highlightColor,
       bgColor: overrides.bgColorOverride ?? activeStyle.bgColor,
@@ -3418,10 +3618,11 @@ export default function App() {
         return { url: objectUrl, filename, audioStatus };
       });
     } catch (err) {
-      if (controller.signal.aborted || isAbortError(err)) {
+      if (controller.signal.aborted || isAbortError(err) || jobState.handoffSent) {
         setExportError(null);
       } else {
-        if (jobState.uploadId || jobState.jobId) {
+        const isSignedIn = Boolean(authUserRef.current || authTokenRef.current);
+        if (!(isSignedIn && jobState.jobId) && (jobState.uploadId || jobState.jobId)) {
           notifyServerCancel({ uploadId: jobState.uploadId, jobId: jobState.jobId }, false);
         }
         setExportError(err instanceof Error ? err.message : 'Export failed.');
@@ -3807,78 +4008,84 @@ export default function App() {
   // Dedicated Favorite YouTube Creators Library (New Video Alerts & Unattended Auto-Clipper)
   if (studioPhase === 'library') {
     return (
-      <CreatorLibraryScreen
-        authUser={authUser}
-        creators={libraryCreators}
-        videos={libraryVideos}
-        notifications={libraryNotifications}
-        loading={libraryLoading}
-        refreshing={libraryRefreshing}
-        addingCreator={libraryAdding}
-        error={libraryError}
-        onBack={() =>
-          setStudioPhase(
-            libraryReturnPhase === 'studio' && source
-              ? 'studio'
-              : libraryReturnPhase === 'my-clips'
-                ? 'my-clips'
-                : libraryReturnPhase === 'landing'
-                  ? 'landing'
-                  : 'home'
-          )
-        }
-        onOpenMyClips={() => handleOpenMyClips('home')}
-        onOpenAuth={() => {
-          setPendingAuthAction({ kind: 'library' });
-          setAuthMode('login');
-          setAuthReturnPhase('home');
-          setStudioPhase('auth');
-        }}
-        onRefresh={handleCheckNewCreatorVideos}
-        onAddCreator={handleAddCreatorToLibrary}
-        onUpdateCreator={handleUpdateCreatorSettings}
-        onRemoveCreator={handleRemoveCreator}
-        onMarkNotificationsRead={handleMarkLibraryNotificationsRead}
-        onTakeClipFromVideo={(video) => {
-          handleClipYouTube(video.url, 0, 60);
-        }}
-        onStartAutoClipFromVideo={(req) => handleStartAutoClipBatch(req)}
-      />
+      <>
+        <CreatorLibraryScreen
+          authUser={authUser}
+          creators={libraryCreators}
+          videos={libraryVideos}
+          notifications={libraryNotifications}
+          loading={libraryLoading}
+          refreshing={libraryRefreshing}
+          addingCreator={libraryAdding}
+          error={libraryError}
+          onBack={() =>
+            setStudioPhase(
+              libraryReturnPhase === 'studio' && source
+                ? 'studio'
+                : libraryReturnPhase === 'my-clips'
+                  ? 'my-clips'
+                  : libraryReturnPhase === 'landing'
+                    ? 'landing'
+                    : 'home'
+            )
+          }
+          onOpenMyClips={() => handleOpenMyClips('home')}
+          onOpenAuth={() => {
+            setPendingAuthAction({ kind: 'library' });
+            setAuthMode('login');
+            setAuthReturnPhase('home');
+            setStudioPhase('auth');
+          }}
+          onRefresh={handleCheckNewCreatorVideos}
+          onAddCreator={handleAddCreatorToLibrary}
+          onUpdateCreator={handleUpdateCreatorSettings}
+          onRemoveCreator={handleRemoveCreator}
+          onMarkNotificationsRead={handleMarkLibraryNotificationsRead}
+          onTakeClipFromVideo={(video) => {
+            handleClipYouTube(video.url, 0, 60);
+          }}
+          onStartAutoClipFromVideo={(req) => handleStartAutoClipBatch(req)}
+        />
+        {sharedExportModal}
+      </>
     );
   }
 
   // Dedicated "My Clips" Auto-Clipper Library & Background Batch Queue
   if (studioPhase === 'my-clips') {
     return (
-      <MyClipsPage
-        currentUser={authUser}
-        jobs={myClipsJobs}
-        clips={myClipsItems}
-        loading={myClipsLoading}
-        onRefresh={() => void refreshMyClips()}
-        onStartBatch={(req) => handleStartAutoClipBatch(req)}
-        onCancelJob={handleCancelAutoClipJob}
-        onRetryJob={handleRetryAutoClipJob}
-        onDeleteJob={handleDeleteAutoClipJob}
-        onDeleteClip={handleDeleteAutoClip}
-        onSyncClipAudio={handleSyncAutoClipAudio}
-        onSyncAllJobAudio={handleSyncAllJobAudio}
-        onEditClipInStudio={handleOpenAutoClipInStudio}
-        onBackHome={() =>
-          setStudioPhase(
-            myClipsReturnPhase === 'studio' && source ? 'studio' : myClipsReturnPhase === 'landing' ? 'landing' : 'home'
-          )
-        }
-        onOpenStudio={() => setStudioPhase(source ? 'studio' : 'landing')}
-        onOpenLibrary={() => handleOpenLibrary('my-clips')}
-        libraryUnreadCount={libraryUnreadCount}
-        onOpenAuth={() => {
-          setPendingAuthAction({ kind: 'my-clips' });
-          setAuthMode('login');
-          setAuthReturnPhase('home');
-          setStudioPhase('auth');
-        }}
-      />
+      <>
+        <MyClipsPage
+          currentUser={authUser}
+          jobs={myClipsJobs}
+          clips={myClipsItems}
+          loading={myClipsLoading}
+          onRefresh={() => void refreshMyClips()}
+          onStartBatch={(req) => handleStartAutoClipBatch(req)}
+          onCancelJob={handleCancelAutoClipJob}
+          onRetryJob={handleRetryAutoClipJob}
+          onDeleteJob={handleDeleteAutoClipJob}
+          onDeleteClip={handleDeleteAutoClip}
+          onSyncClipAudio={handleSyncAutoClipAudio}
+          onSyncAllJobAudio={handleSyncAllJobAudio}
+          onEditClipInStudio={handleOpenAutoClipInStudio}
+          onBackHome={() =>
+            setStudioPhase(
+              myClipsReturnPhase === 'studio' && source ? 'studio' : myClipsReturnPhase === 'landing' ? 'landing' : 'home'
+            )
+          }
+          onOpenStudio={() => setStudioPhase(source ? 'studio' : 'landing')}
+          onOpenLibrary={() => handleOpenLibrary('my-clips')}
+          libraryUnreadCount={libraryUnreadCount}
+          onOpenAuth={() => {
+            setPendingAuthAction({ kind: 'my-clips' });
+            setAuthMode('login');
+            setAuthReturnPhase('home');
+            setStudioPhase('auth');
+          }}
+        />
+        {sharedExportModal}
+      </>
     );
   }
 
@@ -3924,26 +4131,32 @@ export default function App() {
   // Phase 1b: Cloud YouTube Clip Selector before ClipStudio
   if (studioPhase === 'yt-capture' && ytCaptureTarget) {
     return (
-      <YouTubeCaptureScreen
-        target={ytCaptureTarget}
-        authToken={authToken}
-        onCancel={handleResetUpload}
-        onVpsClipReady={(loadedSource, recordedFrame) => {
-          const mappedPlatform =
-            recordedFrame === '16:9'
-              ? 'youtube-landscape'
-              : recordedFrame === '4:5'
-              ? 'instagram-post'
-              : recordedFrame === '1:1'
-              ? 'instagram-square'
-              : 'tiktok';
-          setExportSettings((prev) => ({ ...prev, platform: mappedPlatform }));
-          setReadySource(loadedSource);
-          setYtCaptureTarget(null);
-          activateSource(loadedSource);
-          setStudioPhase('studio');
-        }}
-      />
+      <>
+        <YouTubeCaptureScreen
+          target={ytCaptureTarget}
+          authToken={authToken}
+          onCancel={handleResetUpload}
+          onVpsClipReady={(loadedSource, recordedFrame, ytJobId) => {
+            if (ytJobId) {
+              acknowledgeBackgroundJob(`ytclip-${ytJobId}`);
+            }
+            const mappedPlatform =
+              recordedFrame === '16:9'
+                ? 'youtube-landscape'
+                : recordedFrame === '4:5'
+                ? 'instagram-post'
+                : recordedFrame === '1:1'
+                ? 'instagram-square'
+                : 'tiktok';
+            setExportSettings((prev) => ({ ...prev, platform: mappedPlatform }));
+            setReadySource(loadedSource);
+            setYtCaptureTarget(null);
+            activateSource(loadedSource);
+            setStudioPhase('studio');
+          }}
+        />
+        {sharedExportModal}
+      </>
     );
   }
 

@@ -5422,6 +5422,22 @@ async function startServer() {
     }
     const job = uploadJobs.get(jobId);
     if (!job) {
+      const authUser = userStore.verifySession(extractBearerToken(req));
+      const bgJob = authUser ? backgroundJobStore.getJobForUser(jobId, authUser.id) : null;
+      if (bgJob && bgJob.kind === 'upload') {
+        res.json({
+          jobId: bgJob.id,
+          status: bgJob.status,
+          progressPct: bgJob.progressPct,
+          message: bgJob.message,
+          queueWaiting: false,
+          queuePosition: 1,
+          queueTotal: 1,
+          ...(bgJob.uploadSource ? { source: bgJob.uploadSource } : {}),
+          ...(bgJob.error ? { error: bgJob.error } : {}),
+        });
+        return;
+      }
       res.status(404).json({ error: 'Upload processing job expired or not found.' });
       return;
     }
@@ -7462,6 +7478,23 @@ async function startServer() {
     }
     const job = exportJobs.get(jobId);
     if (!job) {
+      const authUser = userStore.verifySession(extractBearerToken(req));
+      const bgJob = authUser ? backgroundJobStore.getJobForUser(jobId, authUser.id) : null;
+      if (bgJob && bgJob.kind === 'export') {
+        res.json({
+          jobId: bgJob.id,
+          status: bgJob.status,
+          progressPct: bgJob.progressPct,
+          message: bgJob.message,
+          queueWaiting: false,
+          queuePosition: 1,
+          queueTotal: 1,
+          ...(bgJob.exportResult?.filename ? { filename: bgJob.exportResult.filename } : {}),
+          ...(bgJob.exportResult?.audioStatus ? { audioStatus: bgJob.exportResult.audioStatus } : {}),
+          ...(bgJob.error ? { error: bgJob.error } : {}),
+        });
+        return;
+      }
       res.status(404).json({ error: 'Export job expired or not found.' });
       return;
     }
@@ -7534,6 +7567,8 @@ async function startServer() {
     fs.createReadStream(resolvedOutPath).pipe(res);
   });
 
+  const recentExportHandoffs = new Map<string, { jobId: string; createdAt: number }>();
+
   // Server-side direct FFmpeg trim + crop + ASS subtitle burn-in export (reliable fallback & page-leave handoff)
   app.post(
     '/api/export-server',
@@ -7557,6 +7592,7 @@ async function startServer() {
       const assPath = path.join(EXPORT_DIR, `subs-${stamp}.ass`);
 
       const {
+        handoffId: rawHandoffId,
         videoId,
         videoTitle,
         authToken: bodyAuthToken,
@@ -7581,6 +7617,7 @@ async function startServer() {
         bgOpacity = 0.6,
         positionOffsetY = 78,
       } = parsedBody as {
+        handoffId?: string;
         videoId: string;
         videoTitle?: string;
         authToken?: string;
@@ -7613,6 +7650,32 @@ async function startServer() {
       if (isHandoff && !srvAuthUser) {
         res.status(401).json({ error: 'Authentication required for background export handoff.' });
         return;
+      }
+
+      // Deduplicate rapid pagehide + visibilitychange handoff beacons for the same export attempt
+      const cleanHandoffKey =
+        isHandoff && srvAuthUser && typeof rawHandoffId === 'string' && rawHandoffId.trim()
+          ? `${srvAuthUser.id}:${rawHandoffId.trim().slice(0, 64)}`
+          : null;
+      if (cleanHandoffKey) {
+        const nowTs = Date.now();
+        for (const [k, v] of recentExportHandoffs.entries()) {
+          if (nowTs - v.createdAt > 5 * 60 * 1000) recentExportHandoffs.delete(k);
+        }
+        const existing = recentExportHandoffs.get(cleanHandoffKey);
+        if (existing) {
+          const existingJob = exportJobs.get(existing.jobId) ?? backgroundJobStore.getJobForUser(existing.jobId, srvAuthUser!.id);
+          if (existingJob && existingJob.status !== 'canceled' && existingJob.status !== 'error') {
+            res.json({
+              jobId: existing.jobId,
+              status: existingJob.status,
+              progressPct: existingJob.progressPct,
+              message: existingJob.message,
+              deduplicated: true,
+            });
+            return;
+          }
+        }
       }
 
       const mediaPath = resolveMediaPath(videoId);
@@ -7981,6 +8044,9 @@ ${lines}
         cleanupPaths: [assPath, outPath],
       };
       exportJobs.set(jobId, job);
+      if (cleanHandoffKey) {
+        recentExportHandoffs.set(cleanHandoffKey, { jobId, createdAt: now });
+      }
       if (srvAuthUser) {
         backgroundJobStore.upsertJob({
           id: jobId,
@@ -10754,9 +10820,27 @@ ${lines}
   });
 
   app.get('/api/youtube/vps-clip/:jobId', (req, res) => {
-    const jobId = String(req.params.jobId || '').trim();
+    const rawParam = String(req.params.jobId || '').trim();
+    const jobId = rawParam.replace(/^ytclip-/, '');
     const job = vpsManualClipJobs.get(jobId);
     if (!job) {
+      const authUser = userStore.verifySession(extractBearerToken(req));
+      const bgId = `ytclip-${jobId}`;
+      const bgJob = authUser ? backgroundJobStore.getJobForUser(bgId, authUser.id) : null;
+      if (bgJob && bgJob.kind === 'upload') {
+        res.json({
+          id: jobId,
+          status: bgJob.status,
+          progressPct: bgJob.progressPct,
+          message: bgJob.message,
+          queueWaiting: false,
+          queuePosition: 1,
+          queueTotal: 1,
+          source: bgJob.uploadSource,
+          error: bgJob.error,
+        });
+        return;
+      }
       res.status(404).json({ error: 'Clip job not found.' });
       return;
     }
@@ -10770,14 +10854,17 @@ ${lines}
       status: job.status,
       progressPct: job.progressPct,
       message: liveMessage,
-      queuePosition: qPos,
+      queueWaiting: job.status === 'queued' && Boolean(qPos?.waiting),
+      queuePosition: qPos?.position ?? (job.status === 'queued' ? 2 : 1),
+      queueTotal: qPos?.total ?? Math.max(1, manualClipQueue.totalCount),
       source: job.source,
       error: job.error,
     });
   });
 
   app.post('/api/youtube/vps-clip/:jobId/cancel', (req, res) => {
-    const jobId = String(req.params.jobId || '').trim();
+    const rawParam = String(req.params.jobId || '').trim();
+    const jobId = rawParam.replace(/^ytclip-/, '');
     manualClipQueue.cancel(jobId);
     const ctrl = vpsManualClipControllers.get(jobId);
     if (ctrl) {
@@ -10792,6 +10879,7 @@ ${lines}
         updatedAt: Date.now(),
       });
     }
+    backgroundJobStore.markCanceled(`ytclip-${jobId}`, 'Cancelled by user.');
     res.json({ ok: true });
   });
 
