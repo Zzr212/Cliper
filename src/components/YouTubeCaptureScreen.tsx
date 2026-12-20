@@ -148,6 +148,7 @@ export interface RecordedClipAudioMeta {
 
 interface YouTubeCaptureScreenProps {
   target: YouTubeCaptureTarget;
+  authToken?: string | null;
   onCancel: () => void;
   onVpsClipReady: (source: VideoSource, frameMode: CaptureFrameMode) => void;
 }
@@ -164,6 +165,7 @@ const SEGMENT_CHIP_COLORS = [
 
 export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
   target,
+  authToken,
   onCancel,
   onVpsClipReady,
 }) => {
@@ -531,7 +533,10 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
     try {
       const startRes = await fetch('/api/youtube/vps-clip', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         body: JSON.stringify({
           url: target.url || `https://www.youtube.com/watch?v=${target.videoId}`,
           videoId: target.videoId,
@@ -625,7 +630,7 @@ export const YouTubeCaptureScreen: React.FC<YouTubeCaptureScreenProps> = ({
       setStatus('idle');
       setCaptureError(err instanceof Error ? err.message : 'Could not start clip capture.');
     }
-  }, [status, target.url, target.videoId, target.title, resolvedTitle, frameMode, fitMode, normalizedSegments, onVpsClipReady]);
+  }, [status, target.url, target.videoId, target.title, resolvedTitle, frameMode, fitMode, normalizedSegments, onVpsClipReady, authToken]);
 
   return (
     <div

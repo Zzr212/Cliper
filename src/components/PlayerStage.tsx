@@ -44,6 +44,13 @@ import {
   type NormalizedCropRect,
 } from '../utils/blurBackdrop';
 import { PLATFORM_SPECS } from '../utils/captionTiming';
+import {
+  computeClipFadeOpacity,
+  computeKenBurnsTransform,
+  getLetterboxBarPct,
+  resolveEffectiveCaptionPosition,
+  resolveEffectiveClipEdit,
+} from '../utils/clipScopeUtils';
 import { nextPlayerHeightMode } from '../utils/localCaptions';
 import { drawOutroFrameOnCanvas } from '../utils/outroRenderer';
 import {
@@ -420,8 +427,10 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   } | null>(null);
   const lastTapRef = useRef<number>(0);
 
+  const baseVideoEditRef = useRef(videoEdit);
+  baseVideoEditRef.current = videoEdit;
+
   const videoEditRef = useRef(videoEdit);
-  videoEditRef.current = videoEdit;
 
   const clipsRef = useRef(timelineClips);
   clipsRef.current = timelineClips;
@@ -746,6 +755,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const activeClip = activeMapping?.clip ?? timelineClips[0];
   const activeIsOutro = isOutroClip(activeClip);
 
+  const effectiveVideoEdit = useMemo(
+    () => resolveEffectiveClipEdit(videoEdit, activeClip),
+    [videoEdit, activeClip]
+  );
+  videoEditRef.current = effectiveVideoEdit;
+
+  const effectiveCaptionPosition = useMemo(
+    () => resolveEffectiveCaptionPosition(position, activeClip),
+    [position, activeClip]
+  );
+
   const platformSpec = PLATFORM_SPECS.find((p) => p.id === platform) ?? PLATFORM_SPECS[0];
   const targetRatio = platformSpec.ratioNum / platformSpec.ratioDen;
 
@@ -789,10 +809,13 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   useEffect(() => {
     const v = videoRef.current;
     if (!activeClipId) return;
-    const combinedSpeed = Math.max(0.25, Math.min(4, activeClipSpeed * (videoEdit.speed || 1)));
+    const combinedSpeed = Math.max(
+      0.25,
+      Math.min(4, activeClipSpeed * (effectiveVideoEdit.speed || 1))
+    );
     const combinedVol = Math.max(
       0,
-      Math.min(1, (activeClipVolume / 100) * ((videoEdit.volume ?? 100) / 100))
+      Math.min(1, (activeClipVolume / 100) * ((effectiveVideoEdit.volume ?? 100) / 100))
     );
     const shouldMute = isMuted || activeClipMuted;
     if (v) {
@@ -806,7 +829,9 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         v.muted = shouldMute;
       }
     }
-    const outroVol = isMuted ? 0 : Math.max(0, Math.min(1, (videoEdit.volume ?? 100) / 100));
+    const outroVol = isMuted
+      ? 0
+      : Math.max(0, Math.min(1, (effectiveVideoEdit.volume ?? 100) / 100));
     const audioEl = outroAudioElRef.current;
     if (audioEl && outroAudioActiveRef.current) {
       audioEl.muted = isMuted;
@@ -824,8 +849,8 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     activeClipSpeed,
     activeClipVolume,
     activeClipMuted,
-    videoEdit.speed,
-    videoEdit.volume,
+    effectiveVideoEdit.speed,
+    effectiveVideoEdit.volume,
     isMuted,
     source.id,
   ]);
@@ -958,6 +983,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         dstH: ch,
         crop: activeCropRef.current,
         extraFilter: extraFilterCss,
+        blurPx: videoEditRef.current.blurBgStrength ?? 18,
         scratchCanvas: blurScratchCanvasRef.current,
       });
     },
@@ -1090,16 +1116,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             if (outroAudioActiveRef.current) {
               stopOutroAudio();
             }
+            const segEdit = resolveEffectiveClipEdit(baseVideoEditRef.current, activeSeg);
             const targetSpeed = Math.max(
               0.25,
-              Math.min(4, (activeSeg.speed || 1) * (videoEditRef.current.speed || 1))
+              Math.min(4, (activeSeg.speed || 1) * (segEdit.speed || 1))
             );
             if (Math.abs(vid.playbackRate - targetSpeed) > 0.02) {
               vid.playbackRate = targetSpeed;
             }
             const combinedVol = Math.max(
               0,
-              Math.min(1, ((activeSeg.volume ?? 100) / 100) * ((videoEditRef.current.volume ?? 100) / 100))
+              Math.min(1, ((activeSeg.volume ?? 100) / 100) * ((segEdit.volume ?? 100) / 100))
             );
             if (Math.abs(vid.volume - combinedVol) > 0.02) {
               vid.volume = combinedVol;
@@ -1401,14 +1428,27 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       ? activeClip.filterIntensity
       : filterIntensity;
 
+  const clipLocalTime = activeMapping?.clipLocalTime ?? 0;
+  const clipDuration = activeMapping?.clipDuration ?? 1;
+  const clipProgress01 = Math.max(0, Math.min(1, clipLocalTime / Math.max(0.01, clipDuration)));
+
   const clipFxStyle = computeClipEffectStyle(
     activeClip?.effect ?? 'none',
-    activeMapping?.clipLocalTime ?? 0,
-    activeMapping?.clipDuration ?? 1
+    clipLocalTime,
+    clipDuration
   );
 
+  const kenBurns = computeKenBurnsTransform(effectiveVideoEdit.kenBurns, clipProgress01);
+  const clipFadeOpacity = computeClipFadeOpacity(
+    clipLocalTime,
+    clipDuration,
+    effectiveVideoEdit.fadeInSec,
+    effectiveVideoEdit.fadeOutSec
+  );
+  const letterboxBarPct = getLetterboxBarPct(effectiveVideoEdit.letterbox);
+
   const baseCssFilter = buildCombinedVideoCssFilter(
-    videoEdit,
+    effectiveVideoEdit,
     effectiveFilter,
     effectiveFilterIntensity
   );
@@ -1433,13 +1473,13 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   }
   const combinedCssFilter = fxFilterParts.length > 0 ? fxFilterParts.join(' ') : 'none';
 
-  const baseTransformCss = computeVideoTransformCss(videoEdit);
-  const fxScale = clipFxStyle.scale * (activeMapping?.transitionScale ?? 1);
+  const baseTransformCss = computeVideoTransformCss(effectiveVideoEdit);
+  const fxScale = clipFxStyle.scale * (activeMapping?.transitionScale ?? 1) * kenBurns.scaleMult;
   const totalTxRef = clipFxStyle.translateX + (activeMapping?.transitionTranslateX ?? 0);
   const totalTyRef = clipFxStyle.translateY + (activeMapping?.transitionTranslateY ?? 0);
   const totalRotDeg = clipFxStyle.rotationDeg + (activeMapping?.transitionRotateDeg ?? 0);
-  const fxTx = (totalTxRef / 1080) * frameSize.width;
-  const fxTy = (totalTyRef / 1080) * frameSize.height;
+  const fxTx = (totalTxRef / 1080) * frameSize.width + (kenBurns.panXPctDelta / 100) * frameSize.width;
+  const fxTy = (totalTyRef / 1080) * frameSize.height + (kenBurns.panYPctDelta / 100) * frameSize.height;
   const fxTransformParts: string[] = [];
   if (baseTransformCss !== 'none') fxTransformParts.push(baseTransformCss);
   if (Math.abs(fxTx) > 0.1 || Math.abs(fxTy) > 0.1) {
@@ -1453,7 +1493,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   }
   const videoTransformCss = fxTransformParts.length > 0 ? fxTransformParts.join(' ') : 'none';
 
-  const baseClipPathCss = computeVideoClipPathCss(videoEdit);
+  const baseClipPathCss = computeVideoClipPathCss(effectiveVideoEdit);
   const irisRadius = activeMapping?.transitionClipRadiusPct ?? 100;
   const videoClipPathCss =
     irisRadius < 99.5
@@ -1465,7 +1505,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       : Math.max(0, Math.min(1, effectiveFilterIntensity / 100));
   const totalVignette = Math.min(
     100,
-    videoEdit.vignette +
+    effectiveVideoEdit.vignette +
       Math.round((effectiveFilter.vignette ?? 0) * filterStrength) +
       clipFxStyle.vignetteBoost
   );
@@ -1476,11 +1516,20 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       ? Math.ceil(source.clipEndOffset)
       : undefined;
 
-  // Keep Blur BG canvas freshly painted whenever fitMode, frameSize, filter, or paused currentTime changes
+  // Keep Blur BG canvas freshly painted whenever fitMode, frameSize, filter, blur strength, or paused currentTime changes
   useEffect(() => {
     if (fitMode !== 'contain-blur' || activeIsOutro) return;
     paintBlurBackdrop(true, combinedCssFilter);
-  }, [fitMode, activeIsOutro, currentTime, combinedCssFilter, frameSize.width, frameSize.height, paintBlurBackdrop]);
+  }, [
+    fitMode,
+    activeIsOutro,
+    currentTime,
+    combinedCssFilter,
+    effectiveVideoEdit.blurBgStrength,
+    frameSize.width,
+    frameSize.height,
+    paintBlurBackdrop,
+  ]);
 
   // Exact fitted foreground box in Blur BG mode so WebKit never paints black <video> margins
   // and any baked-in letterbox bars are cropped cleanly out to expose the blurred video behind them
@@ -1529,9 +1578,13 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
         <div
           ref={frameElRef}
           data-testid="video-preview-stage"
-          data-zoom={videoEdit.zoom.toFixed(2)}
+          data-zoom={effectiveVideoEdit.zoom.toFixed(2)}
           data-filter={effectiveFilter.id}
           data-clip-effect={activeClip?.effect ?? 'none'}
+          data-caption-offset-y={effectiveCaptionPosition.offsetY}
+          data-caption-offset-x={effectiveCaptionPosition.offsetX ?? 50}
+          data-ken-burns={effectiveVideoEdit.kenBurns}
+          data-letterbox={effectiveVideoEdit.letterbox}
           onPointerDown={handleFramePointerDown}
           onPointerMove={handleFramePointerMove}
           onPointerUp={handleFramePointerUp}
@@ -1559,7 +1612,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
               className="relative h-full w-full overflow-hidden"
               style={{
                 clipPath: videoClipPathCss,
-                opacity: activeMapping?.transitionOpacity ?? 1,
+                opacity: (activeMapping?.transitionOpacity ?? 1) * clipFadeOpacity,
+                borderRadius:
+                  (effectiveVideoEdit.cornerRadius ?? 0) > 0
+                    ? `${Math.round(((effectiveVideoEdit.cornerRadius ?? 0) / 100) * Math.min(frameSize.width, frameSize.height) * 0.45)}px`
+                    : undefined,
               }}
             >
               {fitMode === 'contain-blur' && source.streamUrl && (
@@ -1788,6 +1845,24 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
                     background: `radial-gradient(circle, transparent 42%, rgba(0,0,0,${Math.min(0.85, (totalVignette / 100) * 0.85)}) 100%)`,
                   }}
                 />
+              )}
+
+              {/* Cinema Letterbox Bars */}
+              {!activeIsOutro && letterboxBarPct > 0 && (
+                <>
+                  <div
+                    aria-hidden="true"
+                    data-testid="cinema-letterbox-top"
+                    className="pointer-events-none absolute inset-x-0 top-0 z-[15] bg-black"
+                    style={{ height: `${letterboxBarPct}%` }}
+                  />
+                  <div
+                    aria-hidden="true"
+                    data-testid="cinema-letterbox-bottom"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 z-[15] bg-black"
+                    style={{ height: `${letterboxBarPct}%` }}
+                  />
+                </>
               )}
 
               {/* Smart Video Object & Region Blur Overlays (3 Modes: Hold-to-Detect, Lasso, Frame Zone) */}
@@ -2158,17 +2233,17 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           )}
 
           {/* Non-destructive Zoom Reset Badge */}
-          {videoEdit.zoom > 1.02 && (
+          {effectiveVideoEdit.zoom > 1.02 && (
             <button
               type="button"
               data-testid="video-zoom-reset-badge"
               onClick={(e) => {
                 e.stopPropagation();
-                onChangeVideoEdit({ ...videoEdit, zoom: 1, panX: 0, panY: 0 });
+                onChangeVideoEdit({ ...effectiveVideoEdit, zoom: 1, panX: 0, panY: 0 });
               }}
               className="absolute right-2 top-2 z-30 inline-flex h-6 items-center gap-1 rounded-full bg-black/65 px-2 font-mono-tabular text-[10px] font-semibold text-white backdrop-blur-md hover:bg-black/85 cursor-pointer"
             >
-              <span>{videoEdit.zoom.toFixed(2)}×</span>
+              <span>{effectiveVideoEdit.zoom.toFixed(2)}×</span>
               <span className="text-white/60">Reset</span>
             </button>
           )}
@@ -2413,7 +2488,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
               segments={segments}
               currentTime={currentTime}
               stylePreset={activeStyle}
-              position={position}
+              position={effectiveCaptionPosition}
               overrides={overrides}
               previewWidthPx={frameSize.width}
               previewHeightPx={frameSize.height}
@@ -2586,7 +2661,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
             currentTime={currentTime}
             isPlaying={isPlaying}
             globalMuted={isMuted}
-            masterVolume={videoEdit.volume ?? 100}
+            masterVolume={effectiveVideoEdit.volume ?? 100}
           />
         ))}
     </section>

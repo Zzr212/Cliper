@@ -59,6 +59,10 @@ import {
   SUPPORT_STATUSES,
 } from './src/utils/adminStore';
 import {
+  BackgroundUserJobStore,
+  toClientJobView,
+} from './src/utils/backgroundJobStore';
+import {
   classifyYouTubeAuthState,
   isValidOAuthTokens,
   normalizeCookieInput,
@@ -374,6 +378,9 @@ const analyticsStore = new EncryptedAnalyticsStore({
   secretKey: process.env.KLIPSTUDIO_DB_KEY,
 });
 const autoClipStore = new AutoClipStore(path.join(WORK_DIR, 'autoclips-store.json'));
+const backgroundJobStore = new BackgroundUserJobStore(
+  path.join(WORK_DIR, 'background-jobs.json')
+);
 const autoClipQueue = new AsyncTaskQueue(1);
 const activeAutoClipControllers = new Map<string, AbortController>();
 const authRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
@@ -1444,6 +1451,9 @@ async function startServer() {
 
   type UploadJobRecord = {
     id: string;
+    userId?: string;
+    persistInBackground?: boolean;
+    title?: string;
     status: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
     progressPct: number;
     message: string;
@@ -1459,6 +1469,9 @@ async function startServer() {
 
   type ExportJobRecord = {
     id: string;
+    userId?: string;
+    persistInBackground?: boolean;
+    videoTitle?: string;
     status: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
     progressPct: number;
     message: string;
@@ -1536,6 +1549,7 @@ async function startServer() {
       ffmpegQueue.cancel(cleanId);
       if (uJob.uploadId) mediaFileRegistry.delete(`raw-${uJob.uploadId}`);
       for (const p of uJob.cleanupPaths) safeUnlinkQuiet(p);
+      backgroundJobStore.markCanceled(cleanId, reason);
       return true;
     }
 
@@ -1548,6 +1562,7 @@ async function startServer() {
       ffmpegQueue.cancel(cleanId);
       for (const p of eJob.cleanupPaths) safeUnlinkQuiet(p);
       safeUnlinkQuiet(eJob.outPath);
+      backgroundJobStore.markCanceled(cleanId, reason);
       return true;
     }
 
@@ -1564,8 +1579,8 @@ async function startServer() {
     return false;
   };
 
-  // Dead-client watchdog (every 5s): immediately aborts FFmpeg & frees queue slots if a browser tab
-  // closed/disconnected without sending a cancel beacon (crucial for iOS Safari / weak VPS).
+  // Dead-client watchdog (every 5s): aborts anonymous/non-persistent jobs when client drops,
+  // while allowing authenticated background upload & export jobs to finish uninterrupted!
   const CLIENT_POLL_ABANDON_MS = 22_000;
   const UPLOAD_CHUNK_IDLE_ABANDON_MS = 90_000;
   const EXPORT_POST_DOWNLOAD_TTL_MS = 60_000;
@@ -1579,6 +1594,7 @@ async function startServer() {
     }
     for (const [jid, job] of uploadJobs.entries()) {
       if (
+        !job.persistInBackground &&
         (job.status === 'queued' || job.status === 'processing') &&
         now - job.lastPollAt > CLIENT_POLL_ABANDON_MS
       ) {
@@ -1587,11 +1603,13 @@ async function startServer() {
     }
     for (const [jid, job] of exportJobs.entries()) {
       if (
+        !job.persistInBackground &&
         (job.status === 'queued' || job.status === 'processing') &&
         now - job.lastPollAt > CLIENT_POLL_ABANDON_MS
       ) {
         cancelJobById(jid, 'Export canceled because connection closed.');
       } else if (
+        !job.persistInBackground &&
         job.status === 'ready' &&
         job.downloadedAt &&
         now - job.downloadedAt > EXPORT_POST_DOWNLOAD_TTL_MS
@@ -1636,16 +1654,20 @@ async function startServer() {
     }
     for (const [jid, job] of exportJobs.entries()) {
       if (job.status !== 'queued' && job.status !== 'processing' && now - job.updatedAt > jobTtlMs) {
-        safeUnlinkQuiet(job.outPath);
+        if (!job.persistInBackground) {
+          safeUnlinkQuiet(job.outPath);
+        }
         exportJobs.delete(jid);
       }
     }
     autoClipStore.pruneExpired(now, MEDIA_DIR);
+    backgroundJobStore.pruneExpired(now, EXPORT_DIR);
+    const protectedBgFiles = backgroundJobStore.getProtectedFileNames();
     for (const dir of [MEDIA_DIR, EXPORT_DIR]) {
       try {
         for (const name of fs.readdirSync(dir)) {
-          // Auto-Clipper files follow their own 48-hour retention policy in autoClipStore
-          if (name.startsWith('autoclip-')) continue;
+          // Auto-Clipper & active/un-downloaded background upload/export files have their own retention policies
+          if (name.startsWith('autoclip-') || protectedBgFiles.has(name)) continue;
           const full = path.join(dir, name);
           try {
             const st = fs.statSync(full);
@@ -1687,6 +1709,47 @@ async function startServer() {
       res.json({ ok: true, canceledUpload, canceledJob });
     }
   );
+
+  // Authenticated background jobs list (active or completed while user was away)
+  app.get('/api/jobs/pending', (req, res) => {
+    const authUser = userStore.verifySession(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const pending = backgroundJobStore.listPendingForUser(authUser.id).map((bgJob) => {
+      const view = toClientJobView(bgJob);
+      if (bgJob.status === 'queued' || bgJob.status === 'processing') {
+        const qPos = bgJob.id.startsWith('ytclip-')
+          ? manualClipQueue.getQueuePosition(bgJob.id.replace(/^ytclip-/, ''))
+          : ffmpegQueue.getQueuePosition(bgJob.id);
+        return {
+          ...view,
+          queueWaiting: bgJob.status === 'queued' && Boolean(qPos?.waiting),
+          queuePosition: qPos?.position ?? (bgJob.status === 'queued' ? 2 : 1),
+          queueTotal: qPos?.total ?? Math.max(1, ffmpegQueue.totalCount),
+        };
+      }
+      return view;
+    });
+    res.json({ jobs: pending });
+  });
+
+  // Acknowledge / dismiss a completed or failed background job so it does not auto-open again
+  app.post('/api/jobs/:jobId/ack', (req, res) => {
+    const authUser = userStore.verifySession(extractBearerToken(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const jobId = sanitizeJobId(req.params.jobId);
+    if (!jobId) {
+      res.status(400).json({ error: 'Invalid job ID.' });
+      return;
+    }
+    const ok = backgroundJobStore.acknowledgeJob(jobId, authUser.id);
+    res.json({ ok });
+  });
 
   const parseReqCookies = (req: express.Request): Record<string, string> => {
     const raw = req.headers.cookie;
@@ -5198,6 +5261,9 @@ async function startServer() {
       const abortController = new AbortController();
       const job: UploadJobRecord = {
         id: jobId,
+        userId: uploadAuthUser?.id,
+        persistInBackground: Boolean(uploadAuthUser),
+        title: origName,
         status: ahead > 0 ? 'queued' : 'processing',
         progressPct: 86,
         message:
@@ -5212,6 +5278,20 @@ async function startServer() {
         uploadId,
       };
       uploadJobs.set(jobId, job);
+      if (uploadAuthUser) {
+        backgroundJobStore.upsertJob({
+          id: jobId,
+          userId: uploadAuthUser.id,
+          kind: 'upload',
+          status: job.status,
+          title: origName,
+          progressPct: job.progressPct,
+          message: job.message,
+          createdAt: now,
+          updatedAt: now,
+          acknowledged: false,
+        });
+      }
 
       void ffmpegQueue
         .enqueueWithId(
@@ -5226,6 +5306,13 @@ async function startServer() {
             job.progressPct = 90;
             job.message = 'Optimizing video & audio on server...';
             job.updatedAt = Date.now();
+            if (uploadAuthUser) {
+              backgroundJobStore.updateJob(jobId, {
+                status: 'processing',
+                progressPct: 90,
+                message: job.message,
+              });
+            }
             try {
               const id = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
               const source = await finalizeUploadedMedia(
@@ -5246,16 +5333,33 @@ async function startServer() {
               job.message = 'Ready';
               job.source = source;
               job.updatedAt = Date.now();
+              if (uploadAuthUser) {
+                backgroundJobStore.updateJob(jobId, {
+                  status: 'ready',
+                  progressPct: 100,
+                  message: 'Ready',
+                  completedAt: Date.now(),
+                  uploadSource: source,
+                });
+              }
             } catch (err) {
               safeUnlinkQuiet(rawPath);
               mediaFileRegistry.delete(`raw-${uploadId}`);
               if (abortController.signal.aborted || isServerAbortError(err)) {
                 job.status = 'canceled';
                 job.error = 'Upload canceled.';
+                if (uploadAuthUser) backgroundJobStore.markCanceled(jobId, job.error);
               } else {
                 job.status = 'error';
                 job.error =
                   err instanceof Error ? err.message : 'Unable to process this video format.';
+                if (uploadAuthUser) {
+                  backgroundJobStore.updateJob(jobId, {
+                    status: 'error',
+                    error: job.error,
+                    message: job.error,
+                  });
+                }
               }
               job.updatedAt = Date.now();
             }
@@ -7149,8 +7253,15 @@ async function startServer() {
         const ahead = ffmpegQueue.totalCount;
         const now = Date.now();
         const abortController = new AbortController();
+        const exportVideoTitle =
+          typeof req.query.title === 'string' && req.query.title.trim()
+            ? req.query.title.trim().slice(0, 120)
+            : downloadName;
         const job: ExportJobRecord = {
           id: jobId,
+          userId: exportAuthUser?.id,
+          persistInBackground: Boolean(exportAuthUser),
+          videoTitle: exportVideoTitle,
           status: ahead > 0 ? 'queued' : 'processing',
           progressPct: 84,
           message:
@@ -7164,6 +7275,20 @@ async function startServer() {
           cleanupPaths: [inPath, outPath],
         };
         exportJobs.set(jobId, job);
+        if (exportAuthUser) {
+          backgroundJobStore.upsertJob({
+            id: jobId,
+            userId: exportAuthUser.id,
+            kind: 'export',
+            status: job.status,
+            title: exportVideoTitle,
+            progressPct: job.progressPct,
+            message: job.message,
+            createdAt: now,
+            updatedAt: now,
+            acknowledged: false,
+          });
+        }
 
         void ffmpegQueue
           .enqueueWithId(
@@ -7178,6 +7303,13 @@ async function startServer() {
               job.progressPct = 88;
               job.message = `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`;
               job.updatedAt = Date.now();
+              if (exportAuthUser) {
+                backgroundJobStore.updateJob(jobId, {
+                  status: 'processing',
+                  progressPct: 88,
+                  message: job.message,
+                });
+              }
               try {
                 const { audioStatus, mime } = await executeCanvasExport({
                   inPath,
@@ -7195,22 +7327,56 @@ async function startServer() {
                   return;
                 }
                 job.status = 'ready';
-                job.progressPct = 98;
-                job.message = 'Downloading rendered video...';
+                job.progressPct = 100;
+                job.message = 'Your video is ready to download!';
                 job.outPath = outPath;
                 job.mimeType = mime;
                 job.filename = downloadName;
                 job.audioStatus = audioStatus;
                 job.updatedAt = Date.now();
+                if (exportAuthUser) {
+                  let sizeBytes: number | undefined;
+                  try {
+                    sizeBytes = fs.statSync(outPath).size;
+                  } catch {
+                    // Ignore stat race
+                  }
+                  backgroundJobStore.updateJob(jobId, {
+                    status: 'ready',
+                    progressPct: 100,
+                    message: 'Your video is ready to download!',
+                    completedAt: Date.now(),
+                    exportResult: {
+                      jobId,
+                      filename: downloadName,
+                      mimeType: mime,
+                      outPath,
+                      audioStatus,
+                      format: safeExt,
+                      quality,
+                      platform,
+                      videoTitle: exportVideoTitle,
+                      sizeBytes,
+                    },
+                  });
+                }
               } catch (err) {
                 safeUnlinkQuiet(inPath);
                 safeUnlinkQuiet(outPath);
                 if (abortController.signal.aborted || isServerAbortError(err)) {
                   job.status = 'canceled';
                   job.error = 'Export canceled.';
+                  if (exportAuthUser) backgroundJobStore.markCanceled(jobId, job.error);
                 } else {
                   job.status = 'error';
                   job.error = extractCleanErrorMessage(err);
+                  if (exportAuthUser) {
+                    backgroundJobStore.updateJob(jobId, {
+                      status: 'error',
+                      error: job.error,
+                      message: job.error,
+                    });
+                  }
                 }
                 job.updatedAt = Date.now();
               }
@@ -7321,13 +7487,33 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid export job ID.' });
       return;
     }
-    const job = exportJobs.get(jobId);
-    if (!job || job.status !== 'ready' || !job.outPath) {
+    const memJob = exportJobs.get(jobId);
+    const bgJob = backgroundJobStore.getJob(jobId);
+    const ownerUserId = memJob?.userId ?? bgJob?.userId;
+    if (ownerUserId) {
+      const reqAuth = userStore.verifySession(extractBearerToken(req));
+      if (!reqAuth || reqAuth.id !== ownerUserId) {
+        res.status(403).json({ error: 'Sign in with the account that created this export to download it.' });
+        return;
+      }
+    }
+
+    const outPathCandidate =
+      memJob?.status === 'ready' && memJob.outPath
+        ? memJob.outPath
+        : bgJob?.status === 'ready' && bgJob.exportResult?.outPath
+          ? bgJob.exportResult.outPath
+          : null;
+    const mimeType = memJob?.mimeType ?? bgJob?.exportResult?.mimeType ?? 'video/mp4';
+    const filename = memJob?.filename ?? bgJob?.exportResult?.filename ?? 'klipstudio-export.mp4';
+    const audioStatus = memJob?.audioStatus ?? bgJob?.exportResult?.audioStatus ?? 'included';
+
+    if (!outPathCandidate) {
       res.status(404).json({ error: 'Exported video is not ready or has expired.' });
       return;
     }
     const resolvedExportDir = path.resolve(EXPORT_DIR);
-    const resolvedOutPath = path.resolve(job.outPath);
+    const resolvedOutPath = path.resolve(outPathCandidate);
     if (
       !resolvedOutPath.startsWith(resolvedExportDir + path.sep) ||
       !fs.existsSync(resolvedOutPath)
@@ -7337,92 +7523,120 @@ async function startServer() {
     }
 
     const stat = fs.statSync(resolvedOutPath);
-    res.setHeader('Content-Type', job.mimeType || 'video/mp4');
+    res.setHeader('Content-Type', mimeType);
     res.setHeader('Content-Length', stat.size);
-    res.setHeader('X-Export-Audio-Status', job.audioStatus || 'included');
+    res.setHeader('X-Export-Audio-Status', audioStatus);
     res.setHeader('Access-Control-Expose-Headers', 'X-Export-Audio-Status');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${job.filename || 'klipstudio-export.mp4'}"`
-    );
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.on('finish', () => {
-      job.downloadedAt = Date.now();
+      if (memJob) memJob.downloadedAt = Date.now();
     });
     fs.createReadStream(resolvedOutPath).pipe(res);
   });
 
-  // Server-side direct FFmpeg trim + crop + ASS subtitle burn-in export (reliable fallback)
-  app.post('/api/export-server', async (req, res) => {
-    const isAsync = req.query.async === '1' || req.body?.async === true;
-    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const assPath = path.join(EXPORT_DIR, `subs-${stamp}.ass`);
+  // Server-side direct FFmpeg trim + crop + ASS subtitle burn-in export (reliable fallback & page-leave handoff)
+  app.post(
+    '/api/export-server',
+    express.text({ type: 'text/plain', limit: '4mb' }),
+    async (req, res) => {
+      let parsedBody: Record<string, unknown> = {};
+      if (typeof req.body === 'string' && req.body.trim()) {
+        try {
+          parsedBody = JSON.parse(req.body) as Record<string, unknown>;
+        } catch {
+          res.status(400).json({ error: 'Invalid export request payload.' });
+          return;
+        }
+      } else if (req.body && typeof req.body === 'object') {
+        parsedBody = req.body as Record<string, unknown>;
+      }
 
-    const {
-      videoId,
-      youtubeId,
-      clipStartOffset = 0,
-      startTime,
-      endTime,
-      timelineClips,
-      audioTracks: rawAudioTracks,
-      outroSoundDurationSec = 0,
-      masterSpeed = 1,
-      masterVolume = 100,
-      platform = 'tiktok',
-      quality = '1080p',
-      format = 'mp4',
-      fps = 30,
-      burnSubtitles = true,
-      segments = [],
-      textColor = '#FFFFFF',
-      highlightColor = '#FFE600',
-      bgColor = '#000000',
-      bgOpacity = 0.6,
-      positionOffsetY = 78,
-    } = req.body as {
-      videoId: string;
-      youtubeId?: string;
-      clipStartOffset?: number;
-      startTime: number;
-      endTime: number;
-      timelineClips?: ExportAudioClipSpec[];
-      audioTracks?: ExportAudioTrackSpec[];
-      outroSoundDurationSec?: number;
-      masterSpeed?: number;
-      masterVolume?: number;
-      platform: ExportPlatform;
-      quality: ExportQuality;
-      format: ExportFormat;
-      fps: 30 | 60;
-      burnSubtitles: boolean;
-      segments: CaptionSegment[];
-      textColor?: string;
-      highlightColor?: string;
-      bgColor?: string;
-      bgOpacity?: number;
-      positionOffsetY?: number;
-    };
+      const isHandoff = req.query.handoff === '1' || parsedBody.handoff === true;
+      const isAsync = isHandoff || req.query.async === '1' || parsedBody.async === true;
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const assPath = path.join(EXPORT_DIR, `subs-${stamp}.ass`);
 
-    const mediaPath = resolveMediaPath(videoId);
-    if (!mediaPath) {
-      res.status(400).json({
-        error: 'Source video file is not available on the server for direct export.',
-      });
-      return;
-    }
+      const {
+        videoId,
+        videoTitle,
+        authToken: bodyAuthToken,
+        youtubeId,
+        clipStartOffset = 0,
+        startTime,
+        endTime,
+        timelineClips,
+        audioTracks: rawAudioTracks,
+        outroSoundDurationSec = 0,
+        masterSpeed = 1,
+        masterVolume = 100,
+        platform = 'tiktok',
+        quality = '1080p',
+        format = 'mp4',
+        fps = 30,
+        burnSubtitles = true,
+        segments = [],
+        textColor = '#FFFFFF',
+        highlightColor = '#FFE600',
+        bgColor = '#000000',
+        bgOpacity = 0.6,
+        positionOffsetY = 78,
+      } = parsedBody as {
+        videoId: string;
+        videoTitle?: string;
+        authToken?: string;
+        youtubeId?: string;
+        clipStartOffset?: number;
+        startTime: number;
+        endTime: number;
+        timelineClips?: ExportAudioClipSpec[];
+        audioTracks?: ExportAudioTrackSpec[];
+        outroSoundDurationSec?: number;
+        masterSpeed?: number;
+        masterVolume?: number;
+        platform: ExportPlatform;
+        quality: ExportQuality;
+        format: ExportFormat;
+        fps: 30 | 60;
+        burnSubtitles: boolean;
+        segments: CaptionSegment[];
+        textColor?: string;
+        highlightColor?: string;
+        bgColor?: string;
+        bgOpacity?: number;
+        positionOffsetY?: number;
+      };
 
-    const srvBearer = extractBearerToken(req);
-    const srvAuthUser = userStore.verifySession(srvBearer);
-    analyticsStore.recordEvent('export');
-    if (srvAuthUser) {
-      userStore.incrementUserStat(srvAuthUser.id, 'exports');
-    }
+      const srvBearer =
+        extractBearerToken(req) ||
+        (typeof bodyAuthToken === 'string' && bodyAuthToken.trim() ? bodyAuthToken.trim() : null);
+      const srvAuthUser = userStore.verifySession(srvBearer);
+      if (isHandoff && !srvAuthUser) {
+        res.status(401).json({ error: 'Authentication required for background export handoff.' });
+        return;
+      }
 
-    const safeQuality = sanitizeExportQuality(quality);
-    const safeExt: 'mp4' | 'webm' | 'mov' =
-      format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
-    const outPath = path.join(EXPORT_DIR, `server-${stamp}.${safeExt}`);
-    const downloadName = `klipstudio-${platform}-${safeQuality}.${safeExt}`;
+      const mediaPath = resolveMediaPath(videoId);
+      if (!mediaPath) {
+        res.status(400).json({
+          error: 'Source video file is not available on the server for direct export.',
+        });
+        return;
+      }
+
+      analyticsStore.recordEvent('export');
+      if (srvAuthUser) {
+        userStore.incrementUserStat(srvAuthUser.id, 'exports');
+      }
+
+      const safeQuality = sanitizeExportQuality(quality);
+      const safeExt: 'mp4' | 'webm' | 'mov' =
+        format === 'webm' ? 'webm' : format === 'mov' ? 'mov' : 'mp4';
+      const outPath = path.join(EXPORT_DIR, `server-${stamp}.${safeExt}`);
+      const downloadName = `klipstudio-${platform}-${safeQuality}.${safeExt}`;
+      const cleanVideoTitle =
+        typeof videoTitle === 'string' && videoTitle.trim()
+          ? videoTitle.trim().slice(0, 120)
+          : downloadName;
 
     const runDirectServerExport = async (
       signal?: AbortSignal
@@ -7751,6 +7965,9 @@ ${lines}
       const abortController = new AbortController();
       const job: ExportJobRecord = {
         id: jobId,
+        userId: srvAuthUser?.id,
+        persistInBackground: Boolean(srvAuthUser),
+        videoTitle: cleanVideoTitle,
         status: ahead > 0 ? 'queued' : 'processing',
         progressPct: 55,
         message:
@@ -7764,6 +7981,20 @@ ${lines}
         cleanupPaths: [assPath, outPath],
       };
       exportJobs.set(jobId, job);
+      if (srvAuthUser) {
+        backgroundJobStore.upsertJob({
+          id: jobId,
+          userId: srvAuthUser.id,
+          kind: 'export',
+          status: job.status,
+          title: cleanVideoTitle,
+          progressPct: job.progressPct,
+          message: job.message,
+          createdAt: now,
+          updatedAt: now,
+          acknowledged: false,
+        });
+      }
 
       void ffmpegQueue
         .enqueueWithId(
@@ -7778,6 +8009,13 @@ ${lines}
             job.progressPct = 70;
             job.message = `Rendering ${safeExt.toUpperCase()} (${safeQuality}) on server...`;
             job.updatedAt = Date.now();
+            if (srvAuthUser) {
+              backgroundJobStore.updateJob(jobId, {
+                status: 'processing',
+                progressPct: 70,
+                message: job.message,
+              });
+            }
             try {
               const { audioStatus, mime } = await runDirectServerExport(abortController.signal);
               if (abortController.signal.aborted) {
@@ -7786,22 +8024,56 @@ ${lines}
                 return;
               }
               job.status = 'ready';
-              job.progressPct = 98;
-              job.message = 'Downloading rendered video...';
+              job.progressPct = 100;
+              job.message = 'Your video is ready to download!';
               job.outPath = outPath;
               job.mimeType = mime;
               job.filename = downloadName;
               job.audioStatus = audioStatus;
               job.updatedAt = Date.now();
+              if (srvAuthUser) {
+                let sizeBytes: number | undefined;
+                try {
+                  sizeBytes = fs.statSync(outPath).size;
+                } catch {
+                  // Ignore stat race
+                }
+                backgroundJobStore.updateJob(jobId, {
+                  status: 'ready',
+                  progressPct: 100,
+                  message: 'Your video is ready to download!',
+                  completedAt: Date.now(),
+                  exportResult: {
+                    jobId,
+                    filename: downloadName,
+                    mimeType: mime,
+                    outPath,
+                    audioStatus,
+                    format: safeExt,
+                    quality: safeQuality,
+                    platform,
+                    videoTitle: cleanVideoTitle,
+                    sizeBytes,
+                  },
+                });
+              }
             } catch (err) {
               safeUnlinkQuiet(assPath);
               safeUnlinkQuiet(outPath);
               if (abortController.signal.aborted || isServerAbortError(err)) {
                 job.status = 'canceled';
                 job.error = 'Export canceled.';
+                if (srvAuthUser) backgroundJobStore.markCanceled(jobId, job.error);
               } else {
                 job.status = 'error';
                 job.error = extractCleanErrorMessage(err);
+                if (srvAuthUser) {
+                  backgroundJobStore.updateJob(jobId, {
+                    status: 'error',
+                    error: job.error,
+                    message: job.error,
+                  });
+                }
               }
               job.updatedAt = Date.now();
             }
@@ -9942,10 +10214,37 @@ ${lines}
     vpsManualClipControllers.set(jobId, controller);
     const { signal } = controller;
 
+    const bgId = `ytclip-${jobId}`;
     const patchJob = (patch: Partial<VpsManualClipJob>) => {
       const prev = vpsManualClipJobs.get(jobId);
       if (!prev) return;
-      vpsManualClipJobs.set(jobId, { ...prev, ...patch, updatedAt: Date.now() });
+      const next = { ...prev, ...patch, updatedAt: Date.now() };
+      vpsManualClipJobs.set(jobId, next);
+      if (backgroundJobStore.getJob(bgId)) {
+        if (next.status === 'cancelled') {
+          backgroundJobStore.markCanceled(bgId, next.message || 'Cancelled by user.');
+        } else if (next.status === 'failed') {
+          backgroundJobStore.updateJob(bgId, {
+            status: 'error',
+            error: next.error || next.message || 'YouTube clip capture failed.',
+            message: next.message || 'YouTube clip capture failed.',
+          });
+        } else if (next.status === 'ready' && next.source) {
+          backgroundJobStore.updateJob(bgId, {
+            status: 'ready',
+            progressPct: 100,
+            message: 'Ready',
+            completedAt: Date.now(),
+            uploadSource: next.source,
+          });
+        } else {
+          backgroundJobStore.updateJob(bgId, {
+            status: next.status === 'queued' ? 'queued' : 'processing',
+            progressPct: next.progressPct,
+            message: next.message,
+          });
+        }
+      }
     };
 
     const tempPaths: string[] = [];
@@ -10392,6 +10691,7 @@ ${lines}
         : 'YouTube Clip';
 
     const jobId = crypto.randomBytes(8).toString('hex');
+    const clipAuthUser = userStore.verifySession(extractBearerToken(req));
     const now = Date.now();
     const queuePosBefore = manualClipQueue.totalCount;
     const job: VpsManualClipJob = {
@@ -10408,6 +10708,20 @@ ${lines}
       updatedAt: now,
     };
     vpsManualClipJobs.set(jobId, job);
+    if (clipAuthUser) {
+      backgroundJobStore.upsertJob({
+        id: `ytclip-${jobId}`,
+        userId: clipAuthUser.id,
+        kind: 'upload',
+        status: 'queued',
+        title: cleanTitle,
+        progressPct: 5,
+        message: job.message,
+        createdAt: now,
+        updatedAt: now,
+        acknowledged: false,
+      });
+    }
 
     void manualClipQueue
       .enqueueWithId(

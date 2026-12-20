@@ -26,10 +26,17 @@ interface FullscreenExportModalProps {
   exporting: boolean;
   progress: ExportProgressInfo | null;
   exportError: string | null;
-  downloadResult: { url: string; filename: string; audioStatus?: 'included' | 'missing' } | null;
+  downloadResult: {
+    url: string;
+    filename: string;
+    audioStatus?: 'included' | 'missing';
+    backgroundResumed?: boolean;
+  } | null;
   onStartExport: () => Promise<void>;
   onCancelExport?: () => void;
   onDownloadSrt: () => void;
+  onDownloadResultClick?: () => Promise<void> | void;
+  backgroundSupported?: boolean;
 }
 
 const QUALITIES: { id: ExportQuality; label: string; desc: string }[] = [
@@ -63,6 +70,8 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
   onStartExport,
   onCancelExport,
   onDownloadSrt,
+  onDownloadResultClick,
+  backgroundSupported = false,
 }) => {
   if (!isOpen) return null;
 
@@ -189,8 +198,9 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
               data-testid="export-wait-disclaimer"
               className="pb-2 text-[11px] text-[#86868B]"
             >
-              This process may take some time depending on video length and server load. Please keep
-              this page open.
+              {backgroundSupported
+                ? 'You can safely leave this page — your export will finish automatically in the background and open here when you return.'
+                : 'This process may take some time depending on video length and server load. Please keep this page open.'}
             </p>
           </div>
         ) : (
@@ -218,7 +228,7 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
                   </div>
                 </div>
 
-                {!canExportVideo && (
+                {!canExportVideo && !downloadResult?.backgroundResumed && (
                   <p className="mt-4 rounded-xl border border-amber-500/25 bg-amber-500/[0.08] p-3 text-xs text-amber-800">
                     This video is in embedded preview mode. You can export .SRT captions or upload a local clip for direct MP4 export.
                   </p>
@@ -233,26 +243,30 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
                   </p>
                 )}
 
-                <button
-                  type="button"
-                  data-testid="export-primary-btn"
-                  disabled={!canExportVideo || exporting}
-                  onClick={() => void onStartExport()}
-                  className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#0071E3] px-6 text-sm font-semibold text-white shadow-lg shadow-[#0071E3]/25 transition-all hover:bg-[#0077ED] active:scale-[0.98] disabled:opacity-45 cursor-pointer"
-                >
-                  <Download className="h-4 w-4" />
-                  <span>Export Video</span>
-                </button>
+                {!(downloadResult?.backgroundResumed && !canExportVideo) && (
+                  <button
+                    type="button"
+                    data-testid="export-primary-btn"
+                    disabled={!canExportVideo || exporting}
+                    onClick={() => void onStartExport()}
+                    className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#0071E3] px-6 text-sm font-semibold text-white shadow-lg shadow-[#0071E3]/25 transition-all hover:bg-[#0077ED] active:scale-[0.98] disabled:opacity-45 cursor-pointer"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>Export Video</span>
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  disabled={!hasCaptions}
-                  onClick={onDownloadSrt}
-                  className="mt-2.5 flex h-11 w-full items-center justify-center gap-2 rounded-full border border-black/[0.1] bg-[#F5F5F7] px-4 text-xs font-semibold text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-45 cursor-pointer"
-                >
-                  <FileText className="h-4 w-4" />
-                  <span>Download .SRT captions only</span>
-                </button>
+                {!(downloadResult?.backgroundResumed && !canExportVideo && !hasCaptions) && (
+                  <button
+                    type="button"
+                    disabled={!hasCaptions}
+                    onClick={onDownloadSrt}
+                    className="mt-2.5 flex h-11 w-full items-center justify-center gap-2 rounded-full border border-black/[0.1] bg-[#F5F5F7] px-4 text-xs font-semibold text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-45 cursor-pointer"
+                  >
+                    <FileText className="h-4 w-4" />
+                    <span>Download .SRT captions only</span>
+                  </button>
+                )}
 
                 {exportError && (
                   <p role="alert" className="mt-3 text-xs font-medium text-[#DC2626]">
@@ -268,18 +282,39 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-                        <span className="truncate text-xs font-medium text-emerald-900">
-                          {downloadResult.filename}
-                        </span>
+                        <div className="min-w-0">
+                          <span className="block truncate text-xs font-semibold text-emerald-900">
+                            {downloadResult.filename}
+                          </span>
+                          {downloadResult.backgroundResumed && (
+                            <span
+                              data-testid="export-background-resumed-badge"
+                              className="block text-[10px] font-medium text-emerald-700"
+                            >
+                              Finished in background while you were away
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <a
-                        href={downloadResult.url}
-                        download={downloadResult.filename}
-                        data-testid="export-result-download-btn"
-                        className="shrink-0 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
-                      >
-                        Download
-                      </a>
+                      {onDownloadResultClick ? (
+                        <button
+                          type="button"
+                          onClick={() => void onDownloadResultClick()}
+                          data-testid="export-result-download-btn"
+                          className="shrink-0 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                        >
+                          Download
+                        </button>
+                      ) : (
+                        <a
+                          href={downloadResult.url}
+                          download={downloadResult.filename}
+                          data-testid="export-result-download-btn"
+                          className="shrink-0 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          Download
+                        </a>
+                      )}
                     </div>
                     {downloadResult.audioStatus === 'missing' && (
                       <p

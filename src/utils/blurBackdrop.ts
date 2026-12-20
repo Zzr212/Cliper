@@ -195,6 +195,7 @@ export function drawBlurredBackdropOnCanvas(params: {
   dstH: number;
   crop?: NormalizedCropRect;
   extraFilter?: string;
+  blurPx?: number;
   scratchCanvas?: HTMLCanvasElement | null;
 }): void {
   const {
@@ -206,15 +207,17 @@ export function drawBlurredBackdropOnCanvas(params: {
     dstH,
     crop = FULL_CROP,
     extraFilter = 'none',
+    blurPx = 18,
     scratchCanvas,
   } = params;
 
+  const clampedBlur = Math.max(4, Math.min(44, Math.round(blurPx)));
   const rect = computeBlurCoverDrawRect(srcW, srcH, dstW, dstH, crop, 1.14);
 
   // Downscale-upscale pass guarantees smooth blur on ALL browsers (including Safari versions that ignore ctx.filter)
   let drewViaScratch = false;
   if (scratchCanvas) {
-    const blurW = 48;
+    const blurW = clampedBlur <= 10 ? 96 : clampedBlur <= 18 ? 56 : 40;
     const blurH = Math.max(24, Math.round((dstH / Math.max(1, dstW)) * blurW));
     if (scratchCanvas.width !== blurW) scratchCanvas.width = blurW;
     if (scratchCanvas.height !== blurH) scratchCanvas.height = blurH;
@@ -228,7 +231,7 @@ export function drawBlurredBackdropOnCanvas(params: {
       ctx.save();
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      const filterStr = `blur(18px) brightness(0.9) saturate(1.25)${
+      const filterStr = `blur(${clampedBlur}px) brightness(0.9) saturate(1.25)${
         extraFilter && extraFilter !== 'none' ? ` ${extraFilter}` : ''
       }`;
       try {
@@ -249,7 +252,7 @@ export function drawBlurredBackdropOnCanvas(params: {
     ctx.save();
     ctx.imageSmoothingEnabled = true;
     try {
-      ctx.filter = `blur(24px) brightness(0.9) saturate(1.25)${
+      ctx.filter = `blur(${Math.min(48, Math.round(clampedBlur * 1.3))}px) brightness(0.9) saturate(1.25)${
         extraFilter && extraFilter !== 'none' ? ` ${extraFilter}` : ''
       }`;
     } catch {

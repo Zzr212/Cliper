@@ -314,11 +314,15 @@ export function splitClipAtTimelineTime(
   const leftClip: VideoTimelineClip = {
     ...clip,
     sourceEnd: splitPoint,
+    ...(clip.captionPosition ? { captionPosition: { ...clip.captionPosition } } : {}),
+    ...(clip.edit ? { edit: { ...clip.edit } } : {}),
   };
   const rightClip: VideoTimelineClip = {
     ...clip,
     id: newClipId,
     sourceStart: splitPoint,
+    ...(clip.captionPosition ? { captionPosition: { ...clip.captionPosition } } : {}),
+    ...(clip.edit ? { edit: { ...clip.edit } } : {}),
   };
 
   const next = [...clips];
@@ -356,6 +360,8 @@ export function duplicateTimelineClip(
   const copy: VideoTimelineClip = {
     ...clips[idx],
     id: duplicatedId,
+    ...(clips[idx].captionPosition ? { captionPosition: { ...clips[idx].captionPosition } } : {}),
+    ...(clips[idx].edit ? { edit: { ...clips[idx].edit } } : {}),
   };
   const next = [...clips];
   next.splice(idx + 1, 0, copy);

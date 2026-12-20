@@ -39,6 +39,8 @@ export interface TimeRange {
 
 export type PlayerHeightMode = 'default' | 'expanded70' | 'full100';
 
+export type KenBurnsMode = 'none' | 'zoom-in' | 'zoom-out' | 'pan-left' | 'pan-right';
+
 export interface VideoEditSettings {
   zoom: number; // 1.0 to 3.0 (non-destructive frame zoom)
   panX: number; // -50 to 50 (% offset when zoomed)
@@ -51,13 +53,23 @@ export interface VideoEditSettings {
   straighten: number; // -45 to 45 deg
   flipH: boolean;
   flipV: boolean;
-  speed: number; // 0.5 to 2.0
+  speed: number; // 0.25 to 3.0
   brightness: number; // 50 to 150 (%)
   contrast: number; // 50 to 150 (%)
   saturation: number; // 0 to 200 (%)
   warmth: number; // -50 to 50
   vignette: number; // 0 to 100 (%)
-  volume: number; // 0 to 100 (%)
+  volume: number; // 0 to 150 (%)
+  exposure?: number; // -50 to 50
+  hue?: number; // -180 to 180 deg
+  fade?: number; // 0 to 60 (cinematic matte fade)
+  sharpen?: number; // 0 to 100 (clarity boost)
+  cornerRadius?: number; // 0 to 40 px
+  fadeInSec?: number; // 0 to 3s video fade-in
+  fadeOutSec?: number; // 0 to 3s video fade-out
+  kenBurns?: KenBurnsMode; // smooth camera motion
+  letterbox?: 0 | 1 | 2; // 0 = off, 1 = 2.00:1, 2 = 2.39:1 cinema bars
+  blurBgStrength?: number; // 6 to 36 px when Blur BG is enabled
 }
 
 export type TextOverlayFillStyle =
@@ -333,6 +345,10 @@ export interface VideoTimelineClip {
   effect: TimelineClipEffect;
   transition: TimelineClipTransition;
   label?: string;
+  /** Optional per-split-clip caption/title position override so moving titles on one split part stays scoped to that part. */
+  captionPosition?: CaptionPosition | null;
+  /** Optional per-split-clip video edit overrides (zoom, pan, color, crop, rotation, motion, fades, etc.). */
+  edit?: Partial<VideoEditSettings> | null;
 }
 
 export type FilterCategory =

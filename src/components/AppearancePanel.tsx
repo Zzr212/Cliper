@@ -19,6 +19,8 @@ import type {
 } from '../types/studio';
 import { getPreviewAnimClass } from './StyleGallery';
 
+import type { ClipEditScope } from '../utils/clipScopeUtils';
+
 interface AppearancePanelProps {
   section: 'animations' | 'appearance';
   stylePreset: CaptionStylePreset;
@@ -27,6 +29,11 @@ interface AppearancePanelProps {
   overrides: CaptionOverrides;
   onChangeOverrides: (next: CaptionOverrides) => void;
   onResetOverrides: () => void;
+  isSplit?: boolean;
+  activeClipNumber?: number;
+  captionScope?: ClipEditScope;
+  onChangeCaptionScope?: (scope: ClipEditScope) => void;
+  onApplyPositionToAllClips?: () => void;
 }
 
 const SWATCHES = [
@@ -49,6 +56,11 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
   overrides,
   onChangeOverrides,
   onResetOverrides,
+  isSplit = false,
+  activeClipNumber = 1,
+  captionScope = 'clip',
+  onChangeCaptionScope,
+  onApplyPositionToAllClips,
 }) => {
   const [animCategory, setAnimCategory] = useState<AnimationCategory | 'All'>('All');
   const [animQuery, setAnimQuery] = useState('');
@@ -273,6 +285,57 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
 
       {/* Position & Alignment */}
       <div className="rounded-2xl border border-black/[0.08] bg-white p-3.5">
+        {isSplit && (
+          <div
+            data-testid="caption-position-scope-bar"
+            className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#0071E3]/25 bg-[#0071E3]/[0.06] px-2.5 py-1.5"
+          >
+            <span className="text-[11px] font-semibold text-[#005BB5]">
+              {captionScope === 'clip'
+                ? `Title position applies to Clip #${activeClipNumber} only`
+                : 'Title position applies to all clips'}
+            </span>
+            <div className="flex items-center gap-1">
+              {onChangeCaptionScope && (
+                <div className="inline-flex rounded-lg bg-white p-0.5 border border-black/[0.08]">
+                  <button
+                    type="button"
+                    data-testid="caption-scope-clip-btn"
+                    onClick={() => onChangeCaptionScope('clip')}
+                    className={`h-6 rounded-md px-2 text-[10px] font-bold cursor-pointer ${
+                      captionScope === 'clip'
+                        ? 'bg-[#0071E3] text-white'
+                        : 'text-[#6E6E73]'
+                    }`}
+                  >
+                    Clip #{activeClipNumber}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="caption-scope-all-btn"
+                    onClick={() => onChangeCaptionScope('all')}
+                    className={`h-6 rounded-md px-2 text-[10px] font-bold cursor-pointer ${
+                      captionScope === 'all'
+                        ? 'bg-[#1D1D1F] text-white'
+                        : 'text-[#6E6E73]'
+                    }`}
+                  >
+                    All
+                  </button>
+                </div>
+              )}
+              {captionScope === 'clip' && onApplyPositionToAllClips && (
+                <button
+                  type="button"
+                  onClick={onApplyPositionToAllClips}
+                  className="h-6 rounded-lg border border-[#0071E3]/30 bg-white px-2 text-[10px] font-semibold text-[#0071E3] hover:bg-[#0071E3]/10 cursor-pointer"
+                >
+                  Copy to all
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-3 gap-1.5">
           {(['top', 'middle', 'bottom'] as CaptionPositionPreset[]).map((p) => (
             <button

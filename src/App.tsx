@@ -80,6 +80,15 @@ import {
   unprojectTimelineCaptionsToSource,
 } from './utils/captionTimelineMap';
 import { PLATFORM_SPECS, generateSrt } from './utils/captionTiming';
+import type { BackgroundJobClientView } from './utils/backgroundJobStore';
+import {
+  applyCaptionPositionWithScope,
+  applyEditChangeWithScope,
+  isTimelineSplit,
+  resolveEffectiveCaptionPosition,
+  resolveEffectiveClipEdit,
+  type ClipEditScope,
+} from './utils/clipScopeUtils';
 import {
   createAbortError,
   isAbortError,
@@ -108,6 +117,8 @@ import {
   duplicateTimelineClip,
   getClipTimelineSpans,
   getTotalTimelineDuration,
+  isOutroClip,
+  mapTimelineTimeToClip,
   reorderTimelineClips,
   splitClipAtTimelineTime,
   trimTimelineClipEdge,
@@ -204,6 +215,8 @@ export default function App() {
   // In-memory auth session only (never stored in localStorage / sessionStorage)
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
   const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
   const [authReturnPhase, setAuthReturnPhase] = useState<'home' | 'landing'>('home');
   const [pendingAuthAction, setPendingAuthAction] = useState<PendingAuthAction | null>(null);
@@ -261,8 +274,11 @@ export default function App() {
   } | null>(null);
   const [sourceError, setSourceError] = useState<string | null>(null);
 
-  // Track active upload / extra-media upload / export jobs so leaving, refreshing, or clicking Cancel
-  // aborts browser work AND kills server FFmpeg/chunk sessions immediately via /api/jobs/cancel.
+  // Track active upload / extra-media upload / export jobs.
+  // Explicit Cancel buttons kill server work via /api/jobs/cancel.
+  // For signed-in users leaving/closing the page, server-side upload & export jobs CONTINUE in the background
+  // (and mid-canvas exports seamlessly hand off to /api/export-server?handoff=1 via sendBeacon)
+  // so returning and signing in automatically opens the ready/progress screen!
   type ActiveServerJobRef = {
     controller: AbortController;
     uploadId?: string;
@@ -272,6 +288,24 @@ export default function App() {
   const activeMediaUploadRef = useRef<ActiveServerJobRef | null>(null);
   const activeExportRef = useRef<ActiveServerJobRef | null>(null);
   const activeSyncRef = useRef<ActiveServerJobRef | null>(null);
+  const activeExportRecipeRef = useRef<Record<string, unknown> | null>(null);
+  const resumedUploadJobIdRef = useRef<string | null>(null);
+  const resumedExportJobIdRef = useRef<string | null>(null);
+  const checkedPendingJobsKeyRef = useRef<string | null>(null);
+  const [resumedExportTitle, setResumedExportTitle] = useState<string | null>(null);
+
+  const acknowledgeBackgroundJob = useCallback((jobId: string | null | undefined) => {
+    const tok = authTokenRef.current;
+    if (!jobId || !tok) return;
+    void fetch(`/api/jobs/${encodeURIComponent(jobId)}/ack`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tok}`,
+      },
+      keepalive: true,
+    }).catch(() => {});
+  }, []);
 
   const notifyServerCancel = useCallback(
     (payload: { uploadId?: string; jobId?: string }, useBeacon = false) => {
@@ -301,9 +335,74 @@ export default function App() {
     []
   );
 
-  const abortAllActiveServerWork = useCallback(
+  const handlePageLeaveContinuity = useCallback(
     (useBeacon: boolean) => {
-      for (const ref of [activeUploadRef, activeMediaUploadRef, activeExportRef, activeSyncRef]) {
+      const signedInToken = authTokenRef.current;
+
+      // 1. Primary Upload: if already processing on server for a signed-in user, let it finish in background!
+      if (activeUploadRef.current) {
+        const current = activeUploadRef.current;
+        activeUploadRef.current = null;
+        try {
+          current.controller.abort();
+        } catch {
+          // Ignore
+        }
+        if (!(signedInToken && current.jobId)) {
+          notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, useBeacon);
+        }
+      }
+
+      // 2. Primary Export: if signed-in user leaves mid-export, let server job finish OR hand off canvas export to server!
+      if (activeExportRef.current) {
+        const current = activeExportRef.current;
+        activeExportRef.current = null;
+        try {
+          current.controller.abort();
+        } catch {
+          // Ignore
+        }
+        if (signedInToken) {
+          if (current.jobId) {
+            // Already running on server — do NOT cancel!
+          } else if (activeExportRecipeRef.current) {
+            const handoffPayload = JSON.stringify({
+              ...activeExportRecipeRef.current,
+              authToken: signedInToken,
+              async: true,
+              handoff: true,
+            });
+            activeExportRecipeRef.current = null;
+            let sent = false;
+            if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+              try {
+                sent = navigator.sendBeacon(
+                  '/api/export-server?async=1&handoff=1',
+                  new Blob([handoffPayload], { type: 'text/plain;charset=UTF-8' })
+                );
+              } catch {
+                sent = false;
+              }
+            }
+            if (!sent) {
+              void fetch('/api/export-server?async=1&handoff=1', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${signedInToken}`,
+                },
+                body: handoffPayload,
+                keepalive: true,
+              }).catch(() => {});
+            }
+          }
+        } else {
+          notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, useBeacon);
+        }
+      }
+
+      // 3. Auxiliary media / audio sync tasks clean up on page leave
+      for (const ref of [activeMediaUploadRef, activeSyncRef]) {
         const current = ref.current;
         if (!current) continue;
         ref.current = null;
@@ -312,10 +411,7 @@ export default function App() {
         } catch {
           // Ignore
         }
-        notifyServerCancel(
-          { uploadId: current.uploadId, jobId: current.jobId },
-          useBeacon
-        );
+        notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, useBeacon);
       }
     },
     [notifyServerCancel]
@@ -323,16 +419,16 @@ export default function App() {
 
   useEffect(() => {
     const handlePageLeave = () => {
-      abortAllActiveServerWork(true);
+      handlePageLeaveContinuity(true);
     };
     window.addEventListener('pagehide', handlePageLeave);
     window.addEventListener('beforeunload', handlePageLeave);
     return () => {
       window.removeEventListener('pagehide', handlePageLeave);
       window.removeEventListener('beforeunload', handlePageLeave);
-      abortAllActiveServerWork(true);
+      handlePageLeaveContinuity(true);
     };
-  }, [abortAllActiveServerWork]);
+  }, [handlePageLeaveContinuity]);
 
   const [timeRange, setTimeRange] = useState<TimeRange>({ start: 0, end: 15 });
   const [timelineClips, setTimelineClips] = useState<VideoTimelineClip[]>(() =>
@@ -420,7 +516,10 @@ export default function App() {
 
   // Player Height Expansion (50% -> 70% -> 100%), Video Edits, and 55+ Filters (Global or Per-Clip)
   const [playerHeightMode, setPlayerHeightMode] = useState<PlayerHeightMode>('default');
+  const [showSafeZones, setShowSafeZones] = useState<boolean>(false);
   const [videoEdit, setVideoEdit] = useState<VideoEditSettings>(DEFAULT_VIDEO_EDIT);
+  const [editScope, setEditScope] = useState<ClipEditScope>('clip');
+  const [captionScope, setCaptionScope] = useState<ClipEditScope>('clip');
   const [selectedFilterId, setSelectedFilterId] = useState<string>('none');
   const [filterIntensity, setFilterIntensity] = useState<number>(100);
   const [filterScope, setFilterScope] = useState<'clip' | 'all'>('all');
@@ -450,6 +549,7 @@ export default function App() {
     url: string;
     filename: string;
     audioStatus?: 'included' | 'missing';
+    backgroundResumed?: boolean;
   } | null>(null);
 
   const totalTimelineDuration = useMemo(
@@ -463,6 +563,85 @@ export default function App() {
   }, [timelineClips, selectedClipId]);
 
   const selectedClip = timelineClips[selectedClipIndex] ?? timelineClips[0];
+
+  // Active video clip at current playhead (for per-split-clip caption placement & video editing)
+  const timelineIsSplit = useMemo(() => isTimelineSplit(timelineClips), [timelineClips]);
+  const activeClipAtPlayhead = useMemo(() => {
+    const mapped = mapTimelineTimeToClip(timelineClips, currentTime);
+    if (mapped && !isOutroClip(mapped.clip)) return mapped.clip;
+    if (selectedClip && !isOutroClip(selectedClip)) return selectedClip;
+    return timelineClips.find((c) => !isOutroClip(c)) ?? timelineClips[0];
+  }, [timelineClips, currentTime, selectedClip]);
+
+  const activeClipNumber = useMemo(() => {
+    const videoClips = timelineClips.filter((c) => !isOutroClip(c));
+    const idx = activeClipAtPlayhead
+      ? videoClips.findIndex((c) => c.id === activeClipAtPlayhead.id)
+      : 0;
+    return idx >= 0 ? idx + 1 : 1;
+  }, [timelineClips, activeClipAtPlayhead]);
+
+  const effectiveSelectedVideoEdit = useMemo(
+    () => resolveEffectiveClipEdit(videoEdit, activeClipAtPlayhead),
+    [videoEdit, activeClipAtPlayhead]
+  );
+
+  const effectiveSelectedCaptionPosition = useMemo(
+    () => resolveEffectiveCaptionPosition(position, activeClipAtPlayhead),
+    [position, activeClipAtPlayhead]
+  );
+
+  const handleChangeVideoEditScoped = useCallback(
+    (nextEdit: VideoEditSettings) => {
+      const applied = applyEditChangeWithScope({
+        globalEdit: videoEdit,
+        clips: timelineClips,
+        targetClipId: activeClipAtPlayhead?.id,
+        scope: editScope,
+        nextEdit,
+      });
+      setVideoEdit(applied.globalEdit);
+      if (applied.clips !== timelineClips) {
+        setTimelineClips(applied.clips);
+      }
+    },
+    [videoEdit, timelineClips, activeClipAtPlayhead?.id, editScope]
+  );
+
+  const handleResetVideoEditScoped = useCallback(() => {
+    handleChangeVideoEditScoped(DEFAULT_VIDEO_EDIT);
+  }, [handleChangeVideoEditScoped]);
+
+  const handleApplyEditToAllClips = useCallback(() => {
+    setVideoEdit(effectiveSelectedVideoEdit);
+    setTimelineClips((prev) => prev.map((c) => (c.edit ? { ...c, edit: null } : c)));
+    setEditScope('all');
+  }, [effectiveSelectedVideoEdit]);
+
+  const handleChangeCaptionPositionScoped = useCallback(
+    (nextPosition: CaptionPosition) => {
+      const applied = applyCaptionPositionWithScope({
+        globalPosition: position,
+        clips: timelineClips,
+        targetClipId: activeClipAtPlayhead?.id,
+        scope: captionScope,
+        nextPosition,
+      });
+      setPosition(applied.globalPosition);
+      if (applied.clips !== timelineClips) {
+        setTimelineClips(applied.clips);
+      }
+    },
+    [position, timelineClips, activeClipAtPlayhead?.id, captionScope]
+  );
+
+  const handleApplyCaptionPositionToAllClips = useCallback(() => {
+    setPosition(effectiveSelectedCaptionPosition);
+    setTimelineClips((prev) =>
+      prev.map((c) => (c.captionPosition ? { ...c, captionPosition: null } : c))
+    );
+    setCaptionScope('all');
+  }, [effectiveSelectedCaptionPosition]);
 
   const applyAutoRetitlingForTimelineChange = useCallback(
     (prevClips: VideoTimelineClip[], nextClips: VideoTimelineClip[]) => {
@@ -701,6 +880,248 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Auto-resume any background upload or export when the user returns and signs in (or session restores)
+  useEffect(() => {
+    if (!authUser?.id || !authToken) {
+      checkedPendingJobsKeyRef.current = null;
+      return;
+    }
+    const checkKey = `${authUser.id}:${authToken.slice(0, 16)}`;
+    if (checkedPendingJobsKeyRef.current === checkKey) return;
+    checkedPendingJobsKeyRef.current = checkKey;
+
+    // Don't interrupt an actively running upload or export in this tab
+    if (activeUploadRef.current || activeExportRef.current) return;
+
+    let cancelled = false;
+    const pollTimers: number[] = [];
+
+    const checkPendingJobs = async () => {
+      try {
+        const res = await fetch('/api/jobs/pending', {
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          jobs?: BackgroundJobClientView[];
+        };
+        const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+        if (jobs.length === 0 || cancelled) return;
+
+        // Prioritize newest completed or in-progress export, otherwise newest upload
+        const exportJob = jobs.find((j) => j.kind === 'export');
+        const uploadJob = jobs.find((j) => j.kind === 'upload');
+        const primary =
+          exportJob && uploadJob
+            ? exportJob.updatedAt >= uploadJob.updatedAt
+              ? exportJob
+              : uploadJob
+            : exportJob ?? uploadJob;
+
+        if (!primary || cancelled) return;
+
+        if (primary.kind === 'export') {
+          resumedExportJobIdRef.current = primary.id;
+          setResumedExportTitle(primary.title || 'Exported Video');
+          setExportError(null);
+          setExportModalOpen(true);
+
+          if (primary.status === 'ready' && primary.exportResult) {
+            setExporting(false);
+            setExportProgress({
+              phase: 'done',
+              progressPct: 100,
+              message: 'Your video finished rendering in the background!',
+              queue: null,
+            });
+            setDownloadResult({
+              url: primary.exportResult.downloadUrl,
+              filename: primary.exportResult.filename,
+              audioStatus: primary.exportResult.audioStatus,
+              backgroundResumed: true,
+            });
+            return;
+          }
+
+          if (primary.status === 'queued' || primary.status === 'processing') {
+            setExporting(true);
+            setDownloadResult(null);
+            setExportProgress({
+              phase: 'encoding',
+              progressPct: Math.max(20, primary.progressPct || 40),
+              message: primary.message || 'Resuming background export...',
+              queue: primary.queueWaiting
+                ? {
+                    waiting: true,
+                    position: Math.max(1, primary.queuePosition ?? 1),
+                    total: Math.max(1, primary.queueTotal ?? 1),
+                  }
+                : null,
+            });
+
+            const pollResumedExport = async () => {
+              if (cancelled || resumedExportJobIdRef.current !== primary.id) return;
+              try {
+                const stRes = await fetch(
+                  `/api/export/status/${encodeURIComponent(primary.id)}`,
+                  { cache: 'no-store' }
+                );
+                if (cancelled || resumedExportJobIdRef.current !== primary.id) return;
+                const st = (await stRes.json().catch(() => ({}))) as {
+                  status?: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
+                  progressPct?: number;
+                  message?: string;
+                  audioStatus?: 'included' | 'missing';
+                  queueWaiting?: boolean;
+                  queuePosition?: number;
+                  queueTotal?: number;
+                  error?: string;
+                };
+                if (st.status === 'ready') {
+                  setExporting(false);
+                  setExportProgress({
+                    phase: 'done',
+                    progressPct: 100,
+                    message: 'Your video finished rendering in the background!',
+                    queue: null,
+                  });
+                  setDownloadResult({
+                    url: `/api/export/download/${encodeURIComponent(primary.id)}`,
+                    filename: primary.exportResult?.filename || 'clipstudio-export.mp4',
+                    audioStatus: st.audioStatus === 'missing' ? 'missing' : 'included',
+                    backgroundResumed: true,
+                  });
+                  return;
+                }
+                if (st.status === 'error' || st.status === 'canceled') {
+                  setExporting(false);
+                  if (st.status === 'error') {
+                    setExportError(st.error || 'Background export failed.');
+                  }
+                  acknowledgeBackgroundJob(primary.id);
+                  return;
+                }
+                setExportProgress({
+                  phase: 'encoding',
+                  progressPct: Math.min(97, Math.max(20, st.progressPct ?? 55)),
+                  message: st.message || 'Finishing background export...',
+                  queue: st.queueWaiting
+                    ? {
+                        waiting: true,
+                        position: Math.max(1, st.queuePosition ?? 1),
+                        total: Math.max(1, st.queueTotal ?? 1),
+                      }
+                    : null,
+                });
+              } catch {
+                // Retry on transient network hiccup
+              }
+              const t = window.setTimeout(() => void pollResumedExport(), 1400);
+              pollTimers.push(t);
+            };
+            const firstT = window.setTimeout(() => void pollResumedExport(), 1000);
+            pollTimers.push(firstT);
+          }
+          return;
+        }
+
+        // Background Upload Resume
+        if (primary.kind === 'upload') {
+          resumedUploadJobIdRef.current = primary.id;
+          setSourceError(null);
+          setUploadingFileName(primary.title || 'Uploaded Video');
+
+          if (primary.status === 'ready' && primary.uploadSource) {
+            setReadySource(primary.uploadSource);
+            setUploadStatus({ pct: 100, label: 'Ready' });
+            setStudioPhase('ready');
+            return;
+          }
+
+          if (primary.status === 'queued' || primary.status === 'processing') {
+            setReadySource(null);
+            setUploadStatus({
+              pct: Math.max(15, primary.progressPct || 65),
+              label: primary.message || 'Finishing background upload...',
+              queue: primary.queueWaiting
+                ? {
+                    waiting: true,
+                    position: Math.max(1, primary.queuePosition ?? 1),
+                    total: Math.max(1, primary.queueTotal ?? 1),
+                  }
+                : null,
+            });
+            setStudioPhase('uploading');
+
+            const isYtClip = primary.id.startsWith('ytclip-');
+            const statusUrl = isYtClip
+              ? `/api/youtube/vps-clip/${encodeURIComponent(primary.id)}`
+              : `/api/upload/status/${encodeURIComponent(primary.id)}`;
+
+            const pollResumedUpload = async () => {
+              if (cancelled || resumedUploadJobIdRef.current !== primary.id) return;
+              try {
+                const stRes = await fetch(statusUrl, { cache: 'no-store' });
+                if (cancelled || resumedUploadJobIdRef.current !== primary.id) return;
+                const st = (await stRes.json().catch(() => ({}))) as {
+                  status?: string;
+                  progressPct?: number;
+                  message?: string;
+                  source?: VideoSource;
+                  queueWaiting?: boolean;
+                  queuePosition?: number;
+                  queueTotal?: number;
+                  error?: string;
+                };
+                if (st.status === 'ready' && st.source) {
+                  setReadySource(st.source);
+                  setUploadStatus({ pct: 100, label: 'Ready' });
+                  setStudioPhase('ready');
+                  return;
+                }
+                if (st.status === 'error' || st.status === 'failed' || st.status === 'canceled' || st.status === 'cancelled') {
+                  if (st.status === 'error' || st.status === 'failed') {
+                    setSourceError(st.error || 'Background upload failed.');
+                  }
+                  setUploadStatus(null);
+                  setStudioPhase('landing');
+                  acknowledgeBackgroundJob(primary.id);
+                  return;
+                }
+                setUploadStatus({
+                  pct: Math.min(97, Math.max(15, st.progressPct ?? 75)),
+                  label: st.message || 'Finishing background upload...',
+                  queue: st.queueWaiting
+                    ? {
+                        waiting: true,
+                        position: Math.max(1, st.queuePosition ?? 1),
+                        total: Math.max(1, st.queueTotal ?? 1),
+                      }
+                    : null,
+                });
+              } catch {
+                // Retry on transient error
+              }
+              const t = window.setTimeout(() => void pollResumedUpload(), 1300);
+              pollTimers.push(t);
+            };
+            const firstT = window.setTimeout(() => void pollResumedUpload(), 900);
+            pollTimers.push(firstT);
+          }
+        }
+      } catch {
+        // Ignore network errors during initial pending-job probe
+      }
+    };
+
+    void checkPendingJobs();
+    return () => {
+      cancelled = true;
+      for (const t of pollTimers) window.clearTimeout(t);
+    };
+  }, [authUser?.id, authToken, acknowledgeBackgroundJob]);
 
   const handleLoadSample = useCallback(
     async (sample: SampleClip) => {
@@ -1115,6 +1536,9 @@ export default function App() {
       if (activeUploadRef.current === jobState) {
         activeUploadRef.current = null;
       }
+      if (jobState.jobId) {
+        resumedUploadJobIdRef.current = jobState.jobId;
+      }
       setUploadStatus({ pct: 100, label: 'Ready' });
       setReadySource(finalSource);
       setStudioPhase('ready');
@@ -1139,6 +1563,10 @@ export default function App() {
 
   const handleEnterStudio = () => {
     if (!readySource) return;
+    if (resumedUploadJobIdRef.current) {
+      acknowledgeBackgroundJob(resumedUploadJobIdRef.current);
+      resumedUploadJobIdRef.current = null;
+    }
     activateSource(readySource);
     setReadySource(null);
     setUploadStatus(null);
@@ -1146,6 +1574,10 @@ export default function App() {
   };
 
   const handleResetUpload = () => {
+    if (resumedUploadJobIdRef.current) {
+      acknowledgeBackgroundJob(resumedUploadJobIdRef.current);
+      resumedUploadJobIdRef.current = null;
+    }
     if (activeUploadRef.current) {
       const prev = activeUploadRef.current;
       activeUploadRef.current = null;
@@ -2826,6 +3258,7 @@ export default function App() {
   const handleCancelExport = useCallback(() => {
     const current = activeExportRef.current;
     activeExportRef.current = null;
+    activeExportRecipeRef.current = null;
     if (current) {
       try {
         current.controller.abort();
@@ -2834,20 +3267,111 @@ export default function App() {
       }
       notifyServerCancel({ uploadId: current.uploadId, jobId: current.jobId }, false);
     }
+    if (resumedExportJobIdRef.current) {
+      notifyServerCancel({ jobId: resumedExportJobIdRef.current }, false);
+      acknowledgeBackgroundJob(resumedExportJobIdRef.current);
+      resumedExportJobIdRef.current = null;
+    }
     setExporting(false);
     setExportProgress(null);
     setExportError(null);
-  }, [notifyServerCancel]);
+  }, [notifyServerCancel, acknowledgeBackgroundJob]);
+
+  const handleCloseExportModal = useCallback(() => {
+    setExportModalOpen(false);
+    if (!exporting && resumedExportJobIdRef.current) {
+      acknowledgeBackgroundJob(resumedExportJobIdRef.current);
+      resumedExportJobIdRef.current = null;
+    }
+  }, [exporting, acknowledgeBackgroundJob]);
+
+  const handleDownloadResumedExport = useCallback(
+    async (url: string, filename: string) => {
+      try {
+        const res = await fetch(url, {
+          cache: 'no-store',
+          headers: authTokenRef.current
+            ? { Authorization: `Bearer ${authTokenRef.current}` }
+            : {},
+        });
+        if (!res.ok) {
+          throw new Error('Could not download finished export.');
+        }
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = filename || 'clipstudio-export.mp4';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+        if (resumedExportJobIdRef.current) {
+          acknowledgeBackgroundJob(resumedExportJobIdRef.current);
+          resumedExportJobIdRef.current = null;
+        }
+      } catch (err) {
+        setExportError(err instanceof Error ? err.message : 'Download failed.');
+      }
+    },
+    [acknowledgeBackgroundJob]
+  );
 
   const handleStartExport = async () => {
     if (!source || !source.streamUrl || source.embedOnly) return;
     if (activeExportRef.current) {
       handleCancelExport();
     }
+    if (resumedExportJobIdRef.current) {
+      acknowledgeBackgroundJob(resumedExportJobIdRef.current);
+      resumedExportJobIdRef.current = null;
+    }
     const controller = new AbortController();
     const jobState: ActiveServerJobRef = { controller };
     activeExportRef.current = jobState;
 
+    // Save a server-export handoff recipe so if a signed-in user closes the page during
+    // browser frame rendering, sendBeacon hands the export straight to /api/export-server!
+    const audioVideoClipsForRecipe = timelineClips.filter((c) => !isOutroClip(c));
+    const outroDurForRecipe = timelineClips
+      .filter((c) => isOutroClip(c))
+      .reduce((sum, c) => sum + Math.max(0.5, c.sourceEnd - c.sourceStart), 0);
+    activeExportRecipeRef.current = {
+      videoId: source.id,
+      videoTitle: source.title,
+      youtubeId: source.youtubeId,
+      clipStartOffset: Math.max(0, source.clipStartOffset || 0),
+      startTime: timeRange.start,
+      endTime: timeRange.end,
+      timelineClips: audioVideoClipsForRecipe.map((c) => {
+        const eff = resolveEffectiveClipEdit(videoEdit, c);
+        return {
+          sourceStart: c.sourceStart,
+          sourceEnd: c.sourceEnd,
+          speed: Math.max(0.25, Math.min(4, (c.speed || 1) * (eff.speed || 1))),
+          volume: Math.round(
+            Math.max(0, Math.min(200, ((c.volume ?? 100) * (eff.volume ?? 100)) / 100))
+          ),
+          muted: Boolean(c.muted),
+        };
+      }),
+      outroSoundDurationSec: outroDurForRecipe,
+      masterSpeed: 1,
+      masterVolume: 100,
+      platform: exportSettings.platform,
+      quality: exportSettings.quality,
+      format: exportSettings.format,
+      fps: exportSettings.fps,
+      burnSubtitles: exportSettings.burnSubtitles,
+      segments,
+      textColor: overrides.textColorOverride ?? activeStyle.textColor,
+      highlightColor: overrides.highlightColorOverride ?? activeStyle.highlightColor,
+      bgColor: overrides.bgColorOverride ?? activeStyle.bgColor,
+      bgOpacity: overrides.bgOpacityOverride ?? activeStyle.bgOpacity,
+      positionOffsetY: position.offsetY,
+    };
+
+    setResumedExportTitle(null);
     setExporting(true);
     setExportError(null);
     setExportProgress({ phase: 'preparing', progressPct: 5, message: 'Preparing export...' });
@@ -2856,6 +3380,7 @@ export default function App() {
       const { blob, filename, audioStatus } = await exportClipWithSubtitles({
         streamUrl: source.streamUrl,
         videoId: source.id,
+        videoTitle: source.title,
         youtubeId: source.youtubeId,
         clipStartOffset: source.clipStartOffset,
         hasSourceAudio: source.hasAudio,
@@ -2884,9 +3409,12 @@ export default function App() {
         },
       });
 
+      if (jobState.jobId) {
+        acknowledgeBackgroundJob(jobState.jobId);
+      }
       const objectUrl = URL.createObjectURL(blob);
       setDownloadResult((prev) => {
-        if (prev?.url) URL.revokeObjectURL(prev.url);
+        if (prev?.url && prev.url.startsWith('blob:')) URL.revokeObjectURL(prev.url);
         return { url: objectUrl, filename, audioStatus };
       });
     } catch (err) {
@@ -2902,6 +3430,7 @@ export default function App() {
       if (activeExportRef.current === jobState) {
         activeExportRef.current = null;
       }
+      activeExportRecipeRef.current = null;
       setExporting(false);
     }
   };
@@ -3209,6 +3738,36 @@ export default function App() {
     [myClipsItems]
   );
 
+  // Shared Fullscreen Export Modal (also opens automatically when a background export completes on return/login!)
+  const sharedExportModal = (
+    <FullscreenExportModal
+      isOpen={exportModalOpen}
+      onClose={handleCloseExportModal}
+      videoTitle={resumedExportTitle || source?.title || 'ClipStudio Export'}
+      timeRange={{ start: 0, end: totalTimelineDuration }}
+      captionCount={segments.length}
+      settings={exportSettings}
+      onChangeSettings={setExportSettings}
+      canExportVideo={Boolean(source?.streamUrl && !source?.embedOnly)}
+      hasSourceAudio={source ? source.hasAudio !== false : true}
+      extraAudioCount={audioClips.filter((c) => !c.muted).length}
+      hasCaptions={segments.length > 0}
+      exporting={exporting}
+      progress={exportProgress}
+      exportError={exportError}
+      downloadResult={downloadResult}
+      backgroundSupported={Boolean(authUser && authToken)}
+      onDownloadResultClick={
+        downloadResult?.url && !downloadResult.url.startsWith('blob:')
+          ? () => void handleDownloadResumedExport(downloadResult.url, downloadResult.filename)
+          : undefined
+      }
+      onStartExport={handleStartExport}
+      onCancelExport={handleCancelExport}
+      onDownloadSrt={handleDownloadSrt}
+    />
+  );
+
   if (studioPhase === 'home') {
     return (
       <>
@@ -3240,6 +3799,7 @@ export default function App() {
             setExportSettings((prev) => ({ ...prev, platform }))
           }
         />
+        {sharedExportModal}
       </>
     );
   }
@@ -3361,11 +3921,12 @@ export default function App() {
     );
   }
 
-  // Phase 1b: VPS-Side YouTube Clip Selector before ClipStudio
+  // Phase 1b: Cloud YouTube Clip Selector before ClipStudio
   if (studioPhase === 'yt-capture' && ytCaptureTarget) {
     return (
       <YouTubeCaptureScreen
         target={ytCaptureTarget}
+        authToken={authToken}
         onCancel={handleResetUpload}
         onVpsClipReady={(loadedSource, recordedFrame) => {
           const mappedPlatform =
@@ -3443,6 +4004,7 @@ export default function App() {
           authUser={authUser}
           authToken={authToken}
         />
+        {sharedExportModal}
       </>
     );
   }
@@ -3463,13 +4025,13 @@ export default function App() {
       overrides={overrides}
       platform={exportSettings.platform}
       fitMode={exportSettings.fitMode}
-      showSafeZones={false}
+      showSafeZones={showSafeZones}
       seekRequest={seekRequest}
       playFromStartSeq={playFromStartSeq}
       playerHeightMode={playerHeightMode}
       onChangePlayerHeightMode={setPlayerHeightMode}
       videoEdit={videoEdit}
-      onChangeVideoEdit={setVideoEdit}
+      onChangeVideoEdit={handleChangeVideoEditScoped}
       activeFilter={activeFilter}
       filterIntensity={filterIntensity}
       textOverlays={textOverlays}
@@ -3494,7 +4056,7 @@ export default function App() {
       }}
       captionSelected={captionSelected}
       onSelectCaption={setCaptionSelected}
-      onChangeCaptionPosition={setPosition}
+      onChangeCaptionPosition={handleChangeCaptionPositionScoped}
       onChangeCaptionFontScale={(nextScale) =>
         setOverrides((prev) => ({ ...prev, fontSizeScale: nextScale }))
       }
@@ -3779,14 +4341,19 @@ export default function App() {
             selectedStyleId={selectedStyleId}
             onSelectStyle={handleSelectStyle}
             stylePreset={activeStyle}
-            position={position}
-            onChangePosition={setPosition}
+            position={effectiveSelectedCaptionPosition}
+            onChangePosition={handleChangeCaptionPositionScoped}
             overrides={overrides}
             onChangeOverrides={setOverrides}
             onResetOverrides={() => {
-              setPosition(DEFAULT_POSITION);
+              handleChangeCaptionPositionScoped(DEFAULT_POSITION);
               setOverrides(makeDefaultOverrides(activeStyle));
             }}
+            isSplit={timelineIsSplit}
+            activeClipNumber={activeClipNumber}
+            captionScope={captionScope}
+            onChangeCaptionScope={setCaptionScope}
+            onApplyPositionToAllClips={handleApplyCaptionPositionToAllClips}
             totalTimelineDuration={totalTimelineDuration}
             onAddVoiceOverAudioClip={(clip) => {
               setAudioClips((prev) => [...prev, clip]);
@@ -3861,13 +4428,19 @@ export default function App() {
       return (
         <div className={wrapClass}>
           <VideoEditPanel
-            edit={videoEdit}
-            onChangeEdit={setVideoEdit}
-            onResetEdit={() => setVideoEdit(DEFAULT_VIDEO_EDIT)}
+            edit={effectiveSelectedVideoEdit}
+            onChange={handleChangeVideoEditScoped}
             fitMode={exportSettings.fitMode}
             onChangeFitMode={(fitMode) =>
               setExportSettings((prev) => ({ ...prev, fitMode }))
             }
+            isSplit={timelineIsSplit}
+            activeClipNumber={activeClipNumber}
+            editScope={editScope}
+            onChangeEditScope={setEditScope}
+            onApplyEditToAllClips={handleApplyEditToAllClips}
+            showSafeZones={showSafeZones}
+            onToggleSafeZones={() => setShowSafeZones((v) => !v)}
           />
         </div>
       );
@@ -4233,26 +4806,7 @@ export default function App() {
       )}
 
       {/* Fullscreen Export Overlay */}
-      <FullscreenExportModal
-        isOpen={exportModalOpen}
-        onClose={() => setExportModalOpen(false)}
-        videoTitle={source.title}
-        timeRange={{ start: 0, end: totalTimelineDuration }}
-        captionCount={segments.length}
-        settings={exportSettings}
-        onChangeSettings={setExportSettings}
-        canExportVideo={Boolean(source.streamUrl && !source.embedOnly)}
-        hasSourceAudio={source.hasAudio !== false}
-        extraAudioCount={audioClips.filter((c) => !c.muted).length}
-        hasCaptions={segments.length > 0}
-        exporting={exporting}
-        progress={exportProgress}
-        exportError={exportError}
-        downloadResult={downloadResult}
-        onStartExport={handleStartExport}
-        onCancelExport={handleCancelExport}
-        onDownloadSrt={handleDownloadSrt}
-      />
+      {sharedExportModal}
 
       {/* Groq API Key Popout Modal */}
       <GroqApiKeyModal

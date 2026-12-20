@@ -19,6 +19,16 @@ export const DEFAULT_VIDEO_EDIT: VideoEditSettings = {
   warmth: 0,
   vignette: 0,
   volume: 100,
+  exposure: 0,
+  hue: 0,
+  fade: 0,
+  sharpen: 0,
+  cornerRadius: 0,
+  fadeInSec: 0,
+  fadeOutSec: 0,
+  kenBurns: 'none',
+  letterbox: 0,
+  blurBgStrength: 20,
 };
 
 export const FILTER_CATEGORIES: FilterCategory[] = [
@@ -801,13 +811,31 @@ export function buildCombinedVideoCssFilter(
 
   const warmthSepia = edit.warmth > 0 ? edit.warmth * 0.65 : 0;
   const warmthHue = edit.warmth < 0 ? edit.warmth * 0.45 : -edit.warmth * 0.12;
+  const exposureFactor = 1 + ((edit.exposure ?? 0) / 100) * 0.85;
+  const fadeVal = Math.max(0, Math.min(60, edit.fade ?? 0));
+  const sharpenVal = Math.max(0, Math.min(100, edit.sharpen ?? 0));
 
-  const totalBrightness = Math.round((edit.brightness * fBright) / 100);
-  const totalContrast = Math.round((edit.contrast * fContrast) / 100);
-  const totalSat = Math.round((edit.saturation * fSat) / 100);
-  const totalSepia = Math.min(100, Math.round(fSepia + warmthSepia));
+  // Matte fade gently lifts brightness & lowers contrast; clarity/sharpen boosts micro-contrast & slight saturation
+  const fadeBrightMult = 1 + (fadeVal / 100) * 0.16;
+  const fadeContrastMult = 1 - (fadeVal / 100) * 0.34;
+  const clarityContrastMult = 1 + (sharpenVal / 100) * 0.24;
+  const claritySatMult = 1 + (sharpenVal / 100) * 0.1;
+
+  const totalBrightness = Math.max(
+    25,
+    Math.min(220, Math.round((edit.brightness * fBright * exposureFactor * fadeBrightMult) / 100))
+  );
+  const totalContrast = Math.max(
+    40,
+    Math.min(220, Math.round((edit.contrast * fContrast * fadeContrastMult * clarityContrastMult) / 100))
+  );
+  const totalSat = Math.max(
+    0,
+    Math.min(260, Math.round((edit.saturation * fSat * claritySatMult) / 100))
+  );
+  const totalSepia = Math.min(100, Math.round(fSepia + warmthSepia + fadeVal * 0.08));
   const totalGray = Math.min(100, Math.round(fGray));
-  const totalHue = Math.round(fHue + warmthHue);
+  const totalHue = Math.round(fHue + warmthHue + (edit.hue ?? 0));
   const totalInvert = Math.min(100, Math.round(fInvert));
 
   const parts: string[] = [];
@@ -870,6 +898,16 @@ export function hasActiveVideoEdits(edit: VideoEditSettings): boolean {
     edit.saturation !== 100 ||
     edit.warmth !== 0 ||
     edit.vignette !== 0 ||
-    edit.volume !== 100
+    edit.volume !== 100 ||
+    (edit.exposure ?? 0) !== 0 ||
+    (edit.hue ?? 0) !== 0 ||
+    (edit.fade ?? 0) !== 0 ||
+    (edit.sharpen ?? 0) !== 0 ||
+    (edit.cornerRadius ?? 0) !== 0 ||
+    (edit.fadeInSec ?? 0) !== 0 ||
+    (edit.fadeOutSec ?? 0) !== 0 ||
+    (edit.kenBurns ?? 'none') !== 'none' ||
+    (edit.letterbox ?? 0) !== 0 ||
+    (edit.blurBgStrength ?? 20) !== 20
   );
 }

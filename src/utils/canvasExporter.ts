@@ -30,6 +30,13 @@ import {
 } from './blurBackdrop';
 import { computeExportDimensions, getActiveCaptionState } from './captionTiming';
 import {
+  computeClipFadeOpacity,
+  computeKenBurnsTransform,
+  getLetterboxBarPct,
+  resolveEffectiveCaptionPosition,
+  resolveEffectiveClipEdit,
+} from './clipScopeUtils';
+import {
   createAbortError,
   fetchWithTimeout,
   initializeUploadSession,
@@ -1106,6 +1113,7 @@ export interface ExportProgressInfo {
 export async function exportClipWithSubtitles(params: {
   streamUrl: string;
   videoId: string;
+  videoTitle?: string;
   youtubeId?: string;
   clipStartOffset?: number;
   hasSourceAudio?: boolean;
@@ -1133,6 +1141,7 @@ export async function exportClipWithSubtitles(params: {
   const {
     streamUrl,
     videoId,
+    videoTitle,
     youtubeId,
     clipStartOffset = 0,
     hasSourceAudio = true,
@@ -1197,17 +1206,22 @@ export async function exportClipWithSubtitles(params: {
     videoId,
     youtubeId,
     clipStartOffset: Math.max(0, clipStartOffset || 0),
-    masterSpeed: videoEdit.speed || 1,
-    masterVolume: videoEdit.volume ?? 100,
+    masterSpeed: 1,
+    masterVolume: 100,
     tailSilenceSec: outroSoundSec,
     outroSoundDurationSec: outroSoundSec,
-    clips: audioVideoClips.map((c) => ({
-      sourceStart: c.sourceStart,
-      sourceEnd: c.sourceEnd,
-      speed: c.speed || 1,
-      volume: c.volume ?? 100,
-      muted: Boolean(c.muted),
-    })),
+    clips: audioVideoClips.map((c) => {
+      const eff = resolveEffectiveClipEdit(videoEdit, c);
+      return {
+        sourceStart: c.sourceStart,
+        sourceEnd: c.sourceEnd,
+        speed: Math.max(0.25, Math.min(4, (c.speed || 1) * (eff.speed || 1))),
+        volume: Math.round(
+          Math.max(0, Math.min(200, ((c.volume ?? 100) * (eff.volume ?? 100)) / 100))
+        ),
+        muted: Boolean(c.muted),
+      };
+    }),
     ...(sanitizedAudioTracks.length > 0 ? { audioTracks: sanitizedAudioTracks } : {}),
   };
 
@@ -1625,11 +1639,13 @@ export async function exportClipWithSubtitles(params: {
         const currentAudioClipIdx = videoAudioClipCounter;
         videoAudioClipCounter += 1;
 
+        const effectiveEdit = resolveEffectiveClipEdit(videoEdit, clip);
+        const effectiveCaptionPos = resolveEffectiveCaptionPosition(position, clip);
         const effectiveFilter =
           clip.filterId !== null ? getVideoFilterById(clip.filterId) : videoFilter;
         const effectiveIntensity = clip.filterId !== null ? clip.filterIntensity : filterIntensity;
         const baseCssFilter = buildCombinedVideoCssFilter(
-          videoEdit,
+          effectiveEdit,
           effectiveFilter,
           effectiveIntensity
         );
@@ -1638,25 +1654,38 @@ export async function exportClipWithSubtitles(params: {
             ? 0
             : Math.max(0, Math.min(1, effectiveIntensity / 100));
 
-        const speed = Math.max(0.25, Math.min(4, (clip.speed || 1) * (videoEdit.speed || 1)));
+        const speed = Math.max(0.25, Math.min(4, (clip.speed || 1) * (effectiveEdit.speed || 1)));
         video.playbackRate = speed;
         const clipGain = clip.muted
           ? 0
           : Math.max(
               0,
-              Math.min(1, ((clip.volume ?? 100) / 100) * ((videoEdit.volume ?? 100) / 100))
+              Math.min(1, ((clip.volume ?? 100) / 100) * ((effectiveEdit.volume ?? 100) / 100))
             );
 
         // Mute during seek + decoder wakeup, then restore right as recorder begins on a live frame
         if (gainNode) gainNode.gain.value = 0;
         video.volume = 0;
 
+        const letterboxBarPct = getLetterboxBarPct(effectiveEdit.letterbox);
+
         const paintSpanFrame = (srcT: number): number => {
           const clipLocalTime = Math.max(0, (srcT - clip.sourceStart) / speed);
           const timelineT = Math.min(totalTimelineDuration, span.timelineStart + clipLocalTime);
+          const clipProgress01 = Math.max(
+            0,
+            Math.min(1, clipLocalTime / Math.max(0.01, span.duration))
+          );
 
           const fx = computeClipEffectStyle(clip.effect, clipLocalTime, span.duration);
           const trans = computeTransitionState(clip.transition, clipLocalTime, span.duration);
+          const kenBurns = computeKenBurnsTransform(effectiveEdit.kenBurns, clipProgress01);
+          const clipFadeOpacity = computeClipFadeOpacity(
+            clipLocalTime,
+            span.duration,
+            effectiveEdit.fadeInSec,
+            effectiveEdit.fadeOutSec
+          );
           const totalBlurPx = fx.blurPx + trans.transitionBlurPx;
           const totalHueDeg = fx.hueShiftDeg + trans.transitionHueDeg;
 
@@ -1678,7 +1707,7 @@ export async function exportClipWithSubtitles(params: {
           const combinedFilter = filterParts.length > 0 ? filterParts.join(' ') : 'none';
           const totalVignette = Math.min(
             100,
-            videoEdit.vignette +
+            effectiveEdit.vignette +
               Math.round((effectiveFilter.vignette ?? 0) * filterStrength) +
               fx.vignetteBoost
           );
@@ -1690,16 +1719,16 @@ export async function exportClipWithSubtitles(params: {
           const vh = video.videoHeight || 720;
 
           ctx.save();
-          ctx.globalAlpha = Math.max(0.05, Math.min(1, trans.transitionOpacity));
-          const cropX = (videoEdit.cropLeft / 100) * renderW;
-          const cropY = (videoEdit.cropTop / 100) * renderH;
+          ctx.globalAlpha = Math.max(0, Math.min(1, trans.transitionOpacity * clipFadeOpacity));
+          const cropX = (effectiveEdit.cropLeft / 100) * renderW;
+          const cropY = (effectiveEdit.cropTop / 100) * renderH;
           const cropW = Math.max(
             2,
-            renderW - ((videoEdit.cropLeft + videoEdit.cropRight) / 100) * renderW
+            renderW - ((effectiveEdit.cropLeft + effectiveEdit.cropRight) / 100) * renderW
           );
           const cropH = Math.max(
             2,
-            renderH - ((videoEdit.cropTop + videoEdit.cropBottom) / 100) * renderH
+            renderH - ((effectiveEdit.cropTop + effectiveEdit.cropBottom) / 100) * renderH
           );
           ctx.beginPath();
           if (trans.transitionClipRadiusPct < 99.5) {
@@ -1711,6 +1740,10 @@ export async function exportClipWithSubtitles(params: {
               0,
               Math.PI * 2
             );
+          } else if ((effectiveEdit.cornerRadius ?? 0) > 0) {
+            const radiusPx =
+              ((effectiveEdit.cornerRadius ?? 0) / 100) * Math.min(cropW, cropH) * 0.45;
+            roundRectPath(ctx, cropX, cropY, cropW, cropH, radiusPx);
           } else {
             ctx.rect(cropX, cropY, cropW, cropH);
           }
@@ -1731,6 +1764,7 @@ export async function exportClipWithSubtitles(params: {
               dstH: renderH,
               crop: detectedBlurCrop,
               extraFilter: combinedFilter,
+              blurPx: effectiveEdit.blurBgStrength ?? 18,
               scratchCanvas: blurScratchCanvas,
             });
           }
@@ -1742,18 +1776,26 @@ export async function exportClipWithSubtitles(params: {
                 ? `${combinedFilter === 'none' ? '' : combinedFilter} blur(${extraBlurPx}px)`.trim()
                 : combinedFilter;
             const totalRot =
-              videoEdit.rotation + videoEdit.straighten + fx.rotationDeg + trans.transitionRotateDeg;
+              effectiveEdit.rotation +
+              effectiveEdit.straighten +
+              fx.rotationDeg +
+              trans.transitionRotateDeg;
             const rad = (totalRot * Math.PI) / 180;
             const totalTx = fx.translateX + trans.transitionTranslateX;
             const totalTy = fx.translateY + trans.transitionTranslateY;
-            const panPxX = (videoEdit.panX / 100) * renderW + (totalTx / 1080) * renderW;
-            const panPxY = (videoEdit.panY / 100) * renderH + (totalTy / 1080) * renderH;
+            const panPxX =
+              ((effectiveEdit.panX + kenBurns.panXPctDelta) / 100) * renderW +
+              (totalTx / 1080) * renderW;
+            const panPxY =
+              ((effectiveEdit.panY + kenBurns.panYPctDelta) / 100) * renderH +
+              (totalTy / 1080) * renderH;
             ctx.translate(renderW / 2 + panPxX, renderH / 2 + panPxY);
             if (rad !== 0) ctx.rotate(rad);
-            const totalScale = videoEdit.zoom * fx.scale * trans.transitionScale;
+            const totalScale =
+              effectiveEdit.zoom * kenBurns.scaleMult * fx.scale * trans.transitionScale;
             ctx.scale(
-              totalScale * (videoEdit.flipH ? -1 : 1),
-              totalScale * (videoEdit.flipV ? -1 : 1)
+              totalScale * (effectiveEdit.flipH ? -1 : 1),
+              totalScale * (effectiveEdit.flipV ? -1 : 1)
             );
 
             if (settings.fitMode === 'contain-blur') {
@@ -1878,6 +1920,13 @@ export async function exportClipWithSubtitles(params: {
             ctx.fillRect(0, 0, renderW, renderH);
           }
 
+          if (letterboxBarPct > 0) {
+            const barH = Math.round((letterboxBarPct / 100) * renderH);
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, renderW, barH);
+            ctx.fillRect(0, renderH - barH, renderW, barH);
+          }
+
           ctx.restore();
 
           // Render Overlay Media Clips (Images / Secondary Videos)
@@ -1927,7 +1976,7 @@ export async function exportClipWithSubtitles(params: {
           // Render custom Text Overlays
           drawTextOverlaysOnCanvas(ctx, renderW, renderH, textOverlays, timelineT);
 
-          // Render Captions
+          // Render Captions (honoring per-split-clip caption position overrides!)
           if (settings.burnSubtitles) {
             drawCaptionOnCanvas(
               ctx,
@@ -1936,7 +1985,7 @@ export async function exportClipWithSubtitles(params: {
               segments,
               timelineT,
               style,
-              position,
+              effectiveCaptionPos,
               overrides
             );
           }
@@ -2240,6 +2289,7 @@ export async function exportClipWithSubtitles(params: {
                 cache: 'no-store',
                 timeoutMs: 90_000,
                 signal,
+                ...(authToken ? { headers: { Authorization: `Bearer ${authToken}` } } : {}),
               }
             );
             if ((dlRes.status === 502 || dlRes.status === 503 || dlRes.status === 504) && attempt < 2) {
@@ -2362,7 +2412,9 @@ export async function exportClipWithSubtitles(params: {
           settings.quality
         )}&platform=${encodeURIComponent(settings.platform)}&fps=${
           settings.fps
-        }&uploadId=${encodeURIComponent(exportUploadId)}&async=1`,
+        }&uploadId=${encodeURIComponent(exportUploadId)}&title=${encodeURIComponent(
+          videoTitle || filename
+        )}&async=1`,
         {
           headers: {
             'Content-Type': 'application/octet-stream',
@@ -2442,6 +2494,7 @@ export async function exportClipWithSubtitles(params: {
     body: {
       async: true,
       videoId,
+      videoTitle: videoTitle || filename,
       youtubeId,
       clipStartOffset: Math.max(0, clipStartOffset || 0),
       startTime,
@@ -2535,6 +2588,7 @@ export async function exportClipWithSubtitles(params: {
         cache: 'no-store',
         timeoutMs: 90_000,
         signal,
+        ...(authToken ? { headers: { Authorization: `Bearer ${authToken}` } } : {}),
       });
       if (!dlRes.ok) {
         throw new Error('Failed to download exported video.');

@@ -19,6 +19,7 @@ import { AppearancePanel } from './AppearancePanel';
 import { StyleGallery } from './StyleGallery';
 import { TranscriptPanel } from './TranscriptPanel';
 import { VoiceOverPanel } from './VoiceOverPanel';
+import type { ClipEditScope } from '../utils/clipScopeUtils';
 
 export type CaptionsSubTab = 'transcript' | 'voiceover' | 'styles' | 'animations' | 'appearance';
 
@@ -61,6 +62,11 @@ interface CaptionsHubPanelProps {
   onAddVoiceOverAudioClip: (clip: TimelineAudioClip) => void;
   onResyncTitlesToCuts?: () => void;
   autoResyncedNotice?: string | null;
+  isSplit?: boolean;
+  activeClipNumber?: number;
+  captionScope?: ClipEditScope;
+  onChangeCaptionScope?: (scope: ClipEditScope) => void;
+  onApplyPositionToAllClips?: () => void;
 }
 
 const SUB_TABS: Array<{
@@ -107,6 +113,11 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
   onAddVoiceOverAudioClip,
   onResyncTitlesToCuts,
   autoResyncedNotice,
+  isSplit = false,
+  activeClipNumber = 1,
+  captionScope = 'clip',
+  onChangeCaptionScope,
+  onApplyPositionToAllClips,
 }) => {
   return (
     <div data-testid="captions-hub-panel" className="flex flex-col gap-2.5 sm:gap-3">
@@ -240,6 +251,11 @@ export const CaptionsHubPanel: React.FC<CaptionsHubPanelProps> = ({
           overrides={overrides}
           onChangeOverrides={onChangeOverrides}
           onResetOverrides={onResetOverrides}
+          isSplit={isSplit}
+          activeClipNumber={activeClipNumber}
+          captionScope={captionScope}
+          onChangeCaptionScope={onChangeCaptionScope}
+          onApplyPositionToAllClips={onApplyPositionToAllClips}
         />
       )}
     </div>
