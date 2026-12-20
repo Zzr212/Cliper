@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Download, FileText, Film, X } from 'lucide-react';
 import type {
   ExportFormat,
@@ -73,6 +73,12 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
   onDownloadResultClick,
   backgroundSupported = false,
 }) => {
+  const [downloadTapped, setDownloadTapped] = useState(false);
+
+  useEffect(() => {
+    setDownloadTapped(false);
+  }, [downloadResult?.url, isOpen]);
+
   if (!isOpen) return null;
 
   const dims = computeExportDimensions(settings.platform, settings.quality);
@@ -90,7 +96,7 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
       aria-modal="true"
       aria-label="Export settings"
       data-testid="fullscreen-export-modal"
-      className="fixed inset-0 z-50 flex flex-col bg-[#F5F5F7] text-[#1D1D1F]"
+      className="fixed inset-0 z-[130] flex flex-col bg-[#F5F5F7] text-[#1D1D1F]"
     >
       {/* Modal Top Bar */}
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-black/[0.08] bg-white/90 px-4 backdrop-blur-xl sm:px-6">
@@ -296,25 +302,20 @@ export const FullscreenExportModal: React.FC<FullscreenExportModalProps> = ({
                           )}
                         </div>
                       </div>
-                      {onDownloadResultClick ? (
-                        <button
-                          type="button"
-                          onClick={() => void onDownloadResultClick()}
-                          data-testid="export-result-download-btn"
-                          className="shrink-0 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
-                        >
-                          Download
-                        </button>
-                      ) : (
-                        <a
-                          href={downloadResult.url}
-                          download={downloadResult.filename}
-                          data-testid="export-result-download-btn"
-                          className="shrink-0 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
-                        >
-                          Download
-                        </a>
-                      )}
+                      <a
+                        href={downloadResult.url}
+                        download={downloadResult.filename}
+                        onClick={() => {
+                          setDownloadTapped(true);
+                          void onDownloadResultClick?.();
+                          window.setTimeout(() => setDownloadTapped(false), 2400);
+                        }}
+                        data-testid="export-result-download-btn"
+                        className="relative z-10 inline-flex min-h-[38px] shrink-0 touch-manipulation items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 active:scale-[0.98] cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>{downloadTapped ? 'Saving...' : 'Download'}</span>
+                      </a>
                     </div>
                     {downloadResult.audioStatus === 'missing' && (
                       <p

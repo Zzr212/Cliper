@@ -81,6 +81,7 @@ import {
 } from './utils/captionTimelineMap';
 import { PLATFORM_SPECS, generateSrt } from './utils/captionTiming';
 import type { BackgroundJobClientView } from './utils/backgroundJobStore';
+import { advanceResumedProgressPct } from './utils/ffmpegProgress';
 import {
   compactSegmentsForHandoff,
   resolveUploadJobStatusUrl,
@@ -1018,6 +1019,14 @@ export default function App() {
             Boolean(downloadResult?.backgroundResumed);
           if (alreadyShowingReady) return;
 
+          const alreadyPollingSameExport =
+            resumedExportJobIdRef.current === primary.id &&
+            (primary.status === 'queued' || primary.status === 'processing') &&
+            exportModalOpen &&
+            exporting &&
+            resumePollTimerRef.current !== null;
+          if (alreadyPollingSameExport) return;
+
           resumedExportJobIdRef.current = primary.id;
           setResumedExportTitle(primary.title || 'Exported Video');
           setExportError(null);
@@ -1042,11 +1051,12 @@ export default function App() {
           }
 
           if (primary.status === 'queued' || primary.status === 'processing') {
+            let currentPct = Math.min(96, Math.max(12, Math.round(primary.progressPct || 18)));
             setExporting(true);
             setDownloadResult(null);
             setExportProgress({
               phase: 'encoding',
-              progressPct: Math.max(20, primary.progressPct || 40),
+              progressPct: currentPct,
               message: primary.message || 'Resuming background export...',
               queue: primary.queueWaiting
                 ? {
@@ -1074,6 +1084,7 @@ export default function App() {
                   status?: 'queued' | 'processing' | 'ready' | 'error' | 'canceled';
                   progressPct?: number;
                   message?: string;
+                  downloadUrl?: string;
                   filename?: string;
                   audioStatus?: 'included' | 'missing';
                   queueWaiting?: boolean;
@@ -1091,7 +1102,7 @@ export default function App() {
                     queue: null,
                   });
                   setDownloadResult({
-                    url: `/api/export/download/${encodeURIComponent(primary.id)}`,
+                    url: st.downloadUrl || `/api/export/download/${encodeURIComponent(primary.id)}`,
                     filename:
                       st.filename || primary.exportResult?.filename || 'clipstudio-export.mp4',
                     audioStatus: st.audioStatus === 'missing' ? 'missing' : 'included',
@@ -1109,9 +1120,16 @@ export default function App() {
                   resumedExportJobIdRef.current = null;
                   return;
                 }
+                currentPct = advanceResumedProgressPct({
+                  currentPct,
+                  serverPct: st.progressPct,
+                  isQueued: Boolean(st.queueWaiting),
+                  minPct: 12,
+                  maxPct: 97,
+                });
                 setExportProgress({
                   phase: 'encoding',
-                  progressPct: Math.min(97, Math.max(20, st.progressPct ?? 55)),
+                  progressPct: currentPct,
                   message: st.message || 'Finishing background export...',
                   queue: st.queueWaiting
                     ? {
@@ -1124,9 +1142,9 @@ export default function App() {
               } catch {
                 // Retry on transient network hiccup
               }
-              resumePollTimerRef.current = window.setTimeout(() => void pollResumedExport(), 1400);
+              resumePollTimerRef.current = window.setTimeout(() => void pollResumedExport(), 1200);
             };
-            resumePollTimerRef.current = window.setTimeout(() => void pollResumedExport(), 900);
+            resumePollTimerRef.current = window.setTimeout(() => void pollResumedExport(), 700);
           }
           return;
         }
@@ -1139,6 +1157,13 @@ export default function App() {
             studioPhase === 'ready' &&
             Boolean(readySource);
           if (alreadyShowingReady) return;
+
+          const alreadyPollingSameUpload =
+            resumedUploadJobIdRef.current === primary.id &&
+            (primary.status === 'queued' || primary.status === 'processing') &&
+            studioPhase === 'uploading' &&
+            resumePollTimerRef.current !== null;
+          if (alreadyPollingSameUpload) return;
 
           resumedUploadJobIdRef.current = primary.id;
           setSourceError(null);
@@ -1153,9 +1178,10 @@ export default function App() {
           }
 
           if (primary.status === 'queued' || primary.status === 'processing') {
+            let currentPct = Math.min(96, Math.max(15, Math.round(primary.progressPct || 25)));
             setReadySource(null);
             setUploadStatus({
-              pct: Math.max(15, primary.progressPct || 65),
+              pct: currentPct,
               label: primary.message || 'Finishing background processing on server...',
               uploadedToServer: true,
               queue: primary.queueWaiting
@@ -1212,8 +1238,15 @@ export default function App() {
                   resumedUploadJobIdRef.current = null;
                   return;
                 }
+                currentPct = advanceResumedProgressPct({
+                  currentPct,
+                  serverPct: st.progressPct,
+                  isQueued: Boolean(st.queueWaiting),
+                  minPct: 15,
+                  maxPct: 97,
+                });
                 setUploadStatus({
-                  pct: Math.min(97, Math.max(15, st.progressPct ?? 75)),
+                  pct: currentPct,
                   label: st.message || 'Finishing background processing on server...',
                   uploadedToServer: true,
                   queue: st.queueWaiting
@@ -1227,9 +1260,9 @@ export default function App() {
               } catch {
                 // Retry on transient error
               }
-              resumePollTimerRef.current = window.setTimeout(() => void pollResumedUpload(), 1300);
+              resumePollTimerRef.current = window.setTimeout(() => void pollResumedUpload(), 1200);
             };
-            resumePollTimerRef.current = window.setTimeout(() => void pollResumedUpload(), 800);
+            resumePollTimerRef.current = window.setTimeout(() => void pollResumedUpload(), 700);
           }
         }
       } catch {
@@ -3482,37 +3515,18 @@ export default function App() {
     }
   }, [exporting, acknowledgeBackgroundJob]);
 
-  const handleDownloadResumedExport = useCallback(
-    async (url: string, filename: string) => {
-      try {
-        const res = await fetch(url, {
-          cache: 'no-store',
-          headers: authTokenRef.current
-            ? { Authorization: `Bearer ${authTokenRef.current}` }
-            : {},
-        });
-        if (!res.ok) {
-          throw new Error('Could not download finished export.');
-        }
-        const blob = await res.blob();
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = filename || 'clipstudio-export.mp4';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
-        if (resumedExportJobIdRef.current) {
-          acknowledgeBackgroundJob(resumedExportJobIdRef.current);
-          resumedExportJobIdRef.current = null;
-        }
-      } catch (err) {
-        setExportError(err instanceof Error ? err.message : 'Download failed.');
+  const handleDownloadResumedExport = useCallback(() => {
+    const jobId = resumedExportJobIdRef.current;
+    if (!jobId) return;
+    // Let the native <a href download> stream start immediately (critical on iOS Safari),
+    // then acknowledge the background job so it won't keep re-opening on future visits.
+    window.setTimeout(() => {
+      if (resumedExportJobIdRef.current === jobId) {
+        acknowledgeBackgroundJob(jobId);
+        resumedExportJobIdRef.current = null;
       }
-    },
-    [acknowledgeBackgroundJob]
-  );
+    }, 1500);
+  }, [acknowledgeBackgroundJob]);
 
   const handleStartExport = async () => {
     if (!source || !source.streamUrl || source.embedOnly) return;
@@ -3957,10 +3971,10 @@ export default function App() {
       progress={exportProgress}
       exportError={exportError}
       downloadResult={downloadResult}
-      backgroundSupported={Boolean(authUser && authToken)}
+      backgroundSupported={Boolean(authUser || authToken)}
       onDownloadResultClick={
         downloadResult?.url && !downloadResult.url.startsWith('blob:')
-          ? () => void handleDownloadResumedExport(downloadResult.url, downloadResult.filename)
+          ? handleDownloadResumedExport
           : undefined
       }
       onStartExport={handleStartExport}

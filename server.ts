@@ -5,7 +5,7 @@ import express from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { execFile, spawnSync } from 'child_process';
+import { execFile, spawn, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
@@ -111,6 +111,10 @@ import {
   sanitizeExportQuality,
   sanitizeJobId,
 } from './src/utils/serverQueue';
+import {
+  computeFfmpegProgressPct,
+  parseFfmpegTimeSeconds,
+} from './src/utils/ffmpegProgress';
 import {
   createIpv4StreamProxy,
   downloadUrlToFileIpv4,
@@ -328,6 +332,196 @@ function execFileAsync(
     };
 
     signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+const EXPORT_DOWNLOAD_SIGNING_SECRET =
+  process.env.KLIPSTUDIO_DOWNLOAD_SECRET ||
+  process.env.SESSION_SECRET ||
+  crypto.randomBytes(32).toString('hex');
+
+const EXPORT_DOWNLOAD_SIG_TTL_MS = 6 * 60 * 60 * 1000;
+
+function signExportDownloadUrl(jobId: string, userId?: string | null): string {
+  const base = `/api/export/download/${encodeURIComponent(jobId)}`;
+  if (!userId) return base;
+  const exp = String(Date.now() + EXPORT_DOWNLOAD_SIG_TTL_MS);
+  const sig = crypto
+    .createHmac('sha256', EXPORT_DOWNLOAD_SIGNING_SECRET)
+    .update(`${jobId}:${userId}:${exp}`)
+    .digest('base64url');
+  return `${base}?exp=${encodeURIComponent(exp)}&sig=${encodeURIComponent(sig)}`;
+}
+
+function verifyExportDownloadSignature(
+  jobId: string,
+  userId: string,
+  expRaw: unknown,
+  sigRaw: unknown
+): boolean {
+  if (typeof expRaw !== 'string' || typeof sigRaw !== 'string' || !expRaw || !sigRaw) {
+    return false;
+  }
+  const expNum = Number(expRaw);
+  if (!Number.isFinite(expNum) || expNum < Date.now()) return false;
+  const expected = crypto
+    .createHmac('sha256', EXPORT_DOWNLOAD_SIGNING_SECRET)
+    .update(`${jobId}:${userId}:${expRaw}`)
+    .digest('base64url');
+  try {
+    const a = Buffer.from(sigRaw);
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function runFfmpegWithProgress(
+  args: readonly string[],
+  options: {
+    durationSec?: number | null;
+    minPct: number;
+    maxPct: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onProgress?: (pct: number) => void;
+  }
+): Promise<{ stderr: string }> {
+  const { durationSec = null, minPct, maxPct, timeoutMs, signal, onProgress } = options;
+  if (signal?.aborted) {
+    return Promise.reject(createServerAbortError());
+  }
+
+  return new Promise<{ stderr: string }>((resolve, reject) => {
+    let settled = false;
+    let stderrTail = '';
+    const startedAt = Date.now();
+    let lastEncodedSec: number | null = null;
+    let lastReportedPct = Math.round(minPct);
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const emitProgress = () => {
+      if (!onProgress || settled) return;
+      const computed = computeFfmpegProgressPct({
+        encodedSec: lastEncodedSec,
+        durationSec,
+        elapsedWallMs: Date.now() - startedAt,
+        minPct,
+        maxPct,
+        estimatedWallMs: durationSec && durationSec > 0 ? Math.max(8000, durationSec * 1400) : 25_000,
+      });
+      if (computed > lastReportedPct) {
+        lastReportedPct = computed;
+        try {
+          onProgress(computed);
+        } catch {
+          // Ignore callback error
+        }
+      }
+    };
+
+    const child = spawn(FFMPEG_BIN, [...args], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const terminateChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore kill race
+      }
+      killEscalationTimer = setTimeout(() => {
+        try {
+          if (!child.killed && child.exitCode === null) {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          // Ignore kill race
+        }
+      }, 1500);
+      killEscalationTimer.unref?.();
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      terminateChild();
+      reject(createServerAbortError());
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (timeoutMs && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        terminateChild();
+        reject(new Error('FFmpeg processing timed out.'));
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+    }
+
+    if (onProgress) {
+      heartbeatTimer = setInterval(emitProgress, 1200);
+      heartbeatTimer.unref?.();
+    }
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stderrTail = (stderrTail + text).slice(-8192);
+      const parsedSec = parseFfmpegTimeSeconds(text);
+      if (parsedSec !== null && (lastEncodedSec === null || parsedSec >= lastEncodedSec)) {
+        lastEncodedSec = parsedSec;
+        emitProgress();
+      }
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (signal?.aborted) {
+        reject(createServerAbortError());
+        return;
+      }
+      if (code === 0) {
+        resolve({ stderr: stderrTail });
+        return;
+      }
+      const err = new Error(
+        `FFmpeg exited with code ${code ?? 'unknown'}: ${stderrTail.slice(-400)}`
+      ) as Error & { stderr?: string };
+      err.stderr = stderrTail;
+      reject(err);
+    });
   });
 }
 
@@ -1719,6 +1913,12 @@ async function startServer() {
     }
     const pending = backgroundJobStore.listPendingForUser(authUser.id).map((bgJob) => {
       const view = toClientJobView(bgJob);
+      if (view.exportResult) {
+        view.exportResult = {
+          ...view.exportResult,
+          downloadUrl: signExportDownloadUrl(bgJob.id, authUser.id),
+        };
+      }
       if (bgJob.status === 'queued' || bgJob.status === 'processing') {
         const qPos = bgJob.id.startsWith('ytclip-')
           ? manualClipQueue.getQueuePosition(bgJob.id.replace(/^ytclip-/, ''))
@@ -4608,7 +4808,8 @@ async function startServer() {
       hasCapturedAudio?: boolean;
       segments?: Array<{ startSec: number; endSec: number }>;
     },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onProgress?: (pct: number) => void
   ): Promise<VideoSource> {
     if (signal?.aborted) throw createServerAbortError();
     if (!fs.existsSync(rawPath) || fs.statSync(rawPath).size < 64) {
@@ -4963,7 +5164,14 @@ async function startServer() {
                   finalPath,
                 ]
               : ['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', finalPath];
-          await execFileAsync('ffmpeg', remuxArgs, { timeout: 120000, signal });
+          await runFfmpegWithProgress(remuxArgs, {
+            durationSec: probedFormatDuration > 0 ? probedFormatDuration : null,
+            minPct: 35,
+            maxPct: 95,
+            timeoutMs: 120000,
+            signal,
+            onProgress,
+          });
           if (rawPath !== finalPath && fs.existsSync(rawPath)) {
             fs.unlinkSync(rawPath);
           }
@@ -5002,8 +5210,7 @@ async function startServer() {
         ];
         let transcodedAudioOk = Boolean(aCodec);
         try {
-          await execFileAsync(
-            'ffmpeg',
+          await runFfmpegWithProgress(
             [
               ...baseVideoArgs,
               '-map',
@@ -5020,7 +5227,14 @@ async function startServer() {
               '+faststart',
               finalPath,
             ],
-            { timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs, signal }
+            {
+              durationSec: probedFormatDuration > 0 ? probedFormatDuration : null,
+              minPct: 30,
+              maxPct: 95,
+              timeoutMs: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+              signal,
+              onProgress,
+            }
           );
         } catch (encErr) {
           if (isServerAbortError(encErr) || signal?.aborted) throw createServerAbortError();
@@ -5265,7 +5479,7 @@ async function startServer() {
         persistInBackground: Boolean(uploadAuthUser),
         title: origName,
         status: ahead > 0 ? 'queued' : 'processing',
-        progressPct: 86,
+        progressPct: ahead > 0 ? 15 : 22,
         message:
           ahead > 0
             ? `Waiting in queue...`
@@ -5303,16 +5517,31 @@ async function startServer() {
               return;
             }
             job.status = 'processing';
-            job.progressPct = 90;
+            job.progressPct = 28;
             job.message = 'Optimizing video & audio on server...';
             job.updatedAt = Date.now();
             if (uploadAuthUser) {
               backgroundJobStore.updateJob(jobId, {
                 status: 'processing',
-                progressPct: 90,
+                progressPct: 28,
                 message: job.message,
               });
             }
+            let lastStoreSyncAt = Date.now();
+            const handleUploadProgress = (nextPct: number) => {
+              const clamped = Math.min(96, Math.max(job.progressPct, Math.round(nextPct)));
+              if (clamped <= job.progressPct) return;
+              job.progressPct = clamped;
+              job.updatedAt = Date.now();
+              if (uploadAuthUser && job.updatedAt - lastStoreSyncAt >= 900) {
+                lastStoreSyncAt = job.updatedAt;
+                backgroundJobStore.updateJob(jobId, {
+                  status: 'processing',
+                  progressPct: clamped,
+                  message: job.message,
+                });
+              }
+            };
             try {
               const id = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
               const source = await finalizeUploadedMedia(
@@ -5320,7 +5549,8 @@ async function startServer() {
                 origName,
                 id,
                 youtubeAudio,
-                abortController.signal
+                abortController.signal,
+                handleUploadProgress
               );
               if (abortController.signal.aborted) {
                 safeUnlinkQuiet(rawPath);
@@ -6844,8 +7074,10 @@ async function startServer() {
     fps: number;
     audioPlan: ReturnType<typeof parseExportAudioPlanHeader>;
     signal?: AbortSignal;
+    onProgress?: (pct: number) => void;
   }): Promise<{ audioStatus: 'included' | 'missing'; mime: string }> {
-    const { inPath, outPath, safeExt, quality, platform, fps, audioPlan, signal } = params;
+    const { inPath, outPath, safeExt, quality, platform, fps, audioPlan, signal, onProgress } =
+      params;
     if (signal?.aborted) throw createServerAbortError();
     const dims = computeExportDimensions(platform, quality);
     const scaleFilter = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`;
@@ -6860,6 +7092,7 @@ async function startServer() {
     let inHeight = 0;
     let inACodec = '';
     let inVStartSec = 0;
+    let inDurationSec: number | null = null;
     try {
       const { stdout } = await execFileAsync(
         'ffprobe',
@@ -6867,7 +7100,7 @@ async function startServer() {
           '-v',
           'error',
           '-show_entries',
-          'stream=codec_type,codec_name,pix_fmt,profile,color_transfer,width,height,start_time',
+          'format=duration:stream=codec_type,codec_name,pix_fmt,profile,color_transfer,width,height,start_time',
           '-of',
           'json',
           inPath,
@@ -6875,6 +7108,7 @@ async function startServer() {
         { signal }
       );
       const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
         streams?: {
           codec_type?: string;
           codec_name?: string;
@@ -6897,6 +7131,10 @@ async function startServer() {
       inACodec = (aStream?.codec_name ?? '').toLowerCase();
       const parsedStart = Number.parseFloat(vStream?.start_time ?? '0');
       inVStartSec = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0;
+      const parsedDur = Number.parseFloat(parsed.format?.duration ?? '');
+      if (Number.isFinite(parsedDur) && parsedDur > 0.2) {
+        inDurationSec = parsedDur;
+      }
     } catch {
       // Proceed with safe software transcode fallback
     }
@@ -7198,9 +7436,13 @@ async function startServer() {
       ];
     }
 
-    await execFileAsync('ffmpeg', args, {
-      timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+    await runFfmpegWithProgress(args, {
+      durationSec: inDurationSec,
+      minPct: 62,
+      maxPct: 96,
+      timeoutMs: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
       signal,
+      onProgress,
     });
 
     const mime =
@@ -7279,7 +7521,7 @@ async function startServer() {
           persistInBackground: Boolean(exportAuthUser),
           videoTitle: exportVideoTitle,
           status: ahead > 0 ? 'queued' : 'processing',
-          progressPct: 84,
+          progressPct: ahead > 0 ? 55 : 62,
           message:
             ahead > 0
               ? 'Queued for export...'
@@ -7316,16 +7558,31 @@ async function startServer() {
                 return;
               }
               job.status = 'processing';
-              job.progressPct = 88;
+              job.progressPct = 64;
               job.message = `Encoding ${safeExt.toUpperCase()} (${quality}) with audio...`;
               job.updatedAt = Date.now();
               if (exportAuthUser) {
                 backgroundJobStore.updateJob(jobId, {
                   status: 'processing',
-                  progressPct: 88,
+                  progressPct: 64,
                   message: job.message,
                 });
               }
+              let lastStoreSyncAt = Date.now();
+              const handleCanvasExportProgress = (nextPct: number) => {
+                const clamped = Math.min(96, Math.max(job.progressPct, Math.round(nextPct)));
+                if (clamped <= job.progressPct) return;
+                job.progressPct = clamped;
+                job.updatedAt = Date.now();
+                if (exportAuthUser && job.updatedAt - lastStoreSyncAt >= 900) {
+                  lastStoreSyncAt = job.updatedAt;
+                  backgroundJobStore.updateJob(jobId, {
+                    status: 'processing',
+                    progressPct: clamped,
+                    message: job.message,
+                  });
+                }
+              };
               try {
                 const { audioStatus, mime } = await executeCanvasExport({
                   inPath,
@@ -7336,6 +7593,7 @@ async function startServer() {
                   fps,
                   audioPlan,
                   signal: abortController.signal,
+                  onProgress: handleCanvasExportProgress,
                 });
                 safeUnlinkQuiet(inPath);
                 if (abortController.signal.aborted) {
@@ -7489,6 +7747,9 @@ async function startServer() {
           queueWaiting: false,
           queuePosition: 1,
           queueTotal: 1,
+          ...(bgJob.status === 'ready'
+            ? { downloadUrl: signExportDownloadUrl(bgJob.id, authUser?.id) }
+            : {}),
           ...(bgJob.exportResult?.filename ? { filename: bgJob.exportResult.filename } : {}),
           ...(bgJob.exportResult?.audioStatus ? { audioStatus: bgJob.exportResult.audioStatus } : {}),
           ...(bgJob.error ? { error: bgJob.error } : {}),
@@ -7500,6 +7761,7 @@ async function startServer() {
     }
     job.lastPollAt = Date.now();
     const qPos = ffmpegQueue.getQueuePosition(jobId);
+    const statusAuthUser = job.userId ? userStore.verifySession(extractBearerToken(req)) : null;
     res.json({
       jobId: job.id,
       status: job.status,
@@ -7508,6 +7770,14 @@ async function startServer() {
       queueWaiting: job.status === 'queued' && Boolean(qPos?.waiting),
       queuePosition: qPos?.position ?? (job.status === 'queued' ? 2 : 1),
       queueTotal: qPos?.total ?? Math.max(1, ffmpegQueue.totalCount),
+      ...(job.status === 'ready'
+        ? {
+            downloadUrl:
+              job.userId && statusAuthUser?.id === job.userId
+                ? signExportDownloadUrl(job.id, job.userId)
+                : `/api/export/download/${encodeURIComponent(job.id)}`,
+          }
+        : {}),
       ...(job.filename ? { filename: job.filename } : {}),
       ...(job.audioStatus ? { audioStatus: job.audioStatus } : {}),
       ...(job.error ? { error: job.error } : {}),
@@ -7525,7 +7795,14 @@ async function startServer() {
     const ownerUserId = memJob?.userId ?? bgJob?.userId;
     if (ownerUserId) {
       const reqAuth = userStore.verifySession(extractBearerToken(req));
-      if (!reqAuth || reqAuth.id !== ownerUserId) {
+      const hasValidSession = Boolean(reqAuth && reqAuth.id === ownerUserId);
+      const hasValidSig = verifyExportDownloadSignature(
+        jobId,
+        ownerUserId,
+        req.query.exp,
+        req.query.sig
+      );
+      if (!hasValidSession && !hasValidSig) {
         res.status(403).json({ error: 'Sign in with the account that created this export to download it.' });
         return;
       }
@@ -7702,7 +7979,8 @@ async function startServer() {
           : downloadName;
 
     const runDirectServerExport = async (
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      onProgress?: (pct: number) => void
     ): Promise<{
       audioStatus: 'included' | 'missing';
       mime: string;
@@ -8007,9 +8285,13 @@ ${lines}
         ];
       }
 
-      await execFileAsync('ffmpeg', args, {
-        timeout: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
+      await runFfmpegWithProgress(args, {
+        durationSec: Math.max(0.5, end - start),
+        minPct: 18,
+        maxPct: 96,
+        timeoutMs: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,
         signal,
+        onProgress,
       });
       safeUnlinkQuiet(assPath);
       const mime =
@@ -8032,7 +8314,7 @@ ${lines}
         persistInBackground: Boolean(srvAuthUser),
         videoTitle: cleanVideoTitle,
         status: ahead > 0 ? 'queued' : 'processing',
-        progressPct: 55,
+        progressPct: ahead > 0 ? 10 : 16,
         message:
           ahead > 0
             ? 'Queued for server render...'
@@ -8072,18 +8354,36 @@ ${lines}
               return;
             }
             job.status = 'processing';
-            job.progressPct = 70;
+            job.progressPct = 18;
             job.message = `Rendering ${safeExt.toUpperCase()} (${safeQuality}) on server...`;
             job.updatedAt = Date.now();
             if (srvAuthUser) {
               backgroundJobStore.updateJob(jobId, {
                 status: 'processing',
-                progressPct: 70,
+                progressPct: 18,
                 message: job.message,
               });
             }
+            let lastStoreSyncAt = Date.now();
+            const handleDirectExportProgress = (nextPct: number) => {
+              const clamped = Math.min(96, Math.max(job.progressPct, Math.round(nextPct)));
+              if (clamped <= job.progressPct) return;
+              job.progressPct = clamped;
+              job.updatedAt = Date.now();
+              if (srvAuthUser && job.updatedAt - lastStoreSyncAt >= 900) {
+                lastStoreSyncAt = job.updatedAt;
+                backgroundJobStore.updateJob(jobId, {
+                  status: 'processing',
+                  progressPct: clamped,
+                  message: job.message,
+                });
+              }
+            };
             try {
-              const { audioStatus, mime } = await runDirectServerExport(abortController.signal);
+              const { audioStatus, mime } = await runDirectServerExport(
+                abortController.signal,
+                handleDirectExportProgress
+              );
               if (abortController.signal.aborted) {
                 safeUnlinkQuiet(assPath);
                 safeUnlinkQuiet(outPath);
