@@ -116,6 +116,12 @@ import {
   parseFfmpegTimeSeconds,
 } from './src/utils/ffmpegProgress';
 import {
+  buildServerBrandingVideoFilter,
+  generateClipStudioLogoPng,
+  normalizeServerWatermark,
+  resolveServerBoldFontPath,
+} from './src/utils/serverBranding';
+import {
   createIpv4StreamProxy,
   downloadUrlToFileIpv4,
   formatFetchError,
@@ -7885,6 +7891,7 @@ async function startServer() {
         platform = 'tiktok',
         quality = '1080p',
         format = 'mp4',
+        fitMode = 'cover',
         fps = 30,
         burnSubtitles = true,
         segments = [],
@@ -7893,6 +7900,7 @@ async function startServer() {
         bgColor = '#000000',
         bgOpacity = 0.6,
         positionOffsetY = 78,
+        watermark: rawWatermark,
       } = parsedBody as {
         handoffId?: string;
         videoId: string;
@@ -7910,6 +7918,7 @@ async function startServer() {
         platform: ExportPlatform;
         quality: ExportQuality;
         format: ExportFormat;
+        fitMode?: 'cover' | 'contain-blur';
         fps: 30 | 60;
         burnSubtitles: boolean;
         segments: CaptionSegment[];
@@ -7918,6 +7927,7 @@ async function startServer() {
         bgColor?: string;
         bgOpacity?: number;
         positionOffsetY?: number;
+        watermark?: unknown;
       };
 
       const srvBearer =
@@ -7990,8 +8000,7 @@ async function startServer() {
       const end = Math.max(start + 0.5, Number(endTime) || start + 5);
       const dims = computeExportDimensions(platform, safeQuality);
 
-      let vf = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,crop=${dims.width}:${dims.height},format=yuv420p`;
-
+      let activeAssPath: string | null = null;
       if (burnSubtitles && Array.isArray(segments) && segments.length > 0) {
         const marginV = Math.round(
           ((100 - Math.min(92, Math.max(10, positionOffsetY))) / 100) * dims.height
@@ -8041,7 +8050,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 ${lines}
 `;
         fs.writeFileSync(assPath, assDoc, 'utf8');
-        vf += `,ass='${assPath}'`;
+        activeAssPath = assPath;
       }
 
       const mediaHasAudio = await probeHasAudibleAudio(mediaPath);
@@ -8118,6 +8127,19 @@ ${lines}
               ...(safeExt === 'mp4' ? ['-movflags', '+faststart'] : []),
             ];
 
+      const normalizedWatermark = normalizeServerWatermark(rawWatermark);
+      const safeFitMode: 'cover' | 'contain-blur' =
+        fitMode === 'contain-blur' ? 'contain-blur' : 'cover';
+
+      let logoPngPath: string | null = null;
+      if (normalizedWatermark.enabled || outroSoundSec > 0.1) {
+        const cachedLogoPath = path.join(os.tmpdir(), 'clipstudio-brand-logo-v1.png');
+        if (!fs.existsSync(cachedLogoPath) || fs.statSync(cachedLogoPath).size < 200) {
+          fs.writeFileSync(cachedLogoPath, generateClipStudioLogoPng(256));
+        }
+        logoPngPath = cachedLogoPath;
+      }
+
       const extraInputs: string[] = [];
       let nextIdx = ytAudioPath ? 2 : 1;
       const outroIdx = outroWavPath ? nextIdx++ : undefined;
@@ -8126,6 +8148,21 @@ ${lines}
         extraInputs.push('-i', item.filePath);
         return { inputIndex: nextIdx++, spec: item.spec };
       });
+      const logoInputIndex = logoPngPath ? nextIdx++ : undefined;
+      if (logoPngPath) extraInputs.push('-i', logoPngPath);
+
+      const brandingVideo = buildServerBrandingVideoFilter({
+        width: dims.width,
+        height: dims.height,
+        fps,
+        fitMode: safeFitMode,
+        assPath: activeAssPath,
+        watermark: normalizedWatermark,
+        outroDurationSec: outroSoundSec,
+        logoInputIndex,
+        boldFontPath: resolveServerBoldFontPath(),
+      });
+      const videoFilterGraph = brandingVideo.filterParts.join(';');
 
       let args: string[];
       if (ytAudioPath) {
@@ -8154,11 +8191,11 @@ ${lines}
           ytAudioPath,
           ...extraInputs,
           '-filter_complex',
-          `[0:v]${vf}[vout];${graph ? graph.filterComplex : '[1:a]apad=pad_dur=0.5[aout]'}`,
+          `${videoFilterGraph};${graph ? graph.filterComplex : '[1:a]apad=pad_dur=0.5[aout]'}`,
           '-map',
-          '[vout]',
+          brandingVideo.outputVideoLabel,
           '-map',
-          '[aout]',
+          graph ? graph.outputLabel : '[aout]',
           '-r',
           String(fps),
           ...codecArgs,
@@ -8202,9 +8239,9 @@ ${lines}
             mediaPath,
             ...extraInputs,
             '-filter_complex',
-            `[0:v]${vf}[vout];${mediaGraph.filterComplex}`,
+            `${videoFilterGraph};${mediaGraph.filterComplex}`,
             '-map',
-            '[vout]',
+            brandingVideo.outputVideoLabel,
             '-map',
             mediaGraph.outputLabel,
             '-r',
@@ -8224,8 +8261,13 @@ ${lines}
             String(end),
             '-i',
             mediaPath,
-            '-vf',
-            vf,
+            ...extraInputs,
+            '-filter_complex',
+            videoFilterGraph,
+            '-map',
+            brandingVideo.outputVideoLabel,
+            '-map',
+            '0:a:0',
             '-r',
             String(fps),
             ...codecArgs,
@@ -8236,7 +8278,7 @@ ${lines}
         const standalone = buildStandaloneExtraAudioFilterGraph({
           extraTracks: extraTrackInputs,
           masterVolume,
-          totalTimelineSec: Math.max(1, end - start),
+          totalTimelineSec: Math.max(1, end - start + outroSoundSec),
           outroInputIndex: outroIdx,
           outroDurationSec: outroWavPath ? outroSoundSec : 0,
           mainDurationSec: Math.max(0.5, end - start),
@@ -8253,11 +8295,11 @@ ${lines}
           mediaPath,
           ...extraInputs,
           '-filter_complex',
-          `[0:v]${vf}[vout];${standalone ? standalone.filterComplex : '[1:a]apad=pad_dur=0.5[aout]'}`,
+          `${videoFilterGraph};${standalone ? standalone.filterComplex : '[1:a]apad=pad_dur=0.5[aout]'}`,
           '-map',
-          '[vout]',
+          brandingVideo.outputVideoLabel,
           '-map',
-          '[aout]',
+          standalone ? standalone.outputLabel : '[aout]',
           '-r',
           String(fps),
           ...codecArgs,
@@ -8275,8 +8317,11 @@ ${lines}
           String(end),
           '-i',
           mediaPath,
-          '-vf',
-          vf,
+          ...extraInputs,
+          '-filter_complex',
+          videoFilterGraph,
+          '-map',
+          brandingVideo.outputVideoLabel,
           '-r',
           String(fps),
           ...codecArgs,
@@ -8286,7 +8331,7 @@ ${lines}
       }
 
       await runFfmpegWithProgress(args, {
-        durationSec: Math.max(0.5, end - start),
+        durationSec: Math.max(0.5, end - start) + outroSoundSec,
         minPct: 18,
         maxPct: 96,
         timeoutMs: SERVER_RESOURCE_PROFILE.ffmpegTimeoutMs,

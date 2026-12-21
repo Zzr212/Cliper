@@ -3583,6 +3583,7 @@ export default function App() {
       bgColor: overrides.bgColorOverride ?? activeStyle.bgColor,
       bgOpacity: overrides.bgOpacityOverride ?? activeStyle.bgOpacity,
       positionOffsetY: position.offsetY,
+      watermark,
     };
 
     setResumedExportTitle(null);

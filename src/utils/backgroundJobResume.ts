@@ -1,5 +1,12 @@
 import type { BackgroundJobClientView } from './backgroundJobStore';
-import type { CaptionSegment, ExportFormat, ExportPlatform, ExportQuality, VideoFitMode } from '../types/studio';
+import type {
+  CaptionSegment,
+  ExportFormat,
+  ExportPlatform,
+  ExportQuality,
+  VideoFitMode,
+  WatermarkSettings,
+} from '../types/studio';
 
 export interface CompactHandoffSegment {
   id: string;
@@ -38,6 +45,7 @@ export interface CompactExportHandoffRecipe {
   bgColor: string;
   bgOpacity: number;
   positionOffsetY: number;
+  watermark?: WatermarkSettings;
 }
 
 /**

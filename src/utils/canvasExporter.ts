@@ -2507,6 +2507,7 @@ export async function exportClipWithSubtitles(params: {
       platform: settings.platform,
       quality: settings.quality,
       format: settings.format,
+      fitMode: settings.fitMode,
       fps: settings.fps,
       burnSubtitles: settings.burnSubtitles,
       segments,
@@ -2515,6 +2516,7 @@ export async function exportClipWithSubtitles(params: {
       bgColor: overrides.bgColorOverride ?? style.bgColor,
       bgOpacity: overrides.bgOpacityOverride ?? style.bgOpacity,
       positionOffsetY: position.offsetY,
+      watermark,
     },
   });
 
