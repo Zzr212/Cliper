@@ -147,7 +147,7 @@ export function computeOutroTimelineState(localSec: number): OutroTimelineState 
  * Draws the exact ClipStudio folded cobalt/royal-blue rounded play emblem (100×100 local space)
  * centered at (0, 0).
  */
-function drawClipStudioEmblemVector(ctx: CanvasRenderingContext2D, emblemSize: number, t: number) {
+export function drawClipStudioEmblemVector(ctx: CanvasRenderingContext2D, emblemSize: number, t = 0) {
   const s = emblemSize / 100;
   ctx.save();
   ctx.scale(s, s);

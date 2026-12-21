@@ -117,6 +117,7 @@ import {
 } from './src/utils/ffmpegProgress';
 import {
   buildServerBrandingVideoFilter,
+  ensureServerOutroClip,
   generateClipStudioLogoPng,
   normalizeServerWatermark,
   resolveServerBoldFontPath,
@@ -8132,12 +8133,23 @@ ${lines}
         fitMode === 'contain-blur' ? 'contain-blur' : 'cover';
 
       let logoPngPath: string | null = null;
-      if (normalizedWatermark.enabled || outroSoundSec > 0.1) {
-        const cachedLogoPath = path.join(os.tmpdir(), 'clipstudio-brand-logo-v1.png');
+      if (normalizedWatermark.enabled) {
+        const cachedLogoPath = path.join(os.tmpdir(), 'clipstudio-brand-logo-v2.png');
         if (!fs.existsSync(cachedLogoPath) || fs.statSync(cachedLogoPath).size < 200) {
           fs.writeFileSync(cachedLogoPath, generateClipStudioLogoPng(256));
         }
         logoPngPath = cachedLogoPath;
+      }
+
+      let outroVideoPath: string | null = null;
+      if (outroSoundSec > 0.1) {
+        outroVideoPath = await ensureServerOutroClip({
+          width: dims.width,
+          height: dims.height,
+          fps,
+          durationSec: outroSoundSec,
+          ffmpegBin: FFMPEG_BIN,
+        });
       }
 
       const extraInputs: string[] = [];
@@ -8150,6 +8162,8 @@ ${lines}
       });
       const logoInputIndex = logoPngPath ? nextIdx++ : undefined;
       if (logoPngPath) extraInputs.push('-i', logoPngPath);
+      const outroVideoInputIndex = outroVideoPath ? nextIdx++ : undefined;
+      if (outroVideoPath) extraInputs.push('-i', outroVideoPath);
 
       const brandingVideo = buildServerBrandingVideoFilter({
         width: dims.width,
@@ -8160,6 +8174,7 @@ ${lines}
         watermark: normalizedWatermark,
         outroDurationSec: outroSoundSec,
         logoInputIndex,
+        outroVideoInputIndex,
         boldFontPath: resolveServerBoldFontPath(),
       });
       const videoFilterGraph = brandingVideo.filterParts.join(';');

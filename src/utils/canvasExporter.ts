@@ -55,7 +55,7 @@ import {
   finalizeMediaRecorderSafely,
   shouldCaptureAudioInMediaRecorder,
 } from './exportWatchdog';
-import { OUTRO_DURATION_SEC, drawOutroFrameOnCanvas } from './outroRenderer';
+import { OUTRO_DURATION_SEC, drawClipStudioEmblemVector, drawOutroFrameOnCanvas } from './outroRenderer';
 import { computeTextMotionFrame, getTextFillVisualSpec } from './textMotionEngine';
 import { createOutroAudioBuffer } from './outroSound';
 import { computeOverlayPixelRect } from './overlayMediaLayout';
@@ -1063,36 +1063,10 @@ export function drawWatermarkOnCanvas(
   ctx.shadowBlur = 14 * s;
   ctx.shadowOffsetY = 2 * s;
 
-  // Draw folded ClipStudio play emblem matching ClipStudioLogo SVG
+  // Draw exact folded rounded ClipStudio play emblem matching ClipStudioLogo SVG
   ctx.save();
-  ctx.translate(startX, cy - iconSize / 2);
-  const u = iconSize / 64;
-  ctx.scale(u, u);
-
-  // Back ribbon
-  const backGrad = ctx.createLinearGradient(12, 8, 56, 36);
-  backGrad.addColorStop(0, '#38BDF8');
-  backGrad.addColorStop(1, '#0284C7');
-  ctx.fillStyle = backGrad;
-  ctx.beginPath();
-  ctx.moveTo(14, 10);
-  ctx.lineTo(54, 32);
-  ctx.lineTo(28, 36);
-  ctx.lineTo(14, 24);
-  ctx.closePath();
-  ctx.fill();
-
-  // Front ribbon
-  const frontGrad = ctx.createLinearGradient(12, 24, 54, 56);
-  frontGrad.addColorStop(0, '#0071E3');
-  frontGrad.addColorStop(1, '#004BB5');
-  ctx.fillStyle = frontGrad;
-  ctx.beginPath();
-  ctx.moveTo(14, 24);
-  ctx.lineTo(54, 32);
-  ctx.lineTo(14, 54);
-  ctx.closePath();
-  ctx.fill();
+  ctx.translate(startX + iconSize / 2, cy);
+  drawClipStudioEmblemVector(ctx, iconSize, 0);
   ctx.restore();
 
   // Draw crisp white ClipStudio wordmark
